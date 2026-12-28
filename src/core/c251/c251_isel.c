@@ -1636,6 +1636,11 @@ static void emit_phi_copies(ISelContext* isel, int succ_id) {
             if (c->pin_wr < 0) continue;
             int r = c->lo;
             if (r < 0) continue;
+            if (r == c->pin_wr) {
+                /* 源已在目标 WR: 无需任何 MOV (避免 temp 往返) */
+                c->direct = 2;
+                continue;
+            }
             bool conflict = false;
             for (int k = 0; k < npt; k++) if (ptgt[k] == r) { conflict = true; break; }
             if (conflict) continue;
@@ -4071,10 +4076,29 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             }
         }
         ValueName base0 = src1_of(ins);
+        /* 常量索引绝对折叠的"全函数 uses 只作为 LOAD/STORE ptr"检查:
+         * 绝对寻址不依赖寄存器, 跨块也安全 (省跨块地址值的 def+spill+load)。 */
+        bool fold_const_ok = ins->dest >= 0 && ins->type && ins->type->size <= 2;
+        if (fold_const_ok && isel->ctx && isel->ctx->current_func && isel->ctx->current_func->blocks) {
+            for (Iter fbit = list_iter(isel->ctx->current_func->blocks); !iter_end(fbit) && fold_const_ok;) {
+                Block *fb = iter_next(&fbit);
+                if (!fb || !fb->instrs) continue;
+                for (Iter fit = list_iter(fb->instrs); !iter_end(fit) && fold_const_ok;) {
+                    Instr *u = iter_next(&fit);
+                    if (!u || !u->args) continue;
+                    for (Iter uit = list_iter(u->args); !iter_end(uit);) {
+                        ValueName *ap = iter_next(&uit);
+                        if (!ap || *ap != ins->dest) continue;
+                        if (u->op != IROP_LOAD && u->op != IROP_STORE) { fold_const_ok = false; break; }
+                        if (src1_of(u) != ins->dest) { fold_const_ok = false; break; }
+                    }
+                }
+            }
+        }
         /* 绝对地址折叠 (Keil 同形): dest 只被 LOAD/STORE 当 ptr 消费、base 是 ADDR @sym、
          * index 常量 → 不物化任何地址寄存器，记录 (dest → {sym, off})。
          * LOAD/STORE 用 MOV (sym+off),reg / MOV reg,(sym+off) (4B)，省基址 MOV #sym。 */
-        if (fold_ok && ins->labels && list_len(ins->labels) >= 2 && ins->dest >= 0) {
+        if (fold_const_ok && ins->labels && list_len(ins->labels) >= 2 && ins->dest >= 0) {
             const char *atag = (const char*)list_get(ins->labels, 0);
             const char *aims = (const char*)list_get(ins->labels, 1);
             if (atag && strcmp(atag, "imm") == 0 && aims) {
