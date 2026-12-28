@@ -367,3 +367,13 @@ Keil V5.60 (C251.EXE, MODSRC XSMALL OPTIMIZE(9,SIZE) CODE) 实测结果:
 
 实测 (第 7 轮后): 97 用例 Keil 11845B, cc-O1 13202B (111.5%);
 全 115 用例 21148B; suite 115/115, execute 106/107。
+
+## 第 8 轮: 跨块动态索引字节数组折叠
+
+- OffInfo 增加 idx_val; IROP_OFFSET 对 "跨块 + 元素 size==1 + index 为 pinned" 的
+  (ADDR @sym, index) 不物化 dest, LOAD/STORE 直接用 index 的 pinned WR: @WRi+sym
+  (若 pinned 未绑定则回退 temp 加载; LOAD32/STORE 避开 DR 对 temp)
+- 实测: 97 用例 Keil 11845B, cc-O1 13172B (111.2%); 全 115 用例 21118B;
+  suite 115/115, execute 106/107。
+- 后续可继续: wide 函数 32 位值固定 DR 分配 (需保证 DR 需求峰值 <=2 对) 与
+  u8 算术窄化 (u8 变量自增/位运算走 8 位路径, 如 90_multi_isr ISR)
