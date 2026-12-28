@@ -1119,8 +1119,9 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
         return 0;
     }
 
-    if (!strcmp(op, "DEC")) {
-        /* DEC A = 0x14 (Keil golden lsh/lshr 循环计数用); DEC Rm (R0-R7) = 0x18+r */
+    if (!strcmp(op, "DEC") && !(a2 && a2[0] == '#')) {
+        /* DEC A = 0x14 (Keil golden lsh/lshr 循环计数用); DEC Rm (R0-R7) = 0x18+r
+         * (带 #imm 的 DEC WR/DR 走下方 INC/DEC #short 分支) */
         if (a1 && !strcmp(a1, "A")) { emit1(st, 0x14); return 0; }
         int r1 = parse_reg(a1, &w1);
         if (r1 >= 0 && !w1 && r1 <= 7) { emit2(st, (unsigned char)(0x18 + r1), 0x00); return 0; }
@@ -1289,6 +1290,69 @@ static void free_absfixups(List *list) {
     free(list);
 }
 
+/* (c) 短算术折叠 (幂等):
+ *    ADD/SUB WRx/DRx #1|2|4 → INC/DEC #1|2|4 (2B 代替 4B; Keil INC WR4,#01H 同形)
+ *    CMP WRx/DRx #0 后随仅看 Z 的条件跳转 (JE/JNE/JZ/JNZ) → ORL reg,reg (2B 代替 4B) */
+static void peephole_arith_short(Section *sec) {
+    if (!sec || !sec->asminstrs) return;
+    int m = (int)list_len(sec->asminstrs);
+    if (m < 1) return;
+    AsmInstr **arr = malloc(sizeof(AsmInstr*) * m);
+    int cnt = 0;
+    for (Iter it = list_iter(sec->asminstrs); !iter_end(it);) {
+        AsmInstr *ai = iter_next(&it);
+        if (ai) arr[cnt++] = ai;
+    }
+    for (int i = 0; i < cnt; i++) {
+        AsmInstr *ai = arr[i];
+        if (!ai || !ai->op) continue;
+        if (!strcmp(ai->op, "ADD") || !strcmp(ai->op, "SUB")) {
+            const char *a1 = arg(ai, 0), *a2 = arg(ai, 1);
+            if (!a1 || !a2 || a2[0] != '#') continue;
+            int w1 = 0;
+            int r1 = parse_reg(a1, &w1);
+            if (!((r1 >= 0 && w1) || parse_dr(a1) >= 0)) continue;
+            char *end = NULL;
+            long v = strtol(a2 + 1, &end, 0);
+            if (!end || *end != '\0' || (v != 1 && v != 2 && v != 4)) continue;
+            int is_add = !strcmp(ai->op, "ADD");
+            free(ai->op);
+            ai->op = strdup(is_add ? "INC" : "DEC");
+            continue;
+        }
+        if (!strcmp(ai->op, "CMP")) {
+            const char *a1 = arg(ai, 0), *a2 = arg(ai, 1);
+            if (!a1 || !a2 || a2[0] != '#') continue;
+            int w1 = 0;
+            int r1 = parse_reg(a1, &w1);
+            if (!((r1 >= 0 && w1) || parse_dr(a1) >= 0)) continue;
+            char *end = NULL;
+            long v = strtol(a2 + 1, &end, 0);
+            if (!end || *end != '\0' || v != 0) continue;
+            const char *nextop = NULL;
+            for (int j = i + 1; j < cnt; j++) {
+                AsmInstr *nj = arr[j];
+                if (!nj || !nj->op) continue;
+                if (is_label_instr(nj)) continue;
+                if (!strcmp(nj->op, "MOV") || !strcmp(nj->op, "NOP")) continue;
+                nextop = nj->op;
+                break;
+            }
+            if (!nextop) continue;
+            if (strcmp(nextop, "JE") && strcmp(nextop, "JNE")
+                && strcmp(nextop, "JZ") && strcmp(nextop, "JNZ")) continue;
+            free(ai->op);
+            ai->op = strdup("ORL");
+            if (ai->args && list_len(ai->args) >= 2) {
+                char *old = (char*)list_get(ai->args, 1);
+                list_set(ai->args, 1, strdup(a1));
+                free(old);
+            }
+        }
+    }
+    free(arr);
+}
+
 void c251_encode(C251GenContext* ctx, ObjFile* obj) {
     if (!obj) return;
     (void)ctx;
@@ -1304,6 +1368,7 @@ void c251_encode(C251GenContext* ctx, ObjFile* obj) {
         if (!sec || sec->kind != SEC_CODE || !sec->asminstrs) continue;
         peephole_dead_spill(sec);   /* 未读溢出槽的存储删除 (幂等) */
         peephole_jumps(sec);   /* 贯穿 SJMP / Jcc+SJMP 反转 (幂等) */
+        peephole_arith_short(sec);   /* ADD/SUB #1|2|4 → INC/DEC; CMP #0 → ORL (幂等) */
         /* rel8 越界降级决策（跨轮次保留）：List<int*> 跳转序号 */
         List *degraded_seqs = make_list();
         for (int round = 0; round < 20; round++) {

@@ -1140,6 +1140,36 @@ static bool pass_phi(Func *f, Stats *s) {
 }
 
 /*---------- 移除未使用的 CONST 指令 ----------*/
+/* 值 v 是否被真正的使用消费（OFFSET 的 imm 内联形式不再消费 args[1] 的常量值） */
+static bool value_used_effectively(Func *f, ValueName v) {
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *b = iter_next(&it);
+        if (!b) continue;
+        List *lists[2] = { b->phis, b->instrs };
+        for (int li = 0; li < 2; li++) {
+            if (!lists[li]) continue;
+            for (Iter jt = list_iter(lists[li]); !iter_end(jt);) {
+                Instr *u = iter_next(&jt);
+                if (!u || !u->args) continue;
+                if (u->op == IROP_OFFSET && u->labels && u->labels->len >= 1) {
+                    const char *tg = (const char*)list_get(u->labels, 0);
+                    if (tg && strcmp(tg, "imm") == 0) {
+                        /* 检查除 args[1] (已被 imm 内联) 之外是否引用 v */
+                        for (int k = 0; k < u->args->len; ++k) {
+                            if (k == 1) continue;
+                            if (*(ValueName*)list_get(u->args, k) == v) return true;
+                        }
+                        continue;
+                    }
+                }
+                for (int k = 0; k < u->args->len; ++k)
+                    if (*(ValueName*)list_get(u->args, k) == v) return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool pass_remove_unused_consts(Func *f, Stats *s) {
     if (!f || !f->blocks) return false;
     bool changed = false;
@@ -1150,7 +1180,7 @@ static bool pass_remove_unused_consts(Func *f, Stats *s) {
         for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
             Instr *i = iter_next(&jt);
             if (!i) continue;
-            if (i->op == IROP_CONST && i->dest && count_uses(f, i->dest) == 0) {
+            if (i->op == IROP_CONST && i->dest && (getenv("C51CC_OLD_RUC") ? count_uses(f, i->dest) == 0 : !value_used_effectively(f, i->dest))) {
                 ++s->rm; changed = true; continue; /* drop */
             }
             list_push(keep, i);

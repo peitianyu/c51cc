@@ -160,12 +160,14 @@ static void force_spill_wr(ISelContext* isel, int w) {
 static int isel_temp_wr_avoid_list(ISelContext* isel, const int *avoid, int navoid) {
     C251GenContext *ctx = isel->ctx;
     for (int w = 0; w <= 14; w += 2) {
+        if (w == 10) continue;   /* WR10 含 A=R11 → 不分配 */
         int hit = 0;
         for (int i = 0; i < navoid; i++) if (w == avoid[i]) { hit = 1; break; }
         if (hit) continue;
         if (isel->reg_val[w/2] < 0) return w;
     }
     for (int w = 0; w <= 14; w += 2) {
+        if (w == 10) continue;
         int hit = 0;
         for (int i = 0; i < navoid; i++) if (w == avoid[i]) { hit = 1; break; }
         if (hit) continue;
@@ -174,6 +176,7 @@ static int isel_temp_wr_avoid_list(ISelContext* isel, const int *avoid, int navo
     }
     /* 极端兜底：强制溢出第一个非 avoid 寄存器中的值 */
     for (int w = 0; w <= 14; w += 2) {
+        if (w == 10) continue;
         int hit = 0;
         for (int i = 0; i < navoid; i++) if (w == avoid[i]) { hit = 1; break; }
         if (hit) continue;
@@ -200,10 +203,15 @@ int isel_alloc_wr(ISelContext* isel, ValueName val) {
 
     int pos = isel->block_instr_pos;
     int w = -1;
-    for (int i = 0; i < 8; i++)
+    /* 跳过 WR10 (R10:R11): R11 == A, 任何隐式写 A 的指令 (u8 读/位操作/setcc/除法标志)
+     * 都会静默破坏 WR10 持有的值 → 不分配给 16 位值。 */
+    for (int i = 0; i < 8; i++) {
+        if (i == 5) continue;   /* WR10 (含 A=R11) */
         if (isel->reg_val[i] < 0) { w = i * 2; break; }
+    }
     if (w < 0) {
         for (int i = 0; i < 8; i++) {
+            if (i == 5) continue;
             ValueName rv = isel->reg_val[i];
             if (rv >= 0 && !value_still_used(isel, rv, pos)) { w = i * 2; break; }
         }
@@ -232,11 +240,13 @@ static int isel_temp_wr_avoid_bytes(ISelContext* isel, int avoid1, int avoid2,
                                     const int *bytes, int n) {
     C251GenContext *ctx = isel->ctx;
     for (int w = 0; w <= 14; w += 2) {
+        if (w == 10) continue;
         if (w == avoid1 || w == avoid2) continue;
         if (wr_conflicts_abi(w, bytes, n)) continue;
         if (isel->reg_val[w/2] < 0) return w;
     }
     for (int w = 0; w <= 14; w += 2) {
+        if (w == 10) continue;
         if (w == avoid1 || w == avoid2) continue;
         if (wr_conflicts_abi(w, bytes, n)) continue;
         ValueName rv = isel->reg_val[w/2];
@@ -244,6 +254,7 @@ static int isel_temp_wr_avoid_bytes(ISelContext* isel, int avoid1, int avoid2,
     }
     /* 极端兜底：强制溢出第一个非 avoid 且不冲突寄存器中的值 */
     for (int w = 0; w <= 14; w += 2) {
+        if (w == 10) continue;
         if (w == avoid1 || w == avoid2) continue;
         if (wr_conflicts_abi(w, bytes, n)) continue;
         if (isel->reg_val[w/2] >= 0) {
@@ -4502,14 +4513,17 @@ void isel_block(ISelContext* isel, Block* block) {
     isel->br_hint_cond = -1;
     isel->br_hint_ne_skip = -1;
 
-    /* Keil 纪律 (docs/c251-寄存器分配参考-keil.md §4): 块本地寄存器模型。
-     * 块入口清空所有寄存器绑定 — 跨块值经 def 落槽 (槽权威) 在新块从槽加载;
-     * 物理寄存器内容只在本块内可信, 杜绝跨块绑定被覆写后读旧值 (82/83 FAIL 根因)。 */
-    if (isel->ctx->value_to_reg) {
-        dict_free(isel->ctx->value_to_reg, free);
-        isel->ctx->value_to_reg = make_dict(NULL);
+    /* 块本地寄存器模型: 块入口清空所有寄存器绑定 — 跨块值经 def 落槽 (槽权威)
+     * 在新块从槽加载; 物理寄存器内容只在本块内可信。
+     * 例外 (keep_regs_entry=1): 单前驱且该前驱已发射 → 前驱末尾的寄存器绑定
+     * 就是本块入口的真实状态, 延续绑定省掉每个跨块值的槽 load。 */
+    if (!isel->keep_regs_entry) {
+        if (isel->ctx->value_to_reg) {
+            dict_free(isel->ctx->value_to_reg, free);
+            isel->ctx->value_to_reg = make_dict(NULL);
+        }
+        for (int i = 0; i < 8; i++) isel->reg_val[i] = -1;
     }
-    for (int i = 0; i < 8; i++) isel->reg_val[i] = -1;
 
     /* 块标签：L<id>: */
     char lbl[32];
@@ -4763,6 +4777,16 @@ void isel_function(C251GenContext* ctx, Func* func) {
         /* fallthrough 优化：告知 isel 下一发射块 id（目标紧跟时省 SJMP/反转条件） */
         isel.next_block_id = (bi + 1 < (int)list_len(func->blocks))
             ? (int)((Block*)list_get(func->blocks, bi + 1))->id : -1;
+        /* 单前驱且前驱已发射 → 延续前驱的寄存器绑定 (省跨块槽 load) */
+        isel.keep_regs_entry = 0;
+        if (block->preds && block->preds->len == 1) {
+            Block *p = (Block*)list_get(block->preds, 0);
+            if (p) {
+                for (int k = 0; k < bi; k++) {
+                    if ((Block*)list_get(func->blocks, k) == p) { isel.keep_regs_entry = 1; break; }
+                }
+            }
+        }
         isel_block(&isel, block);
     }
 

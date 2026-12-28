@@ -27,6 +27,10 @@ typedef struct ISelContext {
     /* 下一发射块的 id（fallthrough 优化：目标块紧跟时省 SJMP / 反转条件） */
     int next_block_id;
 
+    /* 块入口是否延续前驱寄存器状态（单前驱且前驱已发射）:
+     * 1 = 不清空 value_to_reg/reg_val（省下槽 load）; 0 = 原行为清空 */
+    int keep_regs_entry;
+
     /* 块 id → Block* 映射（phi 拷贝查找目标块，isel_function 建立） */
     Dict* block_map;
 
