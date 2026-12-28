@@ -1236,6 +1236,46 @@ static bool is_bool_value(Func *f, ValueName v, int depth) {
 }
 
 /* 消除冗余的 ne(x, 0) 当 x 已经是 bool 范围（0/1）时：ne(x,0) == x */
+static void replace_all_uses(Func *f, ValueName from, ValueName to, bool *changed);
+
+/* ---- pass_zext_bool_fold: zext(比较/逻辑结果) 折叠 ----
+ * C 比较/逻辑运算结果类型是 int (16 位), 值域 {0,1}; 其上再 zext 到 16 位
+ * (unsigned int 等) 是恒等变换。把 zext 替换为直接用源值, 省 isel 的拷贝/
+ * 寄存器压力 (尤其 zext 结果被物化/入 phi/存储时)。 */
+static bool pass_zext_bool_fold(Func *f, Stats *s) {
+    if (!f || !f->blocks) return false;
+    bool changed = false;
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *b = iter_next(&it);
+        if (!b || !b->instrs) continue;
+        for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
+            Instr *i = iter_next(&jt);
+            if (!i || i->op != IROP_ZEXT || i->dest <= 0 || !i->args || i->args->len < 1) continue;
+            ValueName src = get_arg(i, 0);
+            if (src <= 0) continue;
+            Instr *def = find_def_instr(f, src);
+            if (!def) continue;
+            switch (def->op) {
+            case IROP_EQ: case IROP_NE: case IROP_LT: case IROP_GT: case IROP_LE: case IROP_GE:
+            case IROP_LNOT: case IROP_LAND: case IROP_LOR:
+                break;
+            default:
+                continue;
+            }
+            int dsz = (i->type && i->type->size > 0) ? i->type->size : 2;
+            int ssz = (def->type && def->type->size > 0) ? def->type->size : 2;
+            if (dsz > 2 || ssz > 2) continue;     /* 仅 16 位以内 (值域 0/1 恒等) */
+            replace_all_uses(f, i->dest, src, &changed);
+            i->op = IROP_NOP;
+            if (i->args) list_clear_shallow(i->args);
+            if (i->labels) list_clear_shallow(i->labels);
+            if (s) s->fold++;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 static bool pass_simplify_redundant_ne(Func *f, Stats *s) {
     if (!f || !f->blocks) return false;
     bool changed = false;
@@ -5042,6 +5082,8 @@ void ssa_optimize_func(Func *f, int level) {
     ensure_block_targets_exist(f);
     rebuild_preds(f);
     pass_single_block_normalize(f);
+    /* zext(比较/逻辑) 折叠放最后: 避免与后续 CFG/phi 折叠 pass 交互 */
+    if (pass_zext_bool_fold(f, &st)) rebuild_preds(f);
     /* final state: no debug dump */
 }
 
