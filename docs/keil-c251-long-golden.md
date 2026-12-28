@@ -74,7 +74,27 @@ C251 <src>.c MODSRC XSMALL OPTIMIZE(9,SIZE) CODE OBJECT(x.obj) PRINT(x.lst)
 | 16 位有符号 DIV/MOD | — | 库 `LCALL ?C?SIDIV` |
 | 变量移位量 | — | A 计数循环 (`MOV R11,Rn; JZ; loop: 移位1位; DEC A; JNE`) |
 
-## 3. 与 c251cc 的对照结论
+## 3. 常量形态 (g6/g7/g8, 与 32 位运算降级直接相关)
+
+| 形态 | 编码 / 助记符 | 例子 |
+|------|----------------|------|
+| `MOV DRk,#imm16` | `7E ((k/4)<<4)|8 hi lo` (高位 0, 零扩展) | `7E180001 MOV DR4,#01H` |
+| `ADD/SUB DRk,#data16` | `2E/9E ((k/4)<<4)|kind hi lo`; kind 8 = 高位 0, kind C = 高位 0xFFFF | `2E1803E8 ADD DR4,#03E8H`; `9E182345 SUB DR4,#02345H` |
+| `CMP DRk,#data16` | `BE` 同格式 | `BE0803E8 CMP DR0,#1000`; `BE0CFFFF CMP DR0,#0FFFFFFFFH`(-1) |
+| `INC/INC2/INC4 DRk` | `0B ((k/4)<<4)|(3<<2)|ss`, ss: 0→1, 1→2, 2→4 | `0B1C INC DR4,#01H`; `0B1D INC DR4,#02H` |
+| `DEC DRk,#1|2|4` | `1B` 同格式 | `1B1C DEC DR4,#01H` |
+| `INC/DEC WRj,#1` | `0B/1B ((j/2)<<4)|(1<<2)|ss` | `0B24 INC WR4,#01H`; `1B24 DEC WR4,#01H` |
+| 32 位清零 | `SUB DRk,DRk` (9F 同 reg) / 16 位 `XRL WRj,WRj` | `9F22 SUB DR8,DR8`; `6D22 XRL WR4,WR4` |
+| int→long (SEXT) | `MOVS WRhi,R(源高字节); MOVS WRhi,Rhi` | `MOVS WR4,R6; MOVS WR4,R4` (第一条把源高字节 sext 到高字 → 其高字节成符号掩码; 第二条扩成 0x0000/0xFFFF) |
+| unsigned→long (ZEXT) | `XRL WRhi,WRhi` | `6D22 XRL WR4,WR4` |
+| 32 位常量逻辑 | 2× 16 位 `ORL/ANL/XRL WRj,#imm16` (4E/5E/6E (j/2)4 hi lo) 或字节 `ORL Rm,#data8` (4E m0 data) | `4E341234 ORL WR6,#01234H`; `5E341234 ANL WR6,#01234H`; `4E4080 ORL R4,#080H`; `ANL 低字 0` → `XRL WR6,WR6` |
+| 大常量分解 | 高位小: `INC/DEC WRhi` + 16 位 imm 运算 | `a - 0x12345L` → `DEC WR4,#01H; SUB DR4,#02345H` |
+| 变量移位量 | A = 计数低字节; `JZ`; loop{移位1位; `DEC A`(0x14); `JNE`} | g4 lsh/lshr |
+
+g6 里 `a & 0xFFFF0000L` → `XRL WR6,WR6`(低字清零) 等也说明 Keil 从不发射 `4F/5F/6F DRk,#imm16` 形态
+(32 位逻辑常量都走 16 位 WRj,#imm16 或字节 Rm,#data)。
+
+## 4. 与 c251cc 的对照结论
 
 - 已按上表把 c251cc 的 32 位代码生成改为 Keil 验证序列 (`c251_isel.c`: `emit_dr_op` /
   32 位移位 / `emit_neg32` / LNOT / helper 例程),
@@ -87,6 +107,9 @@ C251 <src>.c MODSRC XSMALL OPTIMIZE(9,SIZE) CODE OBJECT(x.obj) PRINT(x.lst)
   其保存/破坏寄存器清单未在清单中体现。若要和 Keil 目标码混链, 需改为引用 Keil 库而不是本地发射。
 - ABI 已改为 Keil 一致: long 形参 `{DR4, DR0}` + 第 3+ 个走 `?fn?BYTE+声明序字节和`, 返回 `DR4`
   (调用方/被调方实测偏移与 Keil 相同: f4 8/12, f5 8/12/16, h1 d@8 e@12, h2 b@6 c@10)。
+- 32 位常量形态已按上表全部对齐 (c251cc: `CMP/ADD/SUB DRk,#data16`、`INC/DEC DRk,#1|2|4`、
+  `MOV DRk,#imm16`、`SUB DRk,DRk` 清零、`MOVS` 双条符号扩展、`XRL WRj,WRj` 零扩展、
+  32 位常量逻辑 2×16 位 WRj,#imm16、`MOV DRk,dir16`/`MOV dir16,DRk` 单条 32 位读写)。
 - 未跟随 Keil 的一点 (功能等价、非编码问题):
   Keil 的寄存器分配会用 DR8/DR24/DR28 等 (它知道 A 活跃期); c251cc 保守限制 DR 基址为
   `{DR0,DR4,DR12}` (避开含 A=R11 的 DR8)。

@@ -178,10 +178,48 @@ Keil V5.60 (C251.EXE, MODSRC XSMALL OPTIMIZE(9,SIZE) CODE) 实测结果:
   int+long 混合 (`?h1?BYTE` d@8 e@12; `?h2?BYTE` b@6 c@10)、32 位移位/取负/逻辑/转换
 - **115_long_vshift**: 变量移位量 (32/16 位, 有符号/无符号; 移位量 >=32 饱和)
 
+## 优化记录 (第二轮, 2026-08-18)
+
+按 Keil g6/g7/g8 实测与 asm 模式统计做了 5 项代码尺寸优化 (行为不变,
+`test/suite` 115/115 + `test/execute` 104/107 保持一致):
+
+1. **除法 helper 改计数循环**: `?C?SLDIV/?C?ULDIV` 由 351 条展开 (807B) → 44 条循环 (~100B)
+   (A=计数器, `DEC A`/`JNE`; A=R11 在 helper 内不存状态)。
+2. **32 位单条读写/搬运**:
+   - 符号/溢出槽 LOAD: `MOV DRk,dir16` (7E (k/4)F) 代替 2×16 位 (181→11 处双指令)
+   - 符号/溢出槽 STORE: `MOV dir16,DRk` (7A (k/4)F) 代替 2×16 位 (125→67)
+   - DR→DR 拷贝: `MOV DRk,DRsrc` (7F); helper 结果/回载同用单条
+   - 16 位→32 位零扩展高字: `XRL WRj,WRj`; 常量零: `SUB DRk,DRk`; 暂存清零 `XRL WRt,WRt`
+3. **分支 peephole** (编码器 asm 级, 幂等): 删贯穿 SJMP (850→256 处 SJMP),
+   `Jcc L1; SJMP L2; L1:` → `J!cc L2` (`Jcc_then_SJMP` 356→33)。
+4. **phi/边缘拷贝单拷贝直接落槽**: 源已在 WR/DR → 单条 `MOV slot,reg` (免快照临时;
+   `mov_then_store` 234→22 处)。
+5. **32 位小常量快速路径** (Keil g6–g8 实测形态):
+   `CMP/ADD/SUB DRk,#data16` (kind 8 零扩展 / 0xC 符号扩展, sim251 补齐该形态)、
+   `INC/DEC DRk,#1|2|4`、`INC/DEC WRj,#1|2|4`、`MOV DRk,#imm16`、
+   32 位常量逻辑 2×16 位 `WRj,#imm16` (含 `ANL 0` → `XRL` 清零)、
+   SEXT 16→32 = `MOVS WRhi,R(源高字节); MOVS WRhi,Rhi`、ZEXT = `XRL WRhi,WRhi`、
+   long 常量直写符号走 DR (`SUB/MOV DRk,#imm16` + `MOV sym,DRk`)。
+
+量化 (97 个与 Keil 可比用例, keil=11845B):
+`--o1` 代码 26305B (222.1%) → **23981B (202.5%)**; 典型 long 用例:
+112_long_stress 2093→1478B, 105_long_div 4902 行 asm → 934 行, 113 879→699B(优化前)。
+
+遗留 (下一轮方向, 收益最大):
+- **SSA phi 过时入边**: 常量分支折叠后 phi 残留 self-arm (`phi [v8,b0],[v3,b3]` 而 b3 非前驱);
+  `phi_pred_reachable_via_term` 过于保守 (仅删"前驱块为空/不存在"的 arm) 导致 11_cmp_lt_gt
+  这类用例整链常量无法折叠、留 15 个 spill。尝试按 preds 精确删 arm 会触发后续 CFG pass
+  交互错误 (10/11 结果错), 需连同 pass_phi/块合并一起审。
+- **块布局 fallthrough 最大化** & 空块跳转链消除
+- **spill 模型**: `__spill` 读写仍占约 14% 指令行 (2005/14096)
+- ISR 只保存实际用到的寄存器 (~32B/ISR)
+- 大常量分解 (`INC/DEC WRhi,#H` + 16 位 imm 运算, 如 `a ± 0x12345L`)
+
 ## 验收状态 (2026-08-18 修订时实测, gcc 构建 + Linux sim251)
 
 - `test/suite` **115/115 通过** (含 103-115 全部 32 位用例)
 - `test/execute` 本地实测 (Linux c251cc + sim251, 200M cycles): **104/107 通过, 0 编译错误**
+  (第二轮优化后复核结果相同)
   · 剩余 3 项均与基线 (HEAD 编译器) 一致: 0041-queen 超时 (基线同样超 500M cycles),
     0085/0086-variadic ret=3 (变参后端既有缺口)
   · 0025-string (libc 合并) 在修掉 `clearerr(stdin)` 后通过

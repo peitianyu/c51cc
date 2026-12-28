@@ -494,16 +494,24 @@ static int load_value_to_dr(ISelContext* isel, ValueName v, int k) {
     if (r == k) return 0;
     if (r >= 0) {
         if (value_is_32(ctx, v)) {
+            if (r == 0 || r == 4 || r == 12) {
+                /* DR 对 → DR 对: 单条 MOV DRk,DRsrc (7F, Keil 验证) */
+                char dk[16], ds[16];
+                snprintf(dk, sizeof(dk), "DR%d", k);
+                snprintf(ds, sizeof(ds), "DR%d", r);
+                isel_emit(isel, "MOV", dk, ds);
+                return 0;
+            }
             char rlo[16], rhi[16];
             wr_name(rlo, sizeof(rlo), r + 2);
             wr_name(rhi, sizeof(rhi), r);
             isel_emit(isel, "MOV", wlo, rlo);
             isel_emit(isel, "MOV", whi, rhi);
         } else {
-            /* 16 位源: 低字 = 源, 高字 = 0 (调用方保证语义 — SEXT 场景另行处理) */
+            /* 16 位源: 低字 = 源, 高字 = 0 (XRL WR,WR = 2B vs MOV #0 4B) */
             char rlo[16]; wr_name(rlo, sizeof(rlo), r);
             isel_emit(isel, "MOV", wlo, rlo);
-            isel_emit(isel, "MOV", whi, "#0");
+            isel_emit(isel, "XRL", whi, whi);
         }
         return 0;
     }
@@ -512,6 +520,13 @@ static int load_value_to_dr(ISelContext* isel, ValueName v, int k) {
     free(k2);
     if (cv) {
         unsigned long vv = (unsigned long)*cv;
+        char dk[16]; snprintf(dk, sizeof(dk), "DR%d", k);
+        if (vv == 0) { isel_emit(isel, "SUB", dk, dk); return 0; }      /* SUB d,d = 0 (2B) */
+        if ((vv >> 16) == 0) {                                          /* MOV DRk,#imm16 (4B) */
+            char imm[32]; snprintf(imm, sizeof(imm), "#%lu", vv & 0xFFFF);
+            isel_emit(isel, "MOV", dk, imm);
+            return 0;
+        }
         char ilo[32]; snprintf(ilo, sizeof(ilo), "#0x%04lX", vv & 0xFFFF);
         char ihi[32]; snprintf(ihi, sizeof(ihi), "#0x%04lX", (vv >> 16) & 0xFFFF);
         isel_emit(isel, "MOV", wlo, ilo);
@@ -520,9 +535,8 @@ static int load_value_to_dr(ISelContext* isel, ValueName v, int k) {
     }
     char *sp = c251_value_spill(ctx, v);
     if (sp) {
-        char slo[80]; snprintf(slo, sizeof(slo), "(%s + 2)", sp);
-        isel_emit(isel, "MOV", wlo, slo);
-        isel_emit(isel, "MOV", whi, sp);
+        char dk[16]; snprintf(dk, sizeof(dk), "DR%d", k);
+        isel_emit(isel, "MOV", dk, sp);       /* 单条 MOV DRk,dir16 (7E (k/4)F) */
         return 0;
     }
     c251_error("c251 isel: 32 位值 %d 无寄存器/常量/槽可加载\n", v);
@@ -534,9 +548,16 @@ static int load_value_to_dr(ISelContext* isel, ValueName v, int k) {
 /* 32 位常量物化到 DRk (imm_label 内联常量: s2=-1 但值在 ins->imm.ival) */
 static void materialize_imm32_to_dr(ISelContext* isel, long long imm, int k) {
     unsigned long vv = (unsigned long)imm;
-    char wlo[16], whi[16];
+    char dk[16], wlo[16], whi[16];
+    snprintf(dk, sizeof(dk), "DR%d", k);
     wr_name(wlo, sizeof(wlo), k + 2);
     wr_name(whi, sizeof(whi), k);
+    if (vv == 0) { isel_emit(isel, "SUB", dk, dk); return; }
+    if ((vv >> 16) == 0) {
+        char im[32]; snprintf(im, sizeof(im), "#%lu", vv & 0xFFFF);
+        isel_emit(isel, "MOV", dk, im);
+        return;
+    }
     char ilo[32], ihi[32];
     snprintf(ilo, sizeof(ilo), "#0x%04lX", vv & 0xFFFF);
     snprintf(ihi, sizeof(ihi), "#0x%04lX", (vv >> 16) & 0xFFFF);
@@ -549,7 +570,7 @@ static void zero32_spill(ISelContext* isel, const char *sp) {
     int t = isel_temp_wr(isel, -1, -1);
     char tbuf[16]; wr_name(tbuf, sizeof(tbuf), t);
     char slo[80]; snprintf(slo, sizeof(slo), "(%s + 2)", sp);
-    isel_emit(isel, "MOV", tbuf, "#0");
+    isel_emit(isel, "XRL", tbuf, tbuf);          /* XRL WRt,WRt = 0 (2B) */
     isel_emit(isel, "MOV", sp, tbuf);
     isel_emit(isel, "MOV", slo, tbuf);
 }
@@ -563,6 +584,12 @@ static int isel_take_dr(ISelContext* isel, const int *avoid, int nav) {
 static void spill_store32(ISelContext* isel, ValueName v, const char *sp) {
     int r = isel_value_reg(isel->ctx, v);
     char slo[80]; snprintf(slo, sizeof(slo), "(%s + 2)", sp);
+    if (r == 0 || r == 4 || r == 12) {
+        /* DR 绑定: 单条 MOV dir16,DRk (7A (k/4)F, Keil 验证) — 2 条 16 位存 → 1 条 */
+        char ds[16]; snprintf(ds, sizeof(ds), "DR%d", r);
+        isel_emit(isel, "MOV", sp, ds);
+        return;
+    }
     if (r >= 0) {
         char wlo[16], whi[16];
         wr_name(wlo, sizeof(wlo), r + 2);
@@ -649,6 +676,29 @@ static void load_hiword_src(ISelContext* isel, Instr* ins, ValueName v, int w) {
 }
 
 /* 32 位二元运算 (ADD/SUB/ANL/ORL/XRL): DRk,DRk 形态。s1→dest DR, s2→临时 DR。 */
+/* 取值的编译期常量 (v<0 时看 imm_label; 否则查 value_to_const) */
+static int isel_const_of(C251GenContext* ctx, Instr* ins, ValueName v, int64_t* out) {
+    if (!ctx || !out) return 0;
+    if (v < 0) {
+        if (has_imm_label(ins)) { *out = ins->imm.ival; return 1; }
+        return 0;
+    }
+    char *k = c251_key(v);
+    int64_t *cv = (int64_t*)dict_get(ctx->value_to_const, k);
+    free(k);
+    if (cv) { *out = *cv; return 1; }
+    return 0;
+}
+
+/* 32 位常量 → DRk,#data16 操作数字符串 (#lo 零扩展 / #-n 符号扩展; Keil g7/g8):
+ * hi==0 → 0data16; hi==0xFFFF → 1data16。返回 1 成功, 0 不适用。 */
+static int dr_imm16_str(unsigned long v, char* out, size_t n) {
+    unsigned long hi = (v >> 16) & 0xFFFF, lo = v & 0xFFFF;
+    if (hi == 0) { snprintf(out, n, "#%lu", lo); return 1; }
+    if (hi == 0xFFFF) { snprintf(out, n, "#%ld", (long)(int32_t)v); return 1; }
+    return 0;
+}
+
 /* 32 位 DRk,DRk 运算发射:
  *   ADD/SUB: ADD/SUB DRk,DRk (2F/9F — Keil 验证)
  *   ANL/ORL/XRL: Keil 对 32 位逻辑用 2× 16 位 WRj,WRk (5D/4D/6D);
@@ -676,6 +726,49 @@ static void emit_dr_binop(ISelContext* isel, const char* opm, Instr* ins,
         char d1[16]; snprintf(d1, sizeof(d1), "DR%d", k);
         if (s1 < 0 && has_imm_label(ins)) materialize_imm32_to_dr(isel, ins->imm.ival, k);
         else if (load_value_to_dr(isel, s1, k) < 0) return;
+        /* 常量快速路径 (Keil g6/g7/g8 实测) */
+        {
+            int64_t cv2;
+            if (value_dr_base(ctx, s2) < 0 && isel_value_reg(ctx, s2) < 0 &&
+                isel_const_of(ctx, ins, s2, &cv2)) {
+                if (!strcmp(opm, "ADD") || !strcmp(opm, "SUB")) {
+                    long long delta = (opm[0] == 'A') ? (long long)cv2 : -(long long)cv2;
+                    if (delta == 1 || delta == 2 || delta == 4) {
+                        char im[8]; snprintf(im, sizeof(im), "#%lld", delta);
+                        isel_emit(isel, "INC", d1, im);      /* INC DRk,#1/2/4 (2B) */
+                        return;
+                    }
+                    if (delta == -1 || delta == -2 || delta == -4) {
+                        char im[8]; snprintf(im, sizeof(im), "#%lld", -delta);
+                        isel_emit(isel, "DEC", d1, im);      /* DEC DRk,#1/2/4 (2B) */
+                        return;
+                    }
+                    char immstr[32];
+                    if (dr_imm16_str((unsigned long)cv2, immstr, sizeof(immstr))) {
+                        isel_emit(isel, opm, d1, immstr);    /* ADD/SUB DRk,#data16 (4B) */
+                        return;
+                    }
+                } else {   /* ANL/ORL/XRL 常量: 2× 16 位 WRj,#imm16 (Keil g8 同款) */
+                    unsigned long v = (unsigned long)cv2;
+                    unsigned hi = (unsigned)((v >> 16) & 0xFFFF), lo = (unsigned)(v & 0xFFFF);
+                    char wh[16], wl[16];
+                    wr_name(wh, sizeof(wh), k);
+                    wr_name(wl, sizeof(wl), k + 2);
+                    int is_anl = !strcmp(opm, "ANL");
+                    unsigned words[2]; words[0] = hi; words[1] = lo;
+                    char* wnames[2]; wnames[0] = wh; wnames[1] = wl;
+                    for (int wi = 0; wi < 2; wi++) {
+                        unsigned u = words[wi];
+                        int noop = (is_anl && u == 0xFFFF) || (!is_anl && u == 0);
+                        if (noop) continue;
+                        if (is_anl && u == 0) { isel_emit(isel, "XRL", wnames[wi], wnames[wi]); continue; }
+                        char im[16]; snprintf(im, sizeof(im), "#%u", u);
+                        isel_emit(isel, opm, wnames[wi], im);
+                    }
+                    return;
+                }
+            }
+        }
         int k2 = value_dr_base(ctx, s2);
         if (k2 < 0) {
             k2 = isel_temp_dr(isel, k);
@@ -753,17 +846,12 @@ static void emit_mul32(ISelContext* isel, Instr* ins, ValueName s1, ValueName s2
     else load_value_to_dr(isel, s2, 0);
     isel_emit(isel, "LCALL", "?C?LMUL", NULL);
     char *ret_sp = alloc_spill_w(isel, ins->dest);
-    char slo[80]; snprintf(slo, sizeof(slo), "(%s + 2)", ret_sp);
-    isel_emit(isel, "MOV", ret_sp, "WR4");     /* 结果 DR4 = WR4(hi):WR6(lo) */
-    isel_emit(isel, "MOV", slo, "WR6");
+    isel_emit(isel, "MOV", ret_sp, "DR4");     /* 单条 MOV dir16,DR4 (7A (k/4)F) */
     restore_live_regs_stack(isel);
     int kd = isel_alloc_dr(isel, ins->dest);
     if (kd >= 0) {
-        char wh[16], wl[16];
-        wr_name(wh, sizeof(wh), kd);
-        wr_name(wl, sizeof(wl), kd + 2);
-        isel_emit(isel, "MOV", wh, ret_sp);
-        isel_emit(isel, "MOV", wl, slo);
+        char dk[16]; snprintf(dk, sizeof(dk), "DR%d", kd);
+        isel_emit(isel, "MOV", dk, ret_sp);    /* 单条 MOV DRk,dir16 */
     }
     /* kd < 0: dest 已在 ret_sp 槽 */
 }
@@ -785,22 +873,16 @@ static void emit_divmod32(ISelContext* isel, Instr* ins, ValueName s1, ValueName
     else load_value_to_dr(isel, s2, 0);
     isel_emit(isel, "LCALL", helper, NULL);
     char *ret_sp = alloc_spill_w(isel, ins->dest);
-    char slo[80]; snprintf(slo, sizeof(slo), "(%s + 2)", ret_sp);
-    if (want_mod) {                            /* 余数 DR0 = WR0(hi):WR2(lo) */
-        isel_emit(isel, "MOV", ret_sp, "WR0");
-        isel_emit(isel, "MOV", slo, "WR2");
-    } else {                                   /* 商 DR4 = WR4(hi):WR6(lo) */
-        isel_emit(isel, "MOV", ret_sp, "WR4");
-        isel_emit(isel, "MOV", slo, "WR6");
+    if (want_mod) {                            /* 余数 DR0 (单条 MOV dir16,DR0) */
+        isel_emit(isel, "MOV", ret_sp, "DR0");
+    } else {                                   /* 商 DR4 (单条 MOV dir16,DR4) */
+        isel_emit(isel, "MOV", ret_sp, "DR4");
     }
     restore_live_regs_stack(isel);
     int kd = isel_alloc_dr(isel, ins->dest);
     if (kd >= 0) {
-        char wh[16], wl[16];
-        wr_name(wh, sizeof(wh), kd);
-        wr_name(wl, sizeof(wl), kd + 2);
-        isel_emit(isel, "MOV", wh, ret_sp);
-        isel_emit(isel, "MOV", wl, slo);
+        char dk[16]; snprintf(dk, sizeof(dk), "DR%d", kd);
+        isel_emit(isel, "MOV", dk, ret_sp);    /* 单条 MOV DRk,dir16 */
     }
 }
 
@@ -828,26 +910,31 @@ static void helper_emit_label(ISelContext* hi, const char* name) {
 /* 无符号 32 位除法核心: q=DR4 (→商), b=DR0, r=DR12 (→余); 32 轮展开。
  * 只用 Keil 验证形态: ADD DRk,DRk / CMP·SUB DRk,DRk / INC WRj,#1。 */
 static void emit_udiv32_core_asm(ISelContext* hi, int* lseq) {
+    /* 计数循环 (A = 计数器; 32 轮): 展开版 351 条约 807B, 循环版 ~16 条约 40B。
+     * A=R11 在 helper 内不存任何状态 (符号字节在 R8/R9), DEC A = 0x14 (Keil 写法)。 */
+    char l_loop[32], l1[32], l2[32], l3[32];
+    snprintf(l_loop, sizeof(l_loop), "?H%d", (*lseq)++);
+    snprintf(l1, sizeof(l1), "?H%d", (*lseq)++);
+    snprintf(l2, sizeof(l2), "?H%d", (*lseq)++);
+    snprintf(l3, sizeof(l3), "?H%d", (*lseq)++);
     isel_emit(hi, "SUB", "DR12", "DR12");      /* r = 0 */
-    for (int i = 0; i < 32; i++) {
-        char l1[32], l2[32], l3[32];
-        snprintf(l1, sizeof(l1), "?H%d", (*lseq)++);
-        snprintf(l2, sizeof(l2), "?H%d", (*lseq)++);
-        snprintf(l3, sizeof(l3), "?H%d", (*lseq)++);
-        isel_emit(hi, "ADD", "DR4", "DR4");    /* q <<= 1; CY = 被除数位 */
-        isel_emit(hi, "JNC", l1, NULL);
-        isel_emit(hi, "ADD", "DR12", "DR12");  /* r <<= 1 */
-        isel_emit(hi, "INC", "WR14", NULL);    /* r |= 1 (DR12 低字 = WR14) */
-        isel_emit(hi, "SJMP", l2, NULL);
-        helper_emit_label(hi, l1);
-        isel_emit(hi, "ADD", "DR12", "DR12");
-        helper_emit_label(hi, l2);
-        isel_emit(hi, "CMP", "DR12", "DR0");
-        isel_emit(hi, "JC", l3, NULL);
-        isel_emit(hi, "SUB", "DR12", "DR0");
-        isel_emit(hi, "INC", "WR6", NULL);     /* 商位 = 1 (DR4 低字 = WR6) */
-        helper_emit_label(hi, l3);
-    }
+    isel_emit(hi, "MOV", "A", "#32");
+    helper_emit_label(hi, l_loop);
+    isel_emit(hi, "ADD", "DR4", "DR4");        /* q <<= 1; CY = 被除数位 */
+    isel_emit(hi, "JNC", l1, NULL);
+    isel_emit(hi, "ADD", "DR12", "DR12");      /* r <<= 1 */
+    isel_emit(hi, "INC", "WR14", NULL);        /* r |= 1 (DR12 低字 = WR14) */
+    isel_emit(hi, "SJMP", l2, NULL);
+    helper_emit_label(hi, l1);
+    isel_emit(hi, "ADD", "DR12", "DR12");
+    helper_emit_label(hi, l2);
+    isel_emit(hi, "CMP", "DR12", "DR0");
+    isel_emit(hi, "JC", l3, NULL);
+    isel_emit(hi, "SUB", "DR12", "DR0");
+    isel_emit(hi, "INC", "WR6", NULL);         /* 商位 = 1 (DR4 低字 = WR6) */
+    helper_emit_label(hi, l3);
+    isel_emit(hi, "DEC", "A", NULL);
+    isel_emit(hi, "JNE", l_loop, NULL);
 }
 
 void c251_emit_helpers(C251GenContext* ctx) {
@@ -1269,6 +1356,42 @@ static void emit_phi_copies(ISelContext* isel, int succ_id) {
     char pred_label[32];
     snprintf(pred_label, sizeof(pred_label), "block%d", isel->current_block_id);
 
+    /* 单拷贝快捷路径: 源值已在寄存器 (16 位 WR 或 32 位 DR) → 直接 MOV slot,reg,
+     * 免去 快照临时 `MOV WRt,WRs; MOV slot,WRt` 的中间拷贝 (Keil 验证 dir16,reg)。 */
+    {
+        Instr *only = NULL; int nphi = 0;
+        for (Iter pit = list_iter(succ->phis); !iter_end(pit);) {
+            Instr *phi = iter_next(&pit);
+            if (!phi || phi->op != IROP_PHI || !phi->args || !phi->labels) continue;
+            nphi++;
+            only = phi;
+        }
+        if (nphi == 1 && only) {
+            int idx = -1;
+            for (int i = 0; i < (int)list_len(only->labels); i++) {
+                const char *l = (const char*)list_get(only->labels, i);
+                if (l && strcmp(l, pred_label) == 0) { idx = i; break; }
+            }
+            if (idx >= 0 && idx < (int)list_len(only->args)) {
+                ValueName src = *(ValueName*)list_get(only->args, idx);
+                char *sp = c251_value_spill(ctx, only->dest);
+                if (!sp) sp = alloc_spill_w(isel, only->dest);
+                int is32 = value_is_32(ctx, only->dest) || value_is_32(ctx, src);
+                int r = isel_value_reg(ctx, src);
+                if (r >= 0 && is32 && (r == 0 || r == 4 || r == 12)) {
+                    char ds[16]; snprintf(ds, sizeof(ds), "DR%d", r);
+                    isel_emit(isel, "MOV", sp, ds);        /* dir16,DRk (4B) */
+                    return;
+                }
+                if (r >= 0 && !is32) {
+                    char ws[16]; wr_name(ws, sizeof(ws), r);
+                    isel_emit(isel, "MOV", sp, ws);        /* dir16,WRj (4B) */
+                    return;
+                }
+                /* 无寄存器绑定 (槽/常量): 落到下面的快照路径 */
+            }
+        }
+    }
     /* 阶段 1：收集 (src, dest_slot) 对，并把源值快照到独立临时寄存器
      * （load_value_to_wr 处理源在寄存器/槽/常量三种情况；每个拷贝独立临时，互不干扰）。
      * 32 位 phi: 快照两字 (高 → tmp2, 低 → tmp), 阶段 2 写 slot=高字 / slot+2=低字。 */
@@ -1506,8 +1629,18 @@ static void emit_cmp(ISelContext* isel, Instr* ins, ValueName s1, ValueName s2, 
             if (s1 < 0 && has_imm_label(ins)) materialize_imm32_to_dr(isel, ins->imm.ival, k1);
             else if (load_value_to_dr(isel, s1, k1) < 0) return;
         }
-        int k2 = isel_value_reg(ctx, s2);
-        if (!(k2 >= 0 && value_is_32(ctx, s2))) {
+        char d1[16], d2[16];
+        snprintf(d1, sizeof(d1), "DR%d", k1);
+        int k2 = value_dr_base(ctx, s2);
+        if (k2 < 0) {
+            /* 常量且可用 DRk,#data16 → CMP DRk,#imm (BE (k/4)8/0xC, Keil 验证), 省临时 DR */
+            int64_t cv2;
+            char immstr[32];
+            if (isel_const_of(ctx, ins, s2, &cv2) && isel_value_reg(ctx, s2) < 0 &&
+                dr_imm16_str((unsigned long)cv2, immstr, sizeof(immstr))) {
+                isel_emit(isel, "CMP", d1, immstr);
+                return;
+            }
             k2 = isel_temp_dr(isel, k1);
             if (k2 < 0) { c251_error("c251 isel: DR 耗尽 (CMP32 rhs)"); return; }
             if (s2 < 0 && has_imm_label(ins)) {
@@ -1517,8 +1650,6 @@ static void emit_cmp(ISelContext* isel, Instr* ins, ValueName s1, ValueName s2, 
                 return;
             }
         }
-        char d1[16], d2[16];
-        snprintf(d1, sizeof(d1), "DR%d", k1);
         snprintf(d2, sizeof(d2), "DR%d", k2);
         isel_emit(isel, "CMP", d1, d2);
         return;
@@ -2951,9 +3082,9 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             wr_name(whi, sizeof(whi), k);
             wr_name(wlo, sizeof(wlo), k + 2);
             if (sym) {
-                char symlo[80]; snprintf(symlo, sizeof(symlo), "(%s + 2)", sym);
-                isel_emit(isel, "MOV", whi, sym);      /* 高字 (大端: sym 起) */
-                isel_emit(isel, "MOV", wlo, symlo);    /* 低字 */
+                /* 单条 MOV DRk,dir16 (7E (k/4)F, Keil 验证: 7E1F0000 MOV DR4,out) */
+                char dk[16]; snprintf(dk, sizeof(dk), "DR%d", k);
+                isel_emit(isel, "MOV", dk, sym);
             } else {
                 /* 指针间接: @WRj (高字) / @WRj+2 (低字) */
                 const char *fold_sym = NULL; int fold_off = 0;
@@ -3148,18 +3279,26 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 int tmp = isel_temp_wr(isel, -1, -1);
                 char tbuf[16]; wr_name(tbuf, sizeof(tbuf), tmp);
                 if (ssz >= 4) {
-                    /* long 常量写: 高字 → sym, 低字 → (sym+2) */
-                    unsigned long vv = (unsigned long)ins->imm.ival;
-                    char ihi[32], ilo[32];
-                    snprintf(ihi, sizeof(ihi), "#0x%04lX", (vv >> 16) & 0xFFFF);
-                    snprintf(ilo, sizeof(ilo), "#0x%04lX", vv & 0xFFFF);
-                    char symlo[80]; snprintf(symlo, sizeof(symlo), "(%s + 2)", sym);
-                    int tmp2 = isel_temp_wr(isel, tmp, -1);
-                    char tbuf2[16]; wr_name(tbuf2, sizeof(tbuf2), tmp2);
-                    isel_emit(isel, "MOV", tbuf, ihi);
-                    isel_emit(isel, "MOV", sym, tbuf);
-                    isel_emit(isel, "MOV", tbuf2, ilo);
-                    isel_emit(isel, "MOV", symlo, tbuf2);
+                    /* long 常量写: 常量 → 临时 DR → 单条 MOV dir16,DRk
+                     * (SUB d,d / MOV DRk,#imm16 / 2×MOV + 1 条存, 比 4 条 MOV 小) */
+                    int kt = isel_take_dr(isel, NULL, 0);
+                    if (kt >= 0) {
+                        materialize_imm32_to_dr(isel, ins->imm.ival, kt);
+                        char dk[16]; snprintf(dk, sizeof(dk), "DR%d", kt);
+                        isel_emit(isel, "MOV", sym, dk);
+                    } else {
+                        unsigned long vv = (unsigned long)ins->imm.ival;
+                        char ihi[32], ilo[32];
+                        snprintf(ihi, sizeof(ihi), "#0x%04lX", (vv >> 16) & 0xFFFF);
+                        snprintf(ilo, sizeof(ilo), "#0x%04lX", vv & 0xFFFF);
+                        char symlo[80]; snprintf(symlo, sizeof(symlo), "(%s + 2)", sym);
+                        int tmp2 = isel_temp_wr(isel, tmp, -1);
+                        char tbuf2[16]; wr_name(tbuf2, sizeof(tbuf2), tmp2);
+                        isel_emit(isel, "MOV", tbuf, ihi);
+                        isel_emit(isel, "MOV", sym, tbuf);
+                        isel_emit(isel, "MOV", tbuf2, ilo);
+                        isel_emit(isel, "MOV", symlo, tbuf2);
+                    }
                 } else if (ssz <= 1) {
                     char rbuf[16]; snprintf(rbuf, sizeof(rbuf), "R%d", tmp + 1);
                     char imm[32]; snprintf(imm, sizeof(imm), "#%lld", ins->imm.ival & 0xFF);
@@ -3364,9 +3503,15 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
         }
         int ssz = sym_size_of(ctx, sym);
         if (ssz >= 4) {
-            /* long 符号写: 高字 → sym, 低字 → (sym+2) */
-            char symlo[80]; snprintf(symlo, sizeof(symlo), "(%s + 2)", sym);
             int vk = value_dr_base(ctx, val);
+            if (vk >= 0) {
+                /* DR 绑定: 单条 MOV dir16,DRk (7A (k/4)F, Keil 验证: 7A1F0000 MOV g,DR4) */
+                char dsrc[16]; snprintf(dsrc, sizeof(dsrc), "DR%d", vk);
+                isel_emit(isel, "MOV", sym, dsrc);
+                break;
+            }
+            /* 值不在 DR: 高字 → sym, 低字 → (sym+2) */
+            char symlo[80]; snprintf(symlo, sizeof(symlo), "(%s + 2)", sym);
             int thi, tlo;
             if (vk >= 0) { thi = vk; tlo = vk + 2; }
             else {
@@ -3613,11 +3758,25 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             if (ssz >= 4) {
                 /* long→long (拷贝/无操作): 完整复制 */
                 load_value_to_dr(isel, s, k);
-            } else {
-                /* 窄 → long: 低字 = 源, 高字 = 符号/零扩展 */
+            } else if (ssz == 2) {
+                /* 16→32: 低字 = 源; 高字符号/零扩展 (Keil g4 实测:
+                 * i2l = MOVS WRj,Rm; u2l = XRL WRj,WRj) — 代替 CMP+Jcc 分支链 */
                 load_value_to_wr(isel, s, k + 2);
                 if (ins->op == IROP_SEXT && !value_decl_unsigned(ctx, s)) {
-                    /* 符号扩展: CMP 源,#0; JSGE; MOV #FFFF */
+                    /* Keil g4 i2l  idiom: MOVS WRhi,R(源高字节) → 高字 = sext8(源高字节),
+                     * 其高字节 R(k) 变成符号掩码 0x00/0xFF; 再 MOVS WRhi,R(k) → 0x0000/0xFFFF */
+                    char rhi[8], rmask[8];
+                    snprintf(rhi, sizeof(rhi), "R%d", k + 2);
+                    snprintf(rmask, sizeof(rmask), "R%d", k);
+                    isel_emit(isel, "MOVS", whi, rhi);
+                    isel_emit(isel, "MOVS", whi, rmask);
+                } else {
+                    isel_emit(isel, "XRL", whi, whi);    /* 高字清零 (2B) */
+                }
+            } else {
+                /* 8 位 → long: 低字 = 源, 高字符号/零扩展 */
+                load_value_to_wr(isel, s, k + 2);
+                if (ins->op == IROP_SEXT && !value_decl_unsigned(ctx, s)) {
                     char *l_sk = isel_new_label(isel, "?SX");
                     int r = isel_value_reg(ctx, s);
                     int tw = (r >= 0) ? r : k + 2;
@@ -3629,7 +3788,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                     isel_emit_label(isel, l_sk);
                     free(l_sk);
                 } else {
-                    isel_emit(isel, "MOV", whi, "#0");
+                    isel_emit(isel, "XRL", whi, whi);
                 }
             }
             if (kt >= 0) {

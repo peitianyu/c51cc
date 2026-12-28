@@ -354,14 +354,27 @@ static void regop2_generic(MCS251 *c, int op, uint8_t b1)
         default: break;
         }
         break; }
-    case 0xC: case 0x8: { /* DRk,#data16 (0data16 / 1data16) */
+    case 0xC: case 0x8: { /* DRk,#data16: kind 0x8 = 0data16 (高位 0), 0xC = 1data16 (高位 0xFFFF)
+                           * Keil g7 实测: BE0CFFFF = CMP DR0,#-1; BE0803E8 = CMP DR0,#1000 */
         int k = idx * 4;
-        uint16_t data = fetch16be(c);
+        uint16_t lo16 = fetch16be(c);
+        uint32_t data = (kind == 0xC) ? (0xFFFF0000u | lo16) : (uint32_t)lo16;
         if (op == OP_MOV) { mcs251_st_drk32(c, k, data); return; }
-        if (op == OP_CMP) {
-            uint32_t a = mcs251_ld_drk32(c, k);
-            uint32_t r = a - data;
-            mcs251_subw_flags(c, r, a, data, 0, 4);
+        uint32_t a = mcs251_ld_drk32(c, k);
+        uint32_t r;
+        switch (op) {
+        case OP_ADD: r = a + data; mcs251_addw_flags(c, r, a, data, 0, 4);
+                     mcs251_st_drk32(c, k, r); break;
+        case OP_SUB: r = a - data; mcs251_subw_flags(c, r, a, data, 0, 4);
+                     mcs251_st_drk32(c, k, r); break;
+        case OP_CMP: r = a - data; mcs251_subw_flags(c, r, a, data, 0, 4); break;
+        case OP_ORL: r = a | data; mcs251_logicw_flags(c, r, 4);
+                     mcs251_st_drk32(c, k, r); break;
+        case OP_ANL: r = a & data; mcs251_logicw_flags(c, r, 4);
+                     mcs251_st_drk32(c, k, r); break;
+        case OP_XRL: r = a ^ data; mcs251_logicw_flags(c, r, 4);
+                     mcs251_st_drk32(c, k, r); break;
+        default: break;
         }
         break; }
     case 0x1: { /* Rm,dir8 */

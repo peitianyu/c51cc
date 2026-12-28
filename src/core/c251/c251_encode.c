@@ -184,6 +184,127 @@ static int invert_jcc(int opcode) {
     return -1;  /* SJMP 等无条件跳转 */
 }
 
+static const char* arg(const AsmInstr *ins, int i);   /* 前向声明 (定义在后) */
+
+/* 反转后的条件跳转 opcode → 助记符 (与 rel_jump_opcode 互逆) */
+static const char* jcc_mnemonic(int opcode) {
+    switch (opcode) {
+        case 0x68: return "JE";   case 0x78: return "JNE";
+        case 0x38: return "JG";   case 0x28: return "JLE";
+        case 0x48: return "JSL";  case 0x58: return "JSGE";
+        case 0x08: return "JSLE"; case 0x18: return "JSG";
+        case 0x40: return "JC";   case 0x50: return "JNC";
+        case 0x60: return "JZ";   case 0x70: return "JNZ";
+        case 0x80: return "SJMP";
+    }
+    return NULL;
+}
+
+/* 标签指令是否等于 name (标签文本 "name:") */
+static int label_is(const AsmInstr *ins, const char *name) {
+    if (!ins || !ins->op || !name) return 0;
+    size_t n = strlen(name);
+    return strncmp(ins->op, name, n) == 0 && ins->op[n] == ':';
+}
+
+static void free_asminstr_simple(AsmInstr *ai) {
+    if (!ai) return;
+    if (ai->args) {
+        list_free(ai->args);      /* 释放 arg 字符串 + 节点 */
+        free(ai->args);
+    }
+    if (ai->ssa) free(ai->ssa);
+    free(ai->op);
+    free(ai);
+}
+
+/* 跳转 peephole (语义等价, 只在组装后的 asm 指令表上做):
+ *  (a) 删除目标为「下一条可达指令之前紧邻标签」的 SJMP (贯穿跳转, 2B/处)
+ *  (b) `Jcc L1; SJMP L2; <标签...含 L1>` → `J!cc L2; <标签...含 L1>` (省 SJMP, 2B/处)
+ *  幂等: c251_gen 与 c251_write_hex 都会调 c251_encode, 第二次跑不会再有匹配。 */
+static void peephole_jumps(Section *sec) {
+    if (!sec || !sec->asminstrs) return;
+    int m = (int)list_len(sec->asminstrs);
+    if (m < 2) return;
+    AsmInstr **arr = malloc(sizeof(AsmInstr*) * m);
+    int *keep = calloc(m, sizeof(int));
+    int cnt = 0;
+    for (Iter it = list_iter(sec->asminstrs); !iter_end(it);) {
+        AsmInstr *ai = iter_next(&it);
+        if (!ai) continue;
+        arr[cnt] = ai; keep[cnt] = 1; cnt++;
+    }
+    /* (b) Jcc L1; SJMP L2 (后随标签含 L1) → J!cc L2 */
+    for (int i = 0; i + 1 < cnt; i++) {
+        if (!keep[i]) continue;
+        int jop = rel_jump_opcode(arr[i]->op);
+        if (jop < 0 || jop == 0x80) continue;
+        const char *L1 = arg(arr[i], 0);
+        if (!L1) continue;
+        int j = i + 1;
+        while (j < cnt && !keep[j]) j++;
+        if (j >= cnt || !arr[j]->op || strcmp(arr[j]->op, "SJMP") != 0) continue;
+        const char *L2 = arg(arr[j], 0);
+        if (!L2) continue;
+        int inv = invert_jcc(jop);
+        const char *newmn = inv >= 0 ? jcc_mnemonic(inv) : NULL;
+        if (!newmn) continue;
+        /* 倒转后贯穿目标须是 L1: SJMP 之后(跳过标签)的标签集合里含 L1 */
+        int fall_ok = 0;
+        for (int k = j + 1; k < cnt; k++) {
+            if (!keep[k]) continue;
+            if (is_label_instr(arr[k])) {
+                if (label_is(arr[k], L1)) { fall_ok = 1; break; }
+                continue;
+            }
+            break;
+        }
+        if (!fall_ok) continue;
+        /* 改 Jcc → J!cc L2 */
+        char *dup = strdup(newmn);
+        free(arr[i]->op);
+        arr[i]->op = dup;
+        if (arr[i]->args && list_len(arr[i]->args) > 0) {
+            char *oldarg = (char*)list_get(arr[i]->args, 0);
+            list_set(arr[i]->args, 0, strdup(L2));
+            free(oldarg);
+        }
+        keep[j] = 0;   /* 删 SJMP */
+    }
+    /* (a) 删贯穿 SJMP: 后继第一个可达标签含目标 */
+    for (int i = 0; i < cnt; i++) {
+        if (!keep[i]) continue;
+        if (!arr[i]->op || strcmp(arr[i]->op, "SJMP") != 0) continue;
+        const char *L = arg(arr[i], 0);
+        if (!L) continue;
+        int hit = 0;
+        for (int k = i + 1; k < cnt; k++) {
+            if (!keep[k]) continue;
+            if (is_label_instr(arr[k])) {
+                if (label_is(arr[k], L)) { hit = 1; break; }
+                continue;
+            }
+            break;
+        }
+        if (hit) keep[i] = 0;
+    }
+    /* 重建 asminstrs */
+    List *nl = make_list();
+    for (int i = 0; i < cnt; i++) {
+        if (keep[i]) list_push(nl, arr[i]);
+        else free_asminstr_simple(arr[i]);
+    }
+    /* 释放旧列表节点 (元素已移到 nl / 已 free, 不能用 list_free) */
+    {
+        struct __ListNode *node = ((List*)sec->asminstrs)->head;
+        while (node) { struct __ListNode *nxt = node->next; free(node); node = nxt; }
+        free(sec->asminstrs);
+    }
+    sec->asminstrs = nl;
+    free(arr);
+    free(keep);
+}
+
 /* 跳转序号是否已在降级集合中（重编码时决定发射 LJMP 序列） */
 static int seq_is_degraded(List *degraded_seqs, int seq) {
     if (!degraded_seqs) return 0;
@@ -476,6 +597,14 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
                       (unsigned char)((addr >> 8) & 0xFF), (unsigned char)(addr & 0xFF));
                 return 0;
             }
+            if (d1 >= 0 && a2 && a2[0] == '#') {
+                /* MOV DRk,#imm16 (Keil g6: 7E180001 MOV DR4,#01H) — 高位字 0, 零扩展 */
+                imm = parse_imm(a2, &ok);
+                if (!ok || imm < 0 || imm > 0xFFFF) return -1;
+                emit4(st, 0x7E, (unsigned char)(((d1 / 4) << 4) | 0x8),
+                      (unsigned char)((imm >> 8) & 0xFF), (unsigned char)(imm & 0xFF));
+                return 0;
+            }
             if (d2 >= 0 && a1 && a1[0] != '#' && is_symbol_arg(a1)) {
                 unsigned addr = symbol_addr(st, a1);
                 emit4(st, 0x7A, (unsigned char)(((d2 / 4) << 4) | 0x0F),
@@ -738,6 +867,39 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
         return -1; /* 未支持的 MOV 形态（M2 扩展） */
     }
 
+    /* DRk,#data16 形态 (Keil g6/g7/g8 实测): opcode = reg,op2 族 (2E/9E/4E/5E/6E/BE),
+     * b1 = ((k/4)<<4) | kind; kind 0x8 = 0data16 (高位 0), 0xC = 1data16 (高位 0xFFFF)。
+     * 立即数为负 ([-32768,-1]) 用 0xC; 0..0xFFFF 用 0x8。 */
+    if (op[0] && (!strcmp(op, "ADD") || !strcmp(op, "SUB") || !strcmp(op, "CMP") ||
+                  !strcmp(op, "ORL") || !strcmp(op, "ANL") || !strcmp(op, "XRL"))) {
+        int d1 = parse_dr(a1);
+        if (d1 >= 0 && a2 && a2[0] == '#') {
+            long long iv = 0; int iok = 0;
+            iv = parse_imm(a2, &iok);
+            if (iok) {
+                unsigned char base;
+                if (!strcmp(op, "ADD")) base = 0x2E;
+                else if (!strcmp(op, "SUB")) base = 0x9E;
+                else if (!strcmp(op, "CMP")) base = 0xBE;
+                else if (!strcmp(op, "ORL")) base = 0x4E;
+                else if (!strcmp(op, "ANL")) base = 0x5E;
+                else base = 0x6E;
+                if (iv >= 0 && iv <= 0xFFFF) {
+                    emit4(st, base, (unsigned char)(((d1 / 4) << 4) | 0x8),
+                          (unsigned char)((iv >> 8) & 0xFF), (unsigned char)(iv & 0xFF));
+                    return 0;
+                }
+                if (iv >= -32768 && iv < 0) {
+                    unsigned u = (unsigned)(iv & 0xFFFF);
+                    emit4(st, base, (unsigned char)(((d1 / 4) << 4) | 0xC),
+                          (unsigned char)((u >> 8) & 0xFF), (unsigned char)(u & 0xFF));
+                    return 0;
+                }
+            }
+            return -1;
+        }
+    }
+
     if (!strcmp(op, "ADD")) {
         /* 32 位: ADD DRk,DRk = 2F (k1/4)4|(k2/4) (regop2 dword) */
         int d1 = parse_dr(a1), d2 = parse_dr(a2);
@@ -871,19 +1033,32 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
         return -1;
     }
 
-    if (!strcmp(op, "INC")) {
-        /* INC WRj,#1: 0B (j/2)4 (sel=1 word, ss=0 shortv=1; functional.py inc_wr_1)
-         * INC DRk: 0B (k/4)C (sel=3 dword, ss=0 → shortv=1) */
+    if (!strcmp(op, "INC") || !strcmp(op, "DEC")) {
+        /* INC/DEC reg,#short (0x0B/0x1B): enc 低半字节 = (sel<<2)|ss
+         *   sel: 1=WRj, 3=DRk;  ss: 0→1, 1→2, 2→4  (Keil g6/g7: 0B1C INC DR4,#1,
+         *   0B1D INC DR4,#02H, 1B24 DEC WR4,#01H) */
+        int is_dec = !strcmp(op, "DEC");
+        unsigned char opc = is_dec ? 0x1B : 0x0B;
+        int immv = 1;
+        if (a2 && a2[0] == '#') {
+            imm = parse_imm(a2, &ok);
+            if (!ok) return -1;
+            immv = (int)imm;
+        }
+        if (immv != 1 && immv != 2 && immv != 4) return -1;
+        int ss = (immv == 1) ? 0 : (immv == 2) ? 1 : 2;
         int d = parse_dr(a1);
         if (d >= 0) {
-            emit2(st, 0x0B, (unsigned char)(((d / 4) << 4) | 0xC));
+            emit2(st, opc, (unsigned char)(((d / 4) << 4) | (3 << 2) | ss));
             return 0;
         }
         int r1 = parse_reg(a1, &w1);
-        if (r1 >= 0 && w1)
-            emit2(st, 0x0B, (unsigned char)(((r1 / 2) << 4) | 0x4));
-        else return -1;
-        return 0;
+        if (r1 >= 0 && w1) {
+            emit2(st, opc, (unsigned char)(((r1 / 2) << 4) | (1 << 2) | ss));
+            return 0;
+        }
+        if (is_dec && a1 && !strcmp(a1, "A")) { emit1(st, 0x14); return 0; }
+        return -1;
     }
 
     if (!strcmp(op, "CMP")) {
@@ -1033,6 +1208,7 @@ void c251_encode(C251GenContext* ctx, ObjFile* obj) {
     for (Iter sit = list_iter(obj->sections); !iter_end(sit);) {
         Section *sec = iter_next(&sit);
         if (!sec || sec->kind != SEC_CODE || !sec->asminstrs) continue;
+        peephole_jumps(sec);   /* 贯穿 SJMP / Jcc+SJMP 反转 (幂等) */
         /* rel8 越界降级决策（跨轮次保留）：List<int*> 跳转序号 */
         List *degraded_seqs = make_list();
         for (int round = 0; round < 20; round++) {
