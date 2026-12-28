@@ -1578,6 +1578,75 @@ static void peephole_call_saves(Section *sec) {
     free(arr);
 }
 
+/* (d) RET 前寄存器合并: "<op> WRx ...; MOV WR6,WRx; RET" → "<op> WR6 ...; RET"
+ * WRx 在 RET 前同块死亡 (RET 终止块; 块间寄存器不保活), 改写目的寄存器等价。
+ * 仅处理不改 partner 的简单 op; MUL/DIV 跳过; 其他操作数出现 WRx 时跳过。 */
+static void peephole_ret_reg(Section *sec) {
+    if (!sec || !sec->asminstrs) return;
+    int n = (int)list_len(sec->asminstrs);
+    if (n < 3) return;
+    AsmInstr **arr = malloc(sizeof(AsmInstr*) * n);
+    int cnt = 0;
+    for (Iter it = list_iter(sec->asminstrs); !iter_end(it);) {
+        AsmInstr *ai = iter_next(&it);
+        if (ai) arr[cnt++] = ai;
+    }
+    char *drop = calloc(cnt, 1);
+    int ndrop = 0;
+    /* 仅纯写目的 op: ALU (ADD/SUB/ANL/ORL/XRL/INC/DEC) 是读改写 (dest += src),
+     * 改目的寄存器会丢掉源值与旧 dest 的复制, 不能合并 */
+    static const char *const okops[] = {
+        "MOV", "MOVZ", "MOVS", NULL
+    };
+    for (int i = 1; i + 1 < cnt; i++) {
+        AsmInstr *mi = arr[i];
+        if (!mi || !mi->op || strcmp(mi->op, "MOV") != 0) continue;
+        const char *a0 = arg(mi, 0), *a1 = arg(mi, 1);
+        if (!a0 || !a1 || strcmp(a0, "WR6") != 0) continue;
+        if (strncmp(a1, "WR", 2) != 0 || !isdigit((unsigned char)a1[2])) continue;
+        if (!strcmp(a1, "WR6")) continue;
+        AsmInstr *nx = arr[i + 1];
+        if (!nx || !nx->op || strcmp(nx->op, "RET") != 0) continue;
+        AsmInstr *pr = arr[i - 1];
+        if (!pr || !pr->op) continue;
+        bool opok = false;
+        for (int k = 0; okops[k]; k++) if (!strcmp(pr->op, okops[k])) { opok = true; break; }
+        if (!opok) continue;
+        if (is_label_instr(pr)) continue;
+        const char *p0 = arg(pr, 0);
+        if (!p0 || strcmp(p0, a1) != 0) continue;
+        /* 其他操作数不得出现 WRx */
+        bool conflict = false;
+        if (pr->args) {
+            int idx = 0;
+            for (Iter it = list_iter(pr->args); !iter_end(it);) {
+                const char *a = iter_next(&it);
+                if (idx >= 1 && a && strcmp(a, a1) == 0) { conflict = true; break; }
+                idx++;
+            }
+        }
+        if (conflict) continue;
+        char *dup = strdup("WR6");
+        free((char*)p0);
+        list_set(pr->args, 0, dup);
+        drop[i] = 1;
+        ndrop++;
+    }
+    if (ndrop > 0) {
+        List *nl = make_list();
+        for (int i = 0; i < cnt; i++) {
+            if (drop[i]) { free_asminstr_simple(arr[i]); continue; }
+            list_push(nl, arr[i]);
+        }
+        struct __ListNode *node = ((List*)sec->asminstrs)->head;
+        while (node) { struct __ListNode *nxt = node->next; free(node); node = nxt; }
+        free(sec->asminstrs);
+        sec->asminstrs = nl;
+    }
+    free(drop);
+    free(arr);
+}
+
 void c251_encode(C251GenContext* ctx, ObjFile* obj) {
     if (!obj) return;
     (void)ctx;
@@ -1595,6 +1664,7 @@ void c251_encode(C251GenContext* ctx, ObjFile* obj) {
         peephole_jumps(sec);   /* 贯穿 SJMP / Jcc+SJMP 反转 (幂等) */
         peephole_arith_short(sec);   /* ADD/SUB #1|2|4 → INC/DEC; CMP #0 → ORL (幂等) */
         peephole_call_saves(sec);    /* call 保存集按本地 callee clobber 裁剪 */
+        peephole_ret_reg(sec);       /* RET 前 <op> WRx; MOV WR6,WRx → 直接写 WR6 */
         /* rel8 越界降级决策（跨轮次保留）：List<int*> 跳转序号 */
         List *degraded_seqs = make_list();
         for (int round = 0; round < 20; round++) {
