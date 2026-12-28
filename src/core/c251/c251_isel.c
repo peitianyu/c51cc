@@ -1326,29 +1326,23 @@ static void load_u8_to_r(ISelContext* isel, ValueName v, int r) {
     isel_emit(isel, "MOV", rn, "#0");
 }
 
-/* 调用前活值压栈（caller-saves + 递归安全）：逆序 PUSH 活值 WR 对（WR6,WR4,WR2,WR0）
- * 字节序: WRj 大端 = Rj(高):R(j+1)(低)，PUSH 高字节在前（栈顶=低字节，POP 先取低） */
+/* 调用前活值压栈（caller-saves + 递归安全）：逆序 PUSH 活值 WR 对（WR14..WR0）
+ * 单条 PUSH WRj = CA ((j/2)<<4|9) 保存两字节 (Keil golden isr2 同形: PUSH WR6=CA39) */
 static void save_live_regs_stack(ISelContext* isel) {
     for (int i = 7; i >= 0; i--) {
         if (isel->reg_val[i] >= 0) {
-            char rh[8], rl[8];
-            snprintf(rh, sizeof(rh), "R%d", i * 2);
-            snprintf(rl, sizeof(rl), "R%d", i * 2 + 1);
-            isel_emit(isel, "PUSH", rh, NULL);
-            isel_emit(isel, "PUSH", rl, NULL);
+            char wb[8]; snprintf(wb, sizeof(wb), "WR%d", i * 2);
+            isel_emit(isel, "PUSH", wb, NULL);
         }
     }
 }
 
-/* 调用后恢复：正序 POP（先低字节后高字节，逆压栈序） */
+/* 调用后恢复：正序 POP WR（逆压栈序） */
 static void restore_live_regs_stack(ISelContext* isel) {
     for (int i = 0; i < 8; i++) {
         if (isel->reg_val[i] >= 0) {
-            char rh[8], rl[8];
-            snprintf(rh, sizeof(rh), "R%d", i * 2);
-            snprintf(rl, sizeof(rl), "R%d", i * 2 + 1);
-            isel_emit(isel, "POP", rl, NULL);
-            isel_emit(isel, "POP", rh, NULL);
+            char wb[8]; snprintf(wb, sizeof(wb), "WR%d", i * 2);
+            isel_emit(isel, "POP", wb, NULL);
         }
     }
 }
@@ -1367,8 +1361,7 @@ static List* save_spill_slots_stack(ISelContext* isel) {
         const char *sp = (const char*)list_get(slots, i);
         if (!sp || !sp[0]) continue;
         isel_emit(isel, "MOV", "WR6", sp);
-        isel_emit(isel, "PUSH", "R6", NULL);
-        isel_emit(isel, "PUSH", "R7", NULL);
+        isel_emit(isel, "PUSH", "WR6", NULL);
     }
     return slots;
 }
@@ -1381,8 +1374,7 @@ static void restore_spill_slots_stack(ISelContext* isel, List *slots) {
     for (int i = 0; i < list_len(slots); i++) {
         const char *sp = (const char*)list_get(slots, i);
         if (!sp || !sp[0]) continue;
-        isel_emit(isel, "POP", "R7", NULL);
-        isel_emit(isel, "POP", "R6", NULL);
+        isel_emit(isel, "POP", "WR6", NULL);
         isel_emit(isel, "MOV", sp, "WR6");
     }
     /* 只释放 list 外壳，不清除 elem（借用的 dict 值） */
@@ -1775,7 +1767,43 @@ static const char* invert_jcc_str(const char* jcc) {
     if (!strcmp(jcc, "JNC"))  return "JC";
     if (!strcmp(jcc, "JZ"))   return "JNZ";
     if (!strcmp(jcc, "JNZ"))  return "JZ";
+    if (!strcmp(jcc, "JB"))   return "JNB";
+    if (!strcmp(jcc, "JNB"))  return "JB";
     return NULL;
+}
+
+static void emit_jmp_edge(ISelContext* isel, int tid);
+
+/* 分支边发射（含 phi 拷贝 + fallthrough 利用）：
+ * 目标块是下一发射块（isel->next_block_id）时省 SJMP；真目标落空时反转条件。 */
+static void emit_branch_edges(ISelContext* isel, const char* jcc, int tid, int fid) {
+    if (tid == fid) { emit_jmp_edge(isel, tid); return; }
+    bool t_next = (tid >= 0 && tid == isel->next_block_id);
+    bool f_next = (fid >= 0 && fid == isel->next_block_id);
+    char t[32], f[32];
+    block_label_name(isel, t, sizeof(t), tid);
+    block_label_name(isel, f, sizeof(f), fid);
+    if (t_next && !f_next) {
+        const char *inv = invert_jcc_str(jcc);
+        if (inv) {
+            emit_phi_copies(isel, fid);
+            isel_emit(isel, inv, f, NULL);
+            emit_phi_copies(isel, tid);
+            return;
+        }
+    }
+    emit_phi_copies(isel, tid);
+    isel_emit(isel, jcc, t, NULL);
+    emit_phi_copies(isel, fid);
+    if (!f_next) isel_emit(isel, "SJMP", f, NULL);
+}
+
+/* 无条件边发射（含 phi 拷贝）：目标紧跟当前块时省 SJMP */
+static void emit_jmp_edge(ISelContext* isel, int tid) {
+    emit_phi_copies(isel, tid);
+    if (tid >= 0 && tid == isel->next_block_id) return;
+    char t[32]; block_label_name(isel, t, sizeof(t), tid);
+    isel_emit(isel, "SJMP", t, NULL);
 }
 
 /* 指令 args 是否使用值 v */
@@ -2697,15 +2725,9 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 isel_emit(isel, "MOV", "WR6", imm);
             }
         }
-        /* 中断函数 → RETI (恢复中断); 普通函数 → RET。中断 epilog: POP 逆序恢复 R0-R7 + PSW1 + PSW */
+        /* 中断函数 → RETI; 普通函数 → RET。ISR 的 epilog POP 由 isel_function
+         * 末尾按寄存器使用集合统一插在每个 RETI 之前（此处只发 RETI）。 */
         if (ctx->current_func && ctx->current_func->is_interrupt) {
-            /* 保存范围 R0-R15: 32 位 DR 基址含 DR12 = R12..R15, 16 位代码用 WR8-WR14 */
-            for (int rr = 15; rr >= 0; rr--) {
-                char rnm[8]; snprintf(rnm, sizeof(rnm), "R%d", rr);
-                isel_emit(isel, "POP", rnm, NULL);
-            }
-            isel_emit(isel, "POP", "0xD1", NULL);
-            isel_emit(isel, "POP", "0xD0", NULL);
             isel_emit(isel, "RETI", NULL, NULL);
         } else {
             isel_emit(isel, "RET", NULL, NULL);
@@ -3852,9 +3874,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             ? (const char*)list_get(ins->labels, 0) : NULL;
         int tid = parse_block_id(lbl);
         if (tid < 0) { c251_error("c251 isel: JMP 目标无法解析: %s\n", lbl ? lbl : "?"); break; }
-        emit_phi_copies(isel, tid);
-        char t[32]; block_label_name(isel, t, sizeof(t), tid);
-        isel_emit(isel, "SJMP", t, NULL);
+        emit_jmp_edge(isel, tid);
         break;
     }
     case IROP_BR: {
@@ -3881,9 +3901,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
         }
         if (cond_const) {
             int go_t = (cv != 0);
-            emit_phi_copies(isel, go_t ? tid : fid);
-            char t[32]; block_label_name(isel, t, sizeof(t), go_t ? tid : fid);
-            isel_emit(isel, "SJMP", t, NULL);
+            emit_jmp_edge(isel, go_t ? tid : fid);
             break;
         }
         /* sbit 位分支: cond = zext(load @bit) → JB bit, 真目标 (bit 置位跳真);
@@ -3904,13 +3922,24 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                     int lsaddr = 0, lsbit = -1;
                     if (lsym && sfr_lookup(ctx, (char*)lsym, &lsaddr, &lsbit) && lsbit >= 0) {
                         char ba[16]; snprintf(ba, sizeof(ba), "0x%02X", (unsigned char)(lsaddr | lsbit));
-                        /* JNB/JB 自身已编码取反, 真目标恒为 tid */
-                        emit_phi_copies(isel, tid);
-                        char t[32]; block_label_name(isel, t, sizeof(t), tid);
-                        isel_emit(isel, inv ? "JNB" : "JB", ba, t);
-                        emit_phi_copies(isel, fid);
-                        char f[32]; block_label_name(isel, f, sizeof(f), fid);
-                        isel_emit(isel, "SJMP", f, NULL);
+                        /* JNB/JB 自身已编码取反, 真目标恒为 tid; 目标紧跟时省 SJMP */
+                        bool bt_next = (tid == isel->next_block_id);
+                        bool bf_next = (fid == isel->next_block_id);
+                        if (bt_next && !bf_next && tid != fid) {
+                            emit_phi_copies(isel, fid);
+                            char f[32]; block_label_name(isel, f, sizeof(f), fid);
+                            isel_emit(isel, inv ? "JB" : "JNB", ba, f);
+                            emit_phi_copies(isel, tid);
+                        } else {
+                            emit_phi_copies(isel, tid);
+                            char t[32]; block_label_name(isel, t, sizeof(t), tid);
+                            isel_emit(isel, inv ? "JNB" : "JB", ba, t);
+                            emit_phi_copies(isel, fid);
+                            if (!bf_next) {
+                                char f[32]; block_label_name(isel, f, sizeof(f), fid);
+                                isel_emit(isel, "SJMP", f, NULL);
+                            }
+                        }
                         break;
                     }
                 }
@@ -3920,14 +3949,10 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
          * 模式 B（NE dest,0 → BR）中 BR 条件 = NE 结果（br_hint_ne_skip）。 */
         if (isel->br_hint_cond >= 0
             && (cond == isel->br_hint_cond || cond == isel->br_hint_ne_skip)) {
-            emit_phi_copies(isel, tid);
-            char t[32]; block_label_name(isel, t, sizeof(t), tid);
-            isel_emit(isel, isel->br_hint_jump, t, NULL);
-            emit_phi_copies(isel, fid);
-            char f[32]; block_label_name(isel, f, sizeof(f), fid);
-            isel_emit(isel, "SJMP", f, NULL);
+            char hint[8]; snprintf(hint, sizeof(hint), "%s", isel->br_hint_jump);
             isel->br_hint_cond = -1;
             isel->br_hint_ne_skip = -1;
+            emit_branch_edges(isel, hint, tid, fid);
             break;
         }
         /* 物化条件 → CMP #0 → JNE 真; SJMP 假 */
@@ -3941,12 +3966,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
         }
         char rbuf[16]; wr_name(rbuf, sizeof(rbuf), r);
         isel_emit(isel, "CMP", rbuf, "#0");
-        emit_phi_copies(isel, tid);
-        char t[32]; block_label_name(isel, t, sizeof(t), tid);
-        isel_emit(isel, "JNE", t, NULL);
-        emit_phi_copies(isel, fid);
-        char f[32]; block_label_name(isel, f, sizeof(f), fid);
-        isel_emit(isel, "SJMP", f, NULL);
+        emit_branch_edges(isel, "JNE", tid, fid);
         break;
     }
     case IROP_SELECT: {
@@ -4253,6 +4273,60 @@ void isel_block(ISelContext* isel, Block* block) {
     free(parr);
 }
 
+/* ---- 中断函数寄存器保存集分析 ----
+ * Keil C251 golden (docs/keil_golden; probe isr_psw.c) 只保存 ISR 体内写到的
+ * 寄存器，且不保存 PSW/PSW1（除非体内有破坏 CY/OV/AC 或 N/Z 的算术/比较）。
+ * 保存/恢复用 PUSH WRj 成对（2B）比两条 PUSH Rm（4B）省一半。 */
+static unsigned isr_reg_bits(const char *s) {
+    if (!s) return 0;
+    if (s[0] == 'A' && s[1] == '\0') return 1u << 11;   /* A = R11 */
+    if (s[0] == 'R') {
+        char *end; long v = strtol(s + 1, &end, 10);
+        if (*end == '\0' && v >= 0 && v <= 15) return 1u << v;
+        return 0;
+    }
+    if (s[0] == 'W' && s[1] == 'R') {
+        char *end; long v = strtol(s + 2, &end, 10);
+        if (*end == '\0' && v >= 0 && v <= 14) return (3u << v);
+        return 0;
+    }
+    if (s[0] == 'D' && s[1] == 'R') {
+        char *end; long v = strtol(s + 2, &end, 10);
+        if (*end == '\0' && v >= 0 && v <= 12) return (0xFu << v);
+        return 0;
+    }
+    return 0;
+}
+
+/* 该 asm op 是否写 arg1（目的操作数）；读类/分支/调用/压栈类不写寄存器 */
+static bool isr_op_writes_dest(const char *op) {
+    static const char *const rd[] = {
+        "CMP", "JB", "JNB", "JBC", "JC", "JNC", "JZ", "JNE", "JE", "JLE", "JG",
+        "JSL", "JSLE", "JSG", "JSGE", "SJMP", "LJMP", "AJMP", "LCALL", "ECALL",
+        "ACALL", "PUSH", "RET", "RETI", "NOP", NULL
+    };
+    for (int i = 0; rd[i]; i++) if (!strcmp(op, rd[i])) return false;
+    return true;
+}
+
+/* 该 asm op 是否破坏 PSW(CY/OV/AC)/PSW1(N/Z) */
+static bool isr_op_writes_flags(const char *op) {
+    static const char *const fw[] = {
+        "CMP", "ADD", "ADDC", "SUB", "SUBB", "MUL", "DIV",
+        "SRL", "SLL", "SRA", "RLC", "RRC", NULL
+    };
+    for (int i = 0; fw[i]; i++) if (!strcmp(op, fw[i])) return true;
+    return false;
+}
+
+static AsmInstr* isr_mk_instr(const char *op, const char *a1) {
+    AsmInstr *ai = calloc(1, sizeof(AsmInstr));
+    ai->op = strdup(op);
+    ai->args = make_list();
+    if (a1) list_push(ai->args, strdup(a1));
+    return ai;
+}
+
 void isel_function(C251GenContext* ctx, Func* func) {
     if (!ctx || !func) return;
     if (ctx->value_to_reg) { dict_free(ctx->value_to_reg, free); ctx->value_to_reg = make_dict(NULL); }
@@ -4360,17 +4434,12 @@ void isel_function(C251GenContext* ctx, Func* func) {
     snprintf(label, sizeof(label), "_%s:", func->name);
     isel_emit(&isel, label, NULL, NULL);
 
-    /* 中断函数 prolog: 保存 PSW(0xD0) + PSW1(0xD1, 含 N/Z 扩展标志 — JSL/JSGE 等
-     * 依赖 PSW1, ISR 内 CMP/算术会破坏被中断代码的标志) + 全部 R0-R7。
-     * PUSH PSW → PUSH PSW1 → PUSH R0..R7; RETI 前 POP 逆序恢复。 */
+    /* 中断函数 PUSH/POP 不在这里发：函数体生成完后按"体内实际写入的寄存器集合"
+     * 统一插入（Keil golden 只保存用到的寄存器；PUSH WR 成对 2B）。此处只记录
+     * 函数体起始锚点（函数标签之后的第一个节点）。 */
+    ListNode *isr_anchor = NULL;
     if (func->is_interrupt) {
-        isel_emit(&isel, "PUSH", "0xD0", NULL);
-        isel_emit(&isel, "PUSH", "0xD1", NULL);
-        /* 保存 R0-R15 (含 32 位 DR12 = R12..R15 与 16 位 WR8-WR14 活值) */
-        for (int rr = 0; rr < 16; rr++) {
-            char rnm[8]; snprintf(rnm, sizeof(rnm), "R%d", rr);
-            isel_emit(&isel, "PUSH", rnm, NULL);
-        }
+        isr_anchor = isel.sec->asminstrs ? isel.sec->asminstrs->tail : NULL;
     }
 
     /* main: 初始化 SP 到 EDATA 高位 (Keil STARTUP 行为; 避免 RET 弹栈到寄存器区 0x07,
@@ -4379,9 +4448,77 @@ void isel_function(C251GenContext* ctx, Func* func) {
         isel_emit(&isel, "MOV", "SP", "#0xDF");
     }
 
-    for (Iter it = list_iter(func->blocks); !iter_end(it);) {
-        Block* block = iter_next(&it);
+    for (int bi = 0; bi < (int)list_len(func->blocks); bi++) {
+        Block *block = (Block*)list_get(func->blocks, bi);
+        if (!block) continue;
+        /* fallthrough 优化：告知 isel 下一发射块 id（目标紧跟时省 SJMP/反转条件） */
+        isel.next_block_id = (bi + 1 < (int)list_len(func->blocks))
+            ? (int)((Block*)list_get(func->blocks, bi + 1))->id : -1;
         isel_block(&isel, block);
+    }
+
+    /* 中断函数：按体内写到的寄存器插入 prolog PUSH 与每个 RETI 前 epilog POP。
+     * 扫描范围 = isr_anchor 之后本函数生成的全部 asm 指令。 */
+    if (func->is_interrupt && sec && sec->asminstrs) {
+        List *L = sec->asminstrs;
+        unsigned mask = 0;
+        bool flagw = false, has_call = false;
+        for (ListNode *nd = isr_anchor ? isr_anchor->next : L->head; nd; nd = nd->next) {
+            AsmInstr *ai = (AsmInstr*)nd->elem;
+            if (!ai || !ai->op) continue;
+            if (!strcmp(ai->op, "LCALL") || !strcmp(ai->op, "ECALL")) { has_call = true; continue; }
+            if (isr_op_writes_flags(ai->op)) flagw = true;
+            if (!isr_op_writes_dest(ai->op)) continue;
+            if (ai->args && list_len(ai->args) > 0)
+                mask |= isr_reg_bits((const char*)list_get(ai->args, 0));
+        }
+        if (has_call) { mask = 0xFFFFu; flagw = true; }   /* callee 可用全部寄存器 + 标志 */
+        /* prolog PUSH: PSW/PSW1 先, 然后寄存器 0..15 (成对用 WR) */
+        ListNode *ins_pos = isr_anchor ? isr_anchor->next : L->head;
+        if (flagw) {
+            list_insert_before(L, ins_pos, isr_mk_instr("PUSH", "0xD0"));
+            list_insert_before(L, ins_pos, isr_mk_instr("PUSH", "0xD1"));
+        }
+        for (int r = 0; r < 16; r += 2) {
+            bool lo = (mask & (1u << r)) != 0;
+            bool hi = (mask & (1u << (r + 1))) != 0;
+            if (lo && hi) {
+                char wb[8]; snprintf(wb, sizeof(wb), "WR%d", r);
+                list_insert_before(L, ins_pos, isr_mk_instr("PUSH", wb));
+            } else if (lo) {
+                char rn[8]; snprintf(rn, sizeof(rn), "R%d", r);
+                list_insert_before(L, ins_pos, isr_mk_instr("PUSH", rn));
+            } else if (hi) {
+                char rn[8]; snprintf(rn, sizeof(rn), "R%d", r + 1);
+                list_insert_before(L, ins_pos, isr_mk_instr("PUSH", rn));
+            }
+        }
+        /* epilog POP: 插在每个 RETI 之前, 顺序与 PUSH 完全镜像 */
+        for (ListNode *nd = isr_anchor ? isr_anchor->next : L->head; nd; ) {
+            ListNode *nx = nd->next;
+            AsmInstr *ai = (AsmInstr*)nd->elem;
+            if (ai && ai->op && !strcmp(ai->op, "RETI")) {
+                for (int r = 14; r >= 0; r -= 2) {
+                    bool lo = (mask & (1u << r)) != 0;
+                    bool hi = (mask & (1u << (r + 1))) != 0;
+                    if (lo && hi) {
+                        char wb[8]; snprintf(wb, sizeof(wb), "WR%d", r);
+                        list_insert_before(L, nd, isr_mk_instr("POP", wb));
+                    } else if (hi) {
+                        char rn[8]; snprintf(rn, sizeof(rn), "R%d", r + 1);
+                        list_insert_before(L, nd, isr_mk_instr("POP", rn));
+                    } else if (lo) {
+                        char rn[8]; snprintf(rn, sizeof(rn), "R%d", r);
+                        list_insert_before(L, nd, isr_mk_instr("POP", rn));
+                    }
+                }
+                if (flagw) {
+                    list_insert_before(L, nd, isr_mk_instr("POP", "0xD1"));
+                    list_insert_before(L, nd, isr_mk_instr("POP", "0xD0"));
+                }
+            }
+            nd = nx;
+        }
     }
 
     dict_free(isel.block_map, NULL);

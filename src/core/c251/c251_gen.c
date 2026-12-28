@@ -321,42 +321,41 @@ ObjFile *c251_gen(SSAUnit *unit) {
 
                 /* M3: 中断向量表 — interrupt N → 地址 0x0003+N*8 放 LJMP ISR_N。
                  * stub 占 0x0000-0x0002, 向量在 0x0003 起 (N=0 的向量紧接 stub)。
-                 * 无中断时省掉 0x40 填充 (00-09 系列 72B vs Keil 30B 的主因):
-                 * LJMP main 后直接接函数代码。 */
+                 * 只填充到最后一个向量的末尾（不再对齐到 0x0040，省 34B/用例），
+                 * 且按 interrupt_id 升序处理任意编号（原实现丢弃 >=0x40 的向量）。 */
                 {
-                    int vec_pos = 3;  /* 第一个向量地址 */
-                    bool any_vec = false;
-                    for (int i = 0; i < (int)list_len(unit->funcs); i++) {
+                    int vec_ids[64];
+                    int nvec = 0;
+                    for (int i = 0; i < (int)list_len(unit->funcs) && nvec < 64; i++) {
                         Func *ff = (Func*)list_get(unit->funcs, i);
                         if (!ff || !ff->is_interrupt) continue;
-                        int vaddr = 3 + ff->interrupt_id * 8;  /* 0x0003 + N*8 */
-                        if (vaddr < 0x0040) {
-                            any_vec = true;
-                            /* NOP 填充到向量地址 */
-                            while (vec_pos < vaddr && vec_pos < 0x0040) {
-                                AsmInstr *nop = calloc(1, sizeof(AsmInstr));
-                                nop->op = strdup("NOP");
-                                list_push(nl, nop);
-                                vec_pos++;
-                            }
-                            /* 向量 LJMP ISR_N (占 3 字节) */
-                            AsmInstr *vj = calloc(1, sizeof(AsmInstr));
-                            vj->op = strdup("LJMP");
-                            vj->args = make_list();
-                            char isrname[32]; snprintf(isrname, sizeof(isrname), "ISR_%d", ff->interrupt_id);
-                            list_push(vj->args, strdup(isrname));
-                            list_push(nl, vj);
-                            vec_pos += 3;
-                        }
+                        vec_ids[nvec++] = ff->interrupt_id;
                     }
-                    /* 有向量时填充到 0x0040 保持对齐; 无向量时直接接函数代码 */
-                    if (any_vec) {
-                        while (vec_pos < 0x0040) {
+                    /* 插入排序（id 升序） */
+                    for (int i = 1; i < nvec; i++) {
+                        int v = vec_ids[i], j = i - 1;
+                        while (j >= 0 && vec_ids[j] > v) { vec_ids[j + 1] = vec_ids[j]; j--; }
+                        vec_ids[j + 1] = v;
+                    }
+                    int vec_pos = 3;  /* 第一个向量地址 */
+                    for (int i = 0; i < nvec; i++) {
+                        int vaddr = 3 + vec_ids[i] * 8;  /* 0x0003 + N*8 */
+                        if ((i > 0 && vec_ids[i] == vec_ids[i - 1])) continue;  /* 同 id 只发一次 */
+                        /* NOP 填充到向量地址 */
+                        while (vec_pos < vaddr) {
                             AsmInstr *nop = calloc(1, sizeof(AsmInstr));
                             nop->op = strdup("NOP");
                             list_push(nl, nop);
                             vec_pos++;
                         }
+                        /* 向量 LJMP ISR_N (占 3 字节) */
+                        AsmInstr *vj = calloc(1, sizeof(AsmInstr));
+                        vj->op = strdup("LJMP");
+                        vj->args = make_list();
+                        char isrname[32]; snprintf(isrname, sizeof(isrname), "ISR_%d", vec_ids[i]);
+                        list_push(vj->args, strdup(isrname));
+                        list_push(nl, vj);
+                        vec_pos += 3;
                     }
                 }
                 if (sec->asminstrs) {

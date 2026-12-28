@@ -523,14 +523,15 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
     if (!strcmp(op, "PUSH") || !strcmp(op, "POP")) {
         int r1 = parse_reg(a1, &w1);
         if (r1 >= 0 && !w1) {
-            if (r1 <= 7) {
-                /* 8051 风格: PUSH Rn = C0+n / POP Rn = D0+n */
-                emit2(st, !strcmp(op, "PUSH") ? 0xC0 : 0xD0, (unsigned char)r1);
-            } else {
-                /* 251 源模式 (WR8-14 扩展): PUSH op1 = CA (idx<<4|8) / POP = DA */
-                emit2(st, !strcmp(op, "PUSH") ? 0xCA : 0xDA,
-                      (unsigned char)((r1 << 4) | 8));
-            }
+            /* 251 源模式: PUSH Rm = CA (m<<4|8) / POP = DA (Keil golden: PUSH R7=CA78, PUSH R11=CAB8) */
+            emit2(st, !strcmp(op, "PUSH") ? 0xCA : 0xDA,
+                  (unsigned char)((r1 << 4) | 8));
+            return 0;
+        }
+        if (r1 >= 0 && w1) {
+            /* PUSH WRj = CA ((j/2)<<4|9) / POP = DA; j 是起始字节寄存器号 (Keil PUSH WR6=CA39) */
+            emit2(st, !strcmp(op, "PUSH") ? 0xCA : 0xDA,
+                  (unsigned char)(((r1 / 2) << 4) | 9));
             return 0;
         }
         /* PUSH/POP dir8 (SFR 地址, 如 PSW=0xD0) */

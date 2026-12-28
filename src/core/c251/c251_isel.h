@@ -24,6 +24,9 @@ typedef struct ISelContext {
     /* 当前块 id（phi 拷贝需要知道来源块） */
     int current_block_id;
 
+    /* 下一发射块的 id（fallthrough 优化：目标块紧跟时省 SJMP / 反转条件） */
+    int next_block_id;
+
     /* 块 id → Block* 映射（phi 拷贝查找目标块，isel_function 建立） */
     Dict* block_map;
 
