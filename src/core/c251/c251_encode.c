@@ -1353,6 +1353,231 @@ static void peephole_arith_short(Section *sec) {
     free(arr);
 }
 
+/* ---------- call 保存集裁剪 (同文件函数的 clobber 分析) ----------
+ * isel 的 save_live_regs_stack 保守保存全部活值 WR; 对能确定 clobber 集合的
+ * 本地 callee (本文件内 _name: 定义的函数/helper), 只保留 "被 clobber 或
+ * 调用准备区间会写" 的 PUSH/POP 对。未知 callee 保持原样。 */
+
+static unsigned cs_reg_bits_from_str(const char *a) {
+    unsigned mask = 0;
+    if (!a) return 0;
+    if (a[0] == '@' && a[1] == 'W' && a[2] == 'R') { /* @WRj+... 地址寄存器也算出现 */
+        char *e; long v = strtol(a + 3, &e, 10);
+        if (e != a + 3 && v >= 0 && v <= 14 && (v % 2) == 0) mask |= 1u << (v / 2);
+    }
+    for (const char *p = a; *p; p++) {
+        if ((p == a || !(isalnum((unsigned char)p[-1]) || p[-1] == '_'))) {
+            if (p[0] == 'W' && p[1] == 'R' && isdigit((unsigned char)p[2])) {
+                char *e; long v = strtol(p + 2, &e, 10);
+                if (v >= 0 && v <= 14 && (v % 2) == 0) mask |= 1u << (v / 2);
+            } else if (p[0] == 'D' && p[1] == 'R' && isdigit((unsigned char)p[2])) {
+                char *e; long v = strtol(p + 2, &e, 10);
+                if (v >= 0 && v <= 12 && (v % 4) == 0) {
+                    mask |= 1u << (v / 2);
+                    mask |= 1u << ((v + 2) / 2);
+                }
+            } else if (p[0] == 'R' && isdigit((unsigned char)p[1])) {
+                char *e; long v = strtol(p + 1, &e, 10);
+                if (v >= 0 && v <= 15) mask |= 1u << ((v & ~1) / 2);
+            } else if (p[0] == 'A' && !(isalnum((unsigned char)p[1]) || p[1] == '_')) {
+                mask |= 1u << 5;   /* A = R11 in WR10 */
+            }
+        }
+    }
+    return mask;
+}
+
+/* 指令写到的寄存器集合 (arg0 为目的的操作; 隐式 MUL/DIV partner) */
+static unsigned cs_instr_mask(AsmInstr *ai) {
+    unsigned m = 0;
+    if (!ai || !ai->op) return 0;
+    const char *op = ai->op;
+    static const char *const writers[] = {
+        "MOV", "MOVZ", "MOVS", "ADD", "SUB", "ANL", "ORL", "XRL", "INC", "DEC",
+        "SRL", "SLL", "SRA", "MUL", "DIV", NULL
+    };
+    bool is_write = false;
+    for (int i = 0; writers[i]; i++) if (!strcmp(op, writers[i])) { is_write = true; break; }
+    if (!is_write) return 0;
+    const char *a0 = arg(ai, 0);
+    /* arg0 是寄存器名才计 (MOV dir,WR 中 arg0=符号 → 返回 0) */
+    if (a0) m |= cs_reg_bits_from_str(a0);
+    if (!strcmp(op, "MUL") || !strcmp(op, "DIV")) {
+        if (a0 && a0[0] == 'W' && a0[1] == 'R') {
+            long v = strtol(a0 + 2, NULL, 10);
+            if (v >= 0 && v <= 14 && (v % 2) == 0) m |= 1u << ((v ^ 2) / 2);
+        }
+    }
+    return m;
+}
+
+static unsigned cs_all_mask(void) {
+    unsigned m = 0;
+    static const int wr[8] = { 0, 2, 4, 6, 8, 10, 12, 14 };
+    for (int i = 0; i < 8; i++) m |= 1u << (wr[i] / 2);
+    return m;
+}
+
+/* 解析 PUSH/POP 的 WR 名 ("WRx") → WR 起始号 (失败 -1) */
+static int cs_push_wr(const char *a) {
+    if (!a || a[0] != 'W' || a[1] != 'R' || !isdigit((unsigned char)a[2])) return -1;
+    char *e; long v = strtol(a + 2, &e, 10);
+    if (*e != '\0' || v < 0 || v > 14 || (v % 2) != 0) return -1;
+    return (int)v;
+}
+
+static void peephole_call_saves(Section *sec) {
+    if (!sec || !sec->asminstrs) return;
+    int n = (int)list_len(sec->asminstrs);
+    if (n < 3) return;
+    AsmInstr **arr = malloc(sizeof(AsmInstr*) * n);
+    int cnt = 0;
+    for (Iter it = list_iter(sec->asminstrs); !iter_end(it);) {
+        AsmInstr *ai = iter_next(&it);
+        if (ai) arr[cnt++] = ai;
+    }
+    /* 函数区间: label "_name:" (无前导下划线的 block/local 标签不算) */
+    int fstart[256], fend[256], nf = 0;
+    char *fname[256];
+    for (int i = 0; i < cnt && nf < 256; i++) {
+        AsmInstr *ai = arr[i];
+        if (!ai || !ai->op || !ai->op[0] || ai->op[0] != '_') continue;
+        int L = (int)strlen(ai->op);
+        if (L < 2 || ai->op[L - 1] != ':') continue;
+        fstart[nf] = i;
+        fname[nf] = strdup(ai->op + 1);
+        fname[nf][L - 2] = '\0';
+        if (nf > 0) fend[nf - 1] = i;
+        nf++;
+    }
+    if (nf == 0) { free(arr); return; }
+    fend[nf - 1] = cnt;
+    unsigned clob[256];
+    for (int i = 0; i < nf; i++) clob[i] = 0;
+    unsigned all = cs_all_mask();
+    for (int iter = 0; iter < 6; iter++) {
+        bool changed = false;
+        for (int fi = 0; fi < nf; fi++) {
+            unsigned cm = 0;
+            for (int i = fstart[fi] + 1; i < fend[fi]; i++) {
+                AsmInstr *ai = arr[i];
+                if (!ai || !ai->op) continue;
+                if (!strcmp(ai->op, "LCALL")) {
+                    const char *cal = arg(ai, 0);
+                    int found = -1;
+                    if (cal && cal[0] != '@') {
+                        for (int k = 0; k < nf; k++)
+                            if (!strcmp(fname[k], cal)) { found = k; break; }
+                    }
+                    if (found >= 0) cm |= clob[found];
+                    else cm |= all;
+                    cm |= (1u << (4 / 2)) | (1u << (6 / 2)) | (1u << 5);  /* 返回 A/WR6/DR4 */
+                } else {
+                    cm |= cs_instr_mask(ai);
+                }
+            }
+            if (cm != clob[fi]) { clob[fi] = cm; changed = true; }
+        }
+        if (!changed) break;
+    }
+    /* 处理每个 LCALL 调用点 */
+    char *drop = calloc(cnt, 1);
+    int ndrop = 0;
+    for (int i = 0; i < cnt; i++) {
+        AsmInstr *ai = arr[i];
+        if (!ai || !ai->op || strcmp(ai->op, "LCALL") != 0) continue;
+        const char *cal = arg(ai, 0);
+        if (!cal || cal[0] == '@') continue;
+        int fi = -1;
+        for (int k = 0; k < nf; k++) if (!strcmp(fname[k], cal)) { fi = k; break; }
+        if (fi < 0) continue;
+        unsigned need = clob[fi];
+        /* 向前找 PUSH 块: 允许中间是参数装载指令; 遇 label/POP/LCALL/跳转/RET 放弃 */
+        int p0 = -1, p1 = -1;
+        bool ok = true;
+        for (int j = i - 1; j >= 0; j--) {
+            AsmInstr *aj = arr[j];
+            if (!aj || !aj->op) continue;
+            if (is_label_instr(aj)) { ok = false; break; }
+            if (!strcmp(aj->op, "POP") || !strcmp(aj->op, "LCALL") || !strcmp(aj->op, "ECALL")
+                || !strcmp(aj->op, "RET") || !strcmp(aj->op, "RETI")) { ok = false; break; }
+            if (rel_jump_opcode(aj->op) >= 0) { ok = false; break; }
+            if (!strcmp(aj->op, "PUSH")) {
+                if (cs_push_wr(arg(aj, 0)) < 0) { ok = false; break; }
+                p1 = j;
+                p0 = j;
+                for (int k = j - 1; k >= 0; k--) {
+                    AsmInstr *ak = arr[k];
+                    if (ak && ak->op && !strcmp(ak->op, "PUSH") && cs_push_wr(arg(ak, 0)) >= 0) p0 = k;
+                    else break;
+                }
+                break;
+            }
+        }
+        if (!ok || p1 < 0) continue;
+        /* 收集准备区间 (p1+1 .. i-1) 寄存器出现 (参数装载会写) → 加入 need */
+        for (int j = p1 + 1; j < i; j++) {
+            AsmInstr *aj = arr[j];
+            if (aj) need |= cs_instr_mask(aj);
+        }
+        /* 向后找 POP 块: 跳过返回值暂存等; 遇 label/LCALL/PUSH/跳转/RET 放弃 */
+        int q0 = -1, q1 = -1;
+        for (int j = i + 1; j < cnt; j++) {
+            AsmInstr *aj = arr[j];
+            if (!aj || !aj->op) continue;
+            if (is_label_instr(aj)) break;
+            if (!strcmp(aj->op, "PUSH") || !strcmp(aj->op, "LCALL") || !strcmp(aj->op, "ECALL")
+                || !strcmp(aj->op, "RET") || !strcmp(aj->op, "RETI")) break;
+            if (rel_jump_opcode(aj->op) >= 0) break;
+            if (!strcmp(aj->op, "POP")) {
+                if (cs_push_wr(arg(aj, 0)) < 0) break;
+                q0 = j; q1 = j;
+                for (int k = j + 1; k < cnt; k++) {
+                    AsmInstr *ak = arr[k];
+                    if (ak && ak->op && !strcmp(ak->op, "POP") && cs_push_wr(arg(ak, 0)) >= 0) q1 = k;
+                    else break;
+                }
+                break;
+            }
+        }
+        if (q0 < 0 || q1 < 0) continue;
+        int np = p1 - p0 + 1;
+        int nq = q1 - q0 + 1;
+        if (np != nq) continue;
+        /* 校验逆序匹配 */
+        bool match = true;
+        for (int k = 0; k < np; k++) {
+            int w1 = cs_push_wr(arg(arr[p0 + k], 0));
+            int w2 = cs_push_wr(arg(arr[q1 - k], 0));
+            if (w1 < 0 || w1 != w2) { match = false; break; }
+        }
+        if (!match) continue;
+        for (int k = 0; k < np; k++) {
+            int w = cs_push_wr(arg(arr[p0 + k], 0));
+            if (w < 0) continue;
+            unsigned bit = 1u << (w / 2);
+            if (need & bit) continue;
+            drop[p0 + k] = 1;
+            drop[q1 - k] = 1;
+            ndrop += 2;
+        }
+    }
+    if (ndrop > 0) {
+        List *nl = make_list();
+        for (int i = 0; i < cnt; i++) {
+            if (drop[i]) { free_asminstr_simple(arr[i]); continue; }
+            list_push(nl, arr[i]);
+        }
+        struct __ListNode *node = ((List*)sec->asminstrs)->head;
+        while (node) { struct __ListNode *nxt = node->next; free(node); node = nxt; }
+        free(sec->asminstrs);
+        sec->asminstrs = nl;
+    }
+    for (int i = 0; i < nf; i++) free(fname[i]);
+    free(drop);
+    free(arr);
+}
+
 void c251_encode(C251GenContext* ctx, ObjFile* obj) {
     if (!obj) return;
     (void)ctx;
@@ -1369,6 +1594,7 @@ void c251_encode(C251GenContext* ctx, ObjFile* obj) {
         peephole_dead_spill(sec);   /* 未读溢出槽的存储删除 (幂等) */
         peephole_jumps(sec);   /* 贯穿 SJMP / Jcc+SJMP 反转 (幂等) */
         peephole_arith_short(sec);   /* ADD/SUB #1|2|4 → INC/DEC; CMP #0 → ORL (幂等) */
+        peephole_call_saves(sec);    /* call 保存集按本地 callee clobber 裁剪 */
         /* rel8 越界降级决策（跨轮次保留）：List<int*> 跳转序号 */
         List *degraded_seqs = make_list();
         for (int round = 0; round < 20; round++) {
