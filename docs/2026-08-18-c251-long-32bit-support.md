@@ -281,3 +281,43 @@ Keil V5.60 (C251.EXE, MODSRC XSMALL OPTIMIZE(9,SIZE) CODE) 实测结果:
   - 16 位变参 (va_list) 后端既有缺口 (execute 0085/0086)
   - sim251 `tests/functional.py` 8 项外设用例失败为环境/基线既有 (HEAD 同样失败); 该脚本还会
     覆盖 `tmp/` (运行前清一下)
+
+## 第五~六轮: 对标 Keil 尺寸 (174.8% -> 117.5%)
+
+各轮改动 (均单独提交):
+1. ISR 按体内实际写入的寄存器集合保存/恢复 (Keil golden 同风格, 仅在有写标志指令时
+   保存 PSW/PSW1); 编码器 PUSH/POP 支持 WRn 成对 (CA/DA ((n/2)<<4|9)) 与 Rn CA/DA
+   ((r<<4)|8); save_live_regs_stack / spill 快照改 PUSH/POP WR 单条
+2. 中断向量表按 interrupt_id 排序并只填充到最后向量末尾 (不再对齐 0x40, 修正 >=0x40 丢弃)
+3. 分支发射 emit_branch_edges/emit_jmp_edge: 目标紧跟时省 SJMP / 反转条件 (+ JB<->JNB)
+4. 数组/指针常量偏移改绝对寻址: OFFSET(ADDR @sym, const) 且 dest 仅被 LOAD/STORE 当 ptr
+   消费 -> 不物化地址寄存器, LOAD/STORE 生成 MOV (sym+off),reg / MOV reg,(sym+off)
+   (含 32 位单条 MOV DRk,(sym+off)), 每 store 15B->8B (20b_big_branch 与 Keil 一致)
+5. sbit 分支链全程抑制: BR 解析 zext/lnot/ne|eq const01 整链 -> 单条 JB/JNB; sbit load 抑制
+   判定移到 emit 之前; 布尔链中间值不物化
+6. SSA: pass_bool_phi_branch_fold (短路 &&/|| 的 phi-br 折叠: c? vt : C -> c 假直跳 F2/T2,
+   V: br vt), pass_phi_ret_fold (if-else 返回常量的 phi+ret -> 两臂直接 ret)
+7. 8 位优化: STORE 8 位直接用 Rm (免 temp 拷贝); 8 位 LOAD 值当 uses 仅同块 EQ/NE 常量比较时
+   保留低字节 (跳过 MOVZ/MOVS) + CMP Rm,#imm8 (3B)
+8. 动态索引数组访问: OFFSET(ADDR @sym, 非常量 index) -> 寄存器承载 index*size, 访问用
+   @WRi+sym 位移寻址 (编码器 parse_indirect_wr_dis 支持 @WRj+sym 符号偏移)
+9. 单前驱且紧邻前驱的块延续寄存器绑定 (keep_regs_entry); 短算术 peephole
+   (ADD/SUB #1|2|4 -> INC/DEC; CMP reg,#0 后随 JE/JNE/JZ/JNZ -> ORL reg,reg);
+   pass_remove_unused_consts 用 value_used_effectively (OFFSET imm 内联不算使用)
+10. 修复潜伏 bug: WR10 (R10:R11, R11 == A) 不再分配给 16 位值/临时寄存器
+    (隐式写 A 的序列会静默破坏 WR10)
+11. RET 值优先分配 WR6; 二元/移位操作就地分配 (src 死时复用其 WR, 省 MOV)
+
+实测:
+- 97 可比用例: Keil 11845B, cc-O1 20701B (174.8%) -> 13917B (117.5%)
+- 全 115 用例 total: 30111B (旧 HEAD) -> 21938B
+- test/suite 115/115; test/execute 106/107 (仅 0041-queen, 与基线一致)
+
+未完成 (pinned 跨块寄存器分配, 试作但回退):
+- 方案: build_pinned_regs 按块级区间着色给 16 位跨块值/phi 固定 WR, 块入口重建绑定,
+  emit_phi_copies 对 pinned phi 目标写固定 WR; 曾到 117.3% 但暴露两类正确性坑:
+  (1) 回边/循环上块索引区间 != 活跃区间 (已用"有回边则 end=函数末"缓解);
+  (2) MUL/DIV 会把结果的 partner WR (wr^2) 当作高字/余数输出, 覆盖其上 pinned 活值,
+      而中途 unpin 会让已发射的边拷贝 (写 WR) 与后续 (写槽) 不一致 -> 需在 MUL/DIV 的
+      WR 分配阶段整体避开 "partner 被 pinned 占用" 的寄存器, 并限制 pin 数量保证空闲对。
+- 该方向是继续逼近 Keil (循环变量常驻寄存器) 的主要剩余空间。
