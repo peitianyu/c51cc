@@ -43,7 +43,7 @@ int main(void) {
     g_i = 1000;
     g_l = g_i + 400000000L;           /* 400001000 */
     if (g_l != 400001000L) return 13;
-    if (g_l != 0x17D784E8L) return 14;
+    if (g_l != 0x17D787E8L) return 14;   /* 400001000 = 0x17D787E8 */
 
     /* long 常量 → int 截断语义 (赋值) */
     g_l = 0x12345678L;
