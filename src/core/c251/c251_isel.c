@@ -1320,7 +1320,7 @@ static char* value_to_addr_lookup(C251GenContext* ctx, ValueName val) {
 
 
 /* OFFSET 折叠记录: dest -> {sym, off} (@WRj+dis16 位移寻址用) */
-typedef struct OffInfo { char *sym; int off; } OffInfo;
+typedef struct OffInfo { char *sym; int off; int idx_val; } OffInfo;
 
 /* 查 OFFSET 折叠记录 (dest -> sym/off); 返回 1 且置值 */
 static int offset_fold_lookup(C251GenContext *ctx, ValueName v, const char **sym, int *off) {
@@ -1332,6 +1332,15 @@ static int offset_fold_lookup(C251GenContext *ctx, ValueName v, const char **sym
     *sym = oi->sym;
     *off = oi->off;
     return 1;
+}
+
+/* 折叠记录的动态索引值 (0 = 无: 常量偏移或旧式同块 dyn 由 ptr 的寄存器承载) */
+static ValueName offset_fold_idx_lookup(C251GenContext *ctx, ValueName v) {
+    if (!ctx || !ctx->value_to_off || v < 0) return 0;
+    char *k = c251_key(v);
+    OffInfo *oi = (OffInfo*)dict_get(ctx->value_to_off, k);
+    free(k);
+    return oi ? oi->idx_val : 0;
 }
 
 /* M3: 查 sfr/sbit 编码值 (低 8 位 = SFR 地址, bit16+ = 位号, -1 = sfr 整字节)。
@@ -3503,8 +3512,15 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 const char *fold_sym = NULL; int fold_off = 0;
                 bool folded = offset_fold_lookup(ctx, ptr, &fold_sym, &fold_off);
                 if (folded && fold_off < 0) {
-                    /* 动态索引: ptr 寄存器承载 index*size → 两条 @WRi+sym 位移读 */
-                    int pr = isel_value_reg(ctx, ptr);
+                    /* 动态索引: ptr 寄存器承载 index*size → 两条 @WRi+sym 位移读;
+                     * 跨块折叠 (idx_val) 用 pinned index 的寄存器 */
+                    ValueName fidx = offset_fold_idx_lookup(ctx, ptr);
+                    int pr = fidx > 0 ? isel_value_reg(ctx, fidx) : isel_value_reg(ctx, ptr);
+                    if (pr < 0 && fidx > 0) {
+                        int av[2] = { k, k + 2 };
+                        int t = isel_temp_wr_avoid_list(isel, av, 2);
+                        if (load_value_to_wr(isel, fidx, t) == 0) pr = t;
+                    }
                     if (pr >= 0) {
                         char symlo[96], his[96], los[96];
                         snprintf(symlo, sizeof(symlo), "(%s + 2)", fold_sym);
@@ -3626,8 +3642,13 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             char abuf[16];
             char ind[80];
             if (folded && fold_off < 0) {
-                /* 动态索引: @WRi+sym 位移寻址 (ptr 寄存器承载 index) */
-                int pr = isel_value_reg(ctx, ptr);
+                /* 动态索引: @WRi+sym 位移寻址 (ptr 寄存器 / 跨块折叠用 pinned index) */
+                ValueName fidx = offset_fold_idx_lookup(ctx, ptr);
+                int pr = fidx > 0 ? isel_value_reg(ctx, fidx) : isel_value_reg(ctx, ptr);
+                if (pr < 0 && fidx > 0) {
+                    int t = isel_temp_wr(isel, wr, -1);
+                    if (load_value_to_wr(isel, fidx, t) == 0) pr = t;
+                }
                 if (pr >= 0) snprintf(ind, sizeof(ind), "@WR%d+%s", pr, fold_sym);
                 else folded = false;
             }
@@ -3878,8 +3899,18 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             char ind[80];
             int fold_reg = -1;
             if (folded && fold_off < 0) {
-                /* 动态索引: @WRi+sym 位移寻址 (ptr 寄存器承载 index) */
-                fold_reg = isel_value_reg(ctx, ptr);
+                /* 动态索引: @WRi+sym 位移寻址 (ptr 寄存器 / 跨块折叠用 pinned index) */
+                ValueName fidx = offset_fold_idx_lookup(ctx, ptr);
+                fold_reg = fidx > 0 ? isel_value_reg(ctx, fidx) : isel_value_reg(ctx, ptr);
+                if (fold_reg < 0 && fidx > 0) {
+                    if (dsz >= 4 && vdr >= 0) {
+                        int av[2] = { vdr, vdr + 2 };
+                        fold_reg = isel_temp_wr_avoid_list(isel, av, 2);
+                    } else {
+                        fold_reg = isel_temp_wr(isel, -1, -1);
+                    }
+                    if (load_value_to_wr(isel, fidx, fold_reg) != 0) fold_reg = -1;
+                }
                 if (fold_reg >= 0) snprintf(ind, sizeof(ind), "@WR%d+%s", fold_reg, fold_sym);
                 else folded = false;
             }
@@ -4095,6 +4126,24 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 }
             }
         }
+        /* 跨块动态索引绝对折叠: size==1 (无需移位) 且 index 值是 pinned (常驻固定 WR):
+         * dest 只被 LOAD/STORE 当 ptr 消费 (可跨块) → 不物化 dest 寄存器,
+         * 记录 {sym, off=-1, idx_val}; LOAD/STORE 直接用 index 的 WR: @WRi+sym。 */
+        if (!fold_ok && fold_const_ok && size == 1 && ins->dest >= 0
+            && !(ins->labels && list_len(ins->labels) >= 2
+                 && strcmp((char*)list_get(ins->labels, 0), "imm") == 0)) {
+            ValueName idxv0 = src2_of(ins);
+            char *base_sym = value_to_addr_lookup(ctx, base0);
+            if (base_sym && idxv0 > 0 && value_is_pinned(isel, idxv0)
+                && !(ctx->sfr_addr && dict_get(ctx->sfr_addr, base_sym))) {
+                OffInfo *oi = malloc(sizeof(OffInfo));
+                oi->sym = strdup(base_sym);
+                oi->off = -1;
+                oi->idx_val = idxv0;
+                dict_put(ctx->value_to_off, c251_key(ins->dest), oi);
+                break;
+            }
+        }
         /* 绝对地址折叠 (Keil 同形): dest 只被 LOAD/STORE 当 ptr 消费、base 是 ADDR @sym、
          * index 常量 → 不物化任何地址寄存器，记录 (dest → {sym, off})。
          * LOAD/STORE 用 MOV (sym+off),reg / MOV reg,(sym+off) (4B)，省基址 MOV #sym。 */
@@ -4111,6 +4160,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                     OffInfo *oi = malloc(sizeof(OffInfo));
                     oi->sym = strdup(base_sym);
                     oi->off = (int)aoff;
+                    oi->idx_val = 0;
                     dict_put(ctx->value_to_off, c251_key(ins->dest), oi);
                     break;
                 }
@@ -4141,6 +4191,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                             OffInfo *oi = malloc(sizeof(OffInfo));
                             oi->sym = strdup(bsym);
                             oi->off = -1;
+                            oi->idx_val = 0;
                             dict_put(ctx->value_to_off, c251_key(ins->dest), oi);
                             break;
                         }
@@ -4170,6 +4221,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                         OffInfo *oi = malloc(sizeof(OffInfo));
                         oi->sym = strdup(base_sym);
                         oi->off = (int)off;
+                        oi->idx_val = 0;
                         dict_put(ctx->value_to_off, c251_key(ins->dest), oi);
                         /* 基址物化 (不含 off)：wr 已含 #sym */
                         break;
