@@ -4952,8 +4952,9 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
             Instr *ii = iter_next(&it);
             if (!ii) continue;
             if (ii->dest > maxv) maxv = ii->dest;
-            if (ii->type && ii->type->size >= 4) has_wide_or_call = true;
-            if (ii->mem_type && ii->mem_type->size >= 4) has_wide_or_call = true;
+            /* 只把 32 位标量 (long) 视为 wide; 数组/结构 (size 可 >4) 不是 */
+            if (ii->type && ii->type->size == 4) has_wide_or_call = true;
+            if (ii->mem_type && ii->mem_type->size == 4) has_wide_or_call = true;
         }
     }
     (void)has_wide_or_call;
@@ -5044,8 +5045,9 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
             if (sz != 2) continue;
             if (value_is_32(isel->ctx, ph->dest)) continue;
             int s = i, e = usemax[ph->dest];
-            if (e <= s) continue;
-            if (has_backedge) e = nb - 1;
+            if (e < s) continue;                 /* 完全无使用 → 不 pin */
+            if (has_backedge) e = nb - 1;        /* 有回边: 区间扩到函数末 (覆盖所有前驱) */
+            else if (e <= s) continue;           /* 线性区间: 仅同块使用不 pin */
             cands[nc].v = ph->dest; cands[nc].s = s; cands[nc].e = e; cands[nc].is_phi = 1; nc++;
         }
     }
@@ -5064,7 +5066,7 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
     for (int k = 0; k < 7; k++) wr_end[k] = -1;
     int pin_end_global = has_backedge ? nb - 1 : -1;
     const char *plim = getenv("C51CC_PIN_MAX");
-    int pin_max = plim ? atoi(plim) : 4;
+    int pin_max = plim ? atoi(plim) : 6;
     if (has_wide_or_call) pin_max = 1;
     int pin_count = 0;
     for (int i = 0; i < nc && pin_count < pin_max; i++) {
