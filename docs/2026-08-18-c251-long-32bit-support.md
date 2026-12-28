@@ -83,17 +83,22 @@ Keil V5.60 (C251.EXE, MODSRC XSMALL OPTIMIZE(9,SIZE) CODE) 实测结果:
 
 ### 运算降级 (全部用 Keil 实测指令形态)
 
-- MUL (32×32→低32): `dest = aL*bL; dest.hi += aL*bH_lo; dest.hi += aH*bL_lo`
-  — **只用 2 个 DR** (dest + 1 个部分积临时, 复用 3 次), 操作数字经单个临时 WR。
-- DIV/MOD (32): 恢复式移位-减法, **3 个 DR**: kq (被除数→商) / kb (除数) / kr (余数), 32 轮展开。
-  每轮 12 条 (全部 Keil 实测形态):
-  `ADD kq,kq; JNC nobit; ADD kr,kr; INC WR(kr+2); SJMP have; nobit: ADD kr,kr; have:`
-  `CMP kr,kb; JC nosub; SUB kr,kb; INC WR(kq+2); nosub:`
-  - `ADD DRk,DRk` 的 CY = 移出的被除数位; 低字 bit0 在 ADD 后必为 0 → `INC WRlo,#1` 等价置位,
-    无进位问题 (不用未验证的 `INC DRk`)。
-  - 取负统一用 `SUB kb,kb; SUB kb,src; MOV src,kb` (kb 循环后已死)。
-  - 符号修正必须运行时选路 + 搬回同一寄存器 (不能编译期改 `src` 名 — 不取负路径会读错寄存器)。
-  - 标签用 `isel_new_label` (唯一)。
+- **MUL/DIV/MOD (32 位): out-of-line 库例程** (Keil ABI 命名/寄存器约定, 用到才发射,
+  每对象一份, 追加在 CODE 段末尾; 见 `c251_emit_helpers`):
+  - `?C?LMUL`: DR4 × DR0 → DR4 (低 32 位)
+    `MOV WR10,WR6; MUL WR10,WR2; MOV WR14,WR6; MUL WR14,WR0; ADD WR8,WR14;
+     MOV WR14,WR4; MUL WR14,WR2; ADD WR8,WR14; MOV WR4,WR8; MOV WR6,WR10; RET`
+  - `?C?SLDIV` (有符号) / `?C?ULDIV` (无符号): DR4 / DR0 → 商 DR4, 余 DR0
+    恢复式移位-减法 32 轮 (每轮 `ADD DR4,DR4; JNC; ADD DR12,DR12; INC WR14; SJMP;
+    ADD DR12,DR12; CMP DR12,DR0; JC; SUB DR12,DR0; INC WR6`), 符号用 fa/fb 存 R8/R9,
+    取负 `SUB DRx,DRx; SUB DRx,src; MOV src,dr`。
+  - 例程契约: 可用全部寄存器, 不访问数据内存/不使用栈; 调用点用 `save_live_regs_stack`/
+    `restore_live_regs_stack` 保存活值, 结果经 4 字节槽落 dest。符号为 LOCAL (本对象内定义)。
+  - 效果: 105_long_div asm 4902 → 934 行; 调用点不再占 3 个 DR。
+- **变量移位量 (32/16 位)**: Keil 写法 — `A = 计数低字节; JZ skip;
+  loop { 移位1位; DEC A; JNE }`; 32 位左移用 `ADD DRk,DRk`, 右移用
+  `SRL WRlo; SRL/SRA WRhi; JNC; ORL R(lo),#80H` (16 位用 `SLL/SRL/SRA WRj`)。
+  移位量 >=32 自然给出正确饱和 (逻辑/左移 → 0, 算术右移 → 符号位)。
 - NEG: `SUB DRd,DRd; SUB DRd,DRs` (2 DR, 2 指令)。
 - NOT: 2× `XRL WRj,#0FFFFH`。
 - 32 位移位 (常量移位量): 左移 n× `ADD DRk,DRk`; 右移每 1 位
@@ -141,7 +146,15 @@ Keil V5.60 (C251.EXE, MODSRC XSMALL OPTIMIZE(9,SIZE) CODE) 实测结果:
   R8-R15 走通用 `MOV Rm,Rn` (0x7C)。旧实现 R12 时 `0xE8+12=0xF4=CPL A` →
   32 位除法符号判断读到假负数。
 - 编码器新增 Keil 实测 DR 形态: `MOV DRk,DRk` (7F)、`MOV DRk,dir16` (7E (k/4)F)、
-  `MOV dir16,DRk` (7A (k/4)F) — sim251 原本已支持这三种解码。
+  `MOV dir16,DRk` (7A (k/4)F) — sim251 原本已支持这三种解码; 另加 `DEC A` (0x14, 变量移位循环用)。
+- **多文件/库合并修复** (`src/core/pp.c`): `pp_preprocess_to_stdin` dup2 换 stdin fd 后未
+  `clearerr(stdin)` → 第二个文件的 `read_toplevels()` 立刻拿到历史 EOF → 空 unit
+  (此前 tcc/msvcrt 下侥幸可用, glibc 下失效; `test/execute` 的 libc 合并因此不工作)。
+- **生成阶段局部编码** (`c251_encode_set_partial`): `c251_gen` 末尾的 encode 允许未解析的
+  外部符号 (多文件/库函数在链接后的输出阶段才重新 encode 并严格检查) — 配合诊断致命化,
+  否则单文件含外部调用会被误报。
+- `sim251/tools/c251_simdis.py`: hex 加载按 sim251 的路由规则处理 type-04 (EDATA 记录不再
+  覆盖代码区, 此前 >0x80 的反汇编被 EDATA 0 覆盖成乱码)。
 - ISR 保存范围 R0-R7 → **R0-R15** (DR12 = R12..R15 与 16 位 WR8-WR14 也要保存)。
 - 16 位有符号 DIV 符号标志从 R0/R1 改到 2 字节槽 (R0/R1 ∈ DR0)。
 - 常量折叠: 比较结果类型归一 int 后, 比较折叠加宽符号性由操作数类型决定 (已有逻辑保留)。
@@ -163,21 +176,23 @@ Keil V5.60 (C251.EXE, MODSRC XSMALL OPTIMIZE(9,SIZE) CODE) 实测结果:
   long+int 混合形参 (WR6 与 DR4 重叠 → DR0)
 - **114_long_keil_abi**: 按 Keil golden 校准 — 4/5 个 long 形参 (f4/f5)、
   int+long 混合 (`?h1?BYTE` d@8 e@12; `?h2?BYTE` b@6 c@10)、32 位移位/取负/逻辑/转换
+- **115_long_vshift**: 变量移位量 (32/16 位, 有符号/无符号; 移位量 >=32 饱和)
 
 ## 验收状态 (2026-08-18 修订时实测, gcc 构建 + Linux sim251)
 
-- `test/suite` **114/114 通过** (含 103-114 全部 32 位用例)
-- `test/execute` 未重跑 (脚本在 Windows 环境; 建议在 Windows 上再跑一遍)
+- `test/suite` **115/115 通过** (含 103-115 全部 32 位用例)
+- `test/execute` 本地实测 (Linux c251cc + sim251, 200M cycles): **104/107 通过, 0 编译错误**
+  · 剩余 3 项均与基线 (HEAD 编译器) 一致: 0041-queen 超时 (基线同样超 500M cycles),
+    0085/0086-variadic ret=3 (变参后端既有缺口)
+  · 0025-string (libc 合并) 在修掉 `clearerr(stdin)` 后通过
 - c51cc (8051 后端) 无回归 (同批 ssa.c 改动使 13 个历史失败用例转为通过)
 - Keil C251 golden 核对完成 (V5.60, 见 docs/keil-c251-long-golden.md + docs/keil_golden/):
   · long ABI 与 Keil 一致 (DR4/DR0 + ?fn?BYTE 偏移规则 + 返回 DR4)
   · 代码生成不再发射任何无 Keil 佐证的 DR 形态 (DR 只剩 ADD/SUB/CMP/MOV)
 - 已知遗留:
-  - 32 位 MUL/DIV 仍内联展开 (DIV 每轮 12 条 × 32 轮), Keil 用库例程
-    `?C?LMUL/?C?SLDIV/?C?ULDIV` (接口已记录); 改 out-of-line 需给 c251 后端加
-    runtime helper 发射/链接机制
-  - 指令级变参/变量移位量为既有缺口: 32 位变量移位量仍发射 0 兜底
+  - 32 位库例程为**本对象内 LOCAL 定义** (每对象一份, 与 Keil 的 `?C?` 库符号同名但非链接进
+    Keil C 库; 若同一工程另链 Keil 库会出现重复定义) — 契约: 可用全部寄存器, 调用方保存活值
   - 寄存器分配比 Keil 保守 (DR 限 {DR0,DR4,DR12})
+  - 16 位变参 (va_list) 后端既有缺口 (execute 0085/0086)
   - sim251 `tests/functional.py` 8 项外设用例失败为环境/基线既有 (HEAD 同样失败); 该脚本还会
     覆盖 `tmp/` (运行前清一下)
-  - `c251_simdis.py` 未按 sim 的 hex 路由规则处理 EDATA 记录 (code>0x80 会被 EDATA 覆盖显示乱码)

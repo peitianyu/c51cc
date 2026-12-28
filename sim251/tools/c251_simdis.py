@@ -20,16 +20,25 @@ import sys, re
 # Intel HEX 加载
 # ------------------------------------------------------------------
 def load_hex(path):
-    data = bytearray(); ext = 0; first = None; last = 0
+    """与 sim251 load_hex 相同的路由规则:
+    裸低地址 (无 type-04/02 扩展地址记录) → 代码区;
+    显式 type-04 之后: 0xFFxxxx → 代码, 0x00xxxx → IRAM/EDATA (不覆盖代码), 0x01xxxx → XRAM。
+    (c251cc 的 hex 在代码记录之后用 `:020000040000FA` 引出 EDATA 记录 — 旧实现把它们
+     叠写到代码区 0x0080+, >0x80 的反汇编全被 EDATA 0 覆盖成乱码。)"""
+    data = bytearray(); ext = 0; first = None; last = 0; base_seen = False
     for line in open(path, encoding='utf-8', errors='replace'):
         line = line.strip()
         if not line.startswith(':'): continue
         n = int(line[1:3], 16); addr = int(line[3:7], 16); typ = int(line[7:9], 16)
-        if typ == 4: ext = int(line[9:13], 16) << 16; continue
+        if typ == 4: ext = int(line[9:13], 16) << 16; base_seen = True; continue
+        if typ == 2: ext = int(line[9:13], 16) << 4; base_seen = True; continue
         if typ == 0:
             b = bytes(int(line[9 + i*2:11 + i*2], 16) for i in range(n))
             pos = ext + addr
+            is_code = ((pos >> 24) == 0xFF) or ((pos & 0xFF0000) == 0xFF0000) or (not base_seen)
             if (pos & 0xFF0000) == 0xFF0000: pos -= 0xFF0000   # 代码窗口重定位
+            if not is_code:
+                continue                                       # EDATA/XRAM 记录: 不是代码
             if first is None: first = pos
             last = max(last, pos + n)
             if len(data) < pos + n: data.extend(b'\xFF' * (pos + n - len(data)))

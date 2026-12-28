@@ -295,6 +295,9 @@ ObjFile *c251_gen(SSAUnit *unit) {
         if (f) process_function(ctx, f);
     }
 
+    /* out-of-line 32 位库例程 (?C?LMUL/?C?SLDIV/?C?ULDIV): 追加在函数代码之后 */
+    c251_emit_helpers(ctx);
+
     /* 入口 stub：存在 main 时在第一个 CODE section 头部插入 LJMP main
      * （sim251 reset 后 PC=0 从代码区开头执行；多函数时第一个函数未必是 main）
      * LJMP 目标经 AbsFixup 两遍填充（函数符号 value 由 c251_encode 标签处理设置） */
@@ -370,7 +373,11 @@ ObjFile *c251_gen(SSAUnit *unit) {
         }
     }
 
+    /* 生成阶段局部编码: 外部函数 (如 libc strlen) 尚未定义 → 允许未解析符号;
+     * 输出阶段 (c251_write_hex) 会重新 encode 并严格检查。 */
+    c251_encode_set_partial(1);
     c251_encode(ctx, ctx->obj);
+    c251_encode_set_partial(0);
 
     /* 全局 init 指针重定位（延迟到函数符号注册后）:
      * process_global_var 早于函数 isel, &func 的 reloc 当时解析不到函数符号 → 填 0。

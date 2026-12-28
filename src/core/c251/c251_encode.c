@@ -195,6 +195,10 @@ static int seq_is_degraded(List *degraded_seqs, int seq) {
 }
 
 /* 符号查找（仿 c51_encode find_symbol_for_asm：带 '@' 前缀时跳过前缀再试） */
+static int g_partial_encode = 0;   /* 1 = c251_gen 生成阶段: 未解析外部符号不报错 */
+
+void c251_encode_set_partial(int on) { g_partial_encode = on ? 1 : 0; }
+
 static Symbol *c251_find_symbol(const ObjFile *obj, const char *name) {
     if (!obj || !name) return NULL;
     for (Iter it = list_iter(obj->symbols); !iter_end(it);) {
@@ -233,7 +237,7 @@ static unsigned symbol_addr(EncodeState *st, const char *name) {
     }
     Symbol *s = c251_find_symbol(st->obj, symname);
     if (!s || s->section < 0) {
-        c251_error("c251_encode: unknown symbol: %s\n", name);
+        if (!g_partial_encode) c251_error("c251_encode: unknown symbol: %s\n", name);
         return 0;
     }
     if (getenv("C251_DEBUG_SYM")) {
@@ -859,6 +863,14 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
         return 0;
     }
 
+    if (!strcmp(op, "DEC")) {
+        /* DEC A = 0x14 (Keil golden lsh/lshr 循环计数用); DEC Rm (R0-R7) = 0x18+r */
+        if (a1 && !strcmp(a1, "A")) { emit1(st, 0x14); return 0; }
+        int r1 = parse_reg(a1, &w1);
+        if (r1 >= 0 && !w1 && r1 <= 7) { emit2(st, (unsigned char)(0x18 + r1), 0x00); return 0; }
+        return -1;
+    }
+
     if (!strcmp(op, "INC")) {
         /* INC WRj,#1: 0B (j/2)4 (sel=1 word, ss=0 shortv=1; functional.py inc_wr_1)
          * INC DRk: 0B (k/4)C (sel=3 dword, ss=0 → shortv=1) */
@@ -972,7 +984,7 @@ static void resolve_abs_label_fixups(EncodeState *st) {
         AbsFixup *fx = iter_next(&it);
         int lp = 0;
         if (!label_pos_before(st, fx->symbol, fx->offset, &lp)) {
-            c251_error("c251_encode: unknown abs label target: %s\n", fx->symbol);
+            if (!g_partial_encode) c251_error("c251_encode: unknown abs label target: %s\n", fx->symbol);
             continue;
         }
         unsigned addr = (unsigned)lp;
@@ -988,7 +1000,7 @@ static void resolve_abs_fixups(EncodeState *st) {
         AbsFixup *fx = iter_next(&it);
         Symbol *s = c251_find_symbol(st->obj, fx->symbol);
         if (!s || s->section < 0) {
-            c251_error("c251_encode: unknown abs target: %s\n", fx->symbol);
+            if (!g_partial_encode) c251_error("c251_encode: unknown abs target: %s\n", fx->symbol);
             continue;
         }
         unsigned addr = (unsigned)s->value;

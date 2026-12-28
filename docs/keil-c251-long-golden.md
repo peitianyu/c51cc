@@ -77,16 +77,19 @@ C251 <src>.c MODSRC XSMALL OPTIMIZE(9,SIZE) CODE OBJECT(x.obj) PRINT(x.lst)
 ## 3. 与 c251cc 的对照结论
 
 - 已按上表把 c251cc 的 32 位代码生成改为 Keil 验证序列 (`c251_isel.c`: `emit_dr_op` /
-  32 位移位 / `emit_neg32` / LNOT / `udivmod32_core` / `emit_divmod32`),
+  32 位移位 / `emit_neg32` / LNOT / helper 例程),
   生成的 asm 中 DR 形态只剩 `ADD/SUB/CMP DRk,DRk`、`MOV DRk,DRk` (7F)、`MOV DRk,dir16` (7E …F)、
   `MOV dir16,DRk` (7A …F)。
+- 32 位 MUL/DIV/MOD 已改成 out-of-line 例程, 命名/寄存器约定沿用上表 Keil 的
+  `?C?LMUL` / `?C?SLDIV` / `?C?ULDIV` (DR4/DR0 入, 商 DR4 余 DR0)。
+  差异: c251cc 把例程作为**本对象 LOCAL 符号**发射在 CODE 段末尾 (仅用到时),
+  且 clobber 契约是"可用全部寄存器, 调用方保存活值"; Keil 是从 C251 库链接的独立目标文件,
+  其保存/破坏寄存器清单未在清单中体现。若要和 Keil 目标码混链, 需改为引用 Keil 库而不是本地发射。
 - ABI 已改为 Keil 一致: long 形参 `{DR4, DR0}` + 第 3+ 个走 `?fn?BYTE+声明序字节和`, 返回 `DR4`
   (调用方/被调方实测偏移与 Keil 相同: f4 8/12, f5 8/12/16, h1 d@8 e@12, h2 b@6 c@10)。
-- 未跟随 Keil 的两点 (功能等价、非编码问题):
-  1. 32 位 MUL/DIV 仍内联展开 (Keil 用 `?C?LMUL/?C?SLDIV/?C?ULDIV` 库例程); 库接口约定已记录,
-     后续可改 out-of-line;
-  2. Keil 的寄存器分配会用 DR8/DR24/DR28 等 (它知道 A 活跃期); c251cc 保守限制 DR 基址为
-     `{DR0,DR4,DR12}` (避开含 A=R11 的 DR8)。
+- 未跟随 Keil 的一点 (功能等价、非编码问题):
+  Keil 的寄存器分配会用 DR8/DR24/DR28 等 (它知道 A 活跃期); c251cc 保守限制 DR 基址为
+  `{DR0,DR4,DR12}` (避开含 A=R11 的 DR8)。
 - 16 位乘法/除法编码 `AD`/`8D` 与 Keil 相同 (`MUL/DIV WRj,WRk`)。
 - 注意: Keil 的 `MOV A,Rn` 用 `7C Bn` (source 模式通用 MOV Rm,Rn); 8051 的 `E8+n` 在 sim251 里也
   可用, 两者并存 (c251cc 对 R0-R7 用 `E8+n`, R8-R15 用 `7C`)。

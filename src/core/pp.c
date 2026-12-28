@@ -2045,10 +2045,14 @@ bool pp_preprocess_to_stdin(const char *filename)
      * g_pp 由 main.c 在全部文件处理完后统一 pp_global_free()。 */
 
 #ifdef _WIN32
-    return _dup2(_fileno(tmp), _fileno(stdin)) == 0;
+    if (_dup2(_fileno(tmp), _fileno(stdin)) != 0) return false;
 #else
-    return dup2(fileno(tmp), fileno(stdin)) == 0;
+    if (dup2(fileno(tmp), fileno(stdin)) < 0) return false;
 #endif
+    /* dup2 换掉 fd 后 stdin 的 EOF/错误标志仍在 (多文件编译: 第一个文件读到 EOF,
+     * 第二个文件的 read_toplevels 立刻拿到 EOF → 空 unit)。必须清掉。 */
+    clearerr(stdin);
+    return true;
 }
 
 #ifdef MINITEST_IMPLEMENTATION

@@ -26,6 +26,9 @@ typedef struct C251GenContext {
     Dict* sfr_addr;         /* M3: sfr/sbit 符号名 -> int* (SFR 直接地址) */
     Dict* value_to_off;     /* ValueName -> OffInfo* {char* sym; int off} (OFFSET 折叠: 符号基址+常量偏移) */
     int next_spill_id;      /* 溢出槽编号 */
+    int need_lmul;          /* 用到 32 位乘法 → 发射 ?C?LMUL */
+    int need_sldiv;         /* 用到有符号 32 位除/模 → 发射 ?C?SLDIV */
+    int need_uldiv;         /* 用到无符号 32 位除/模 → 发射 ?C?ULDIV */
     int label_counter;
     List* temp_values;
 } C251GenContext;
@@ -37,6 +40,9 @@ char* c251_key(int n);
  * fprintf）——main 依据计数返回非零，禁止"打印告警 + 退出码 0"的静默错码。 */
 extern int c251_backend_errors;
 void c251_error(const char* fmt, ...);
+
+/* 发射 out-of-line 32 位库例程 (?C?LMUL/?C?SLDIV/?C?ULDIV, 仅用到时发射, 追加到 CODE 段末尾) */
+void c251_emit_helpers(C251GenContext* ctx);
 
 /* 溢出槽管理：为值分配/查询 EDATA 临时槽（u8/u16 每槽 2 字节, long 4 字节,
  * 符号 __spill_N）。返回符号名（strdup，ctx 持有）；已分配过则复用 */
