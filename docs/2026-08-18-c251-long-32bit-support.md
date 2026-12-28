@@ -54,35 +54,55 @@
   dest 分配时兜底, 操作数临时耗尽就静默错码)。
 - 强制溢出/回收必须同时清 `value_to_reg` 绑定, 保证 `load_*` 自动走槽路径。
 
-## 指令 (编码器, sim251 已支持)
+## 指令 (Keil C251 golden 核对, 见 docs/keil-c251-long-golden.md)
 
-| 指令 | 编码 | 验证状态 |
-|------|------|----------|
-| ADD/SUB/CMP/MOV DRk,DRk | 2F/9F/BF/7F | 指令参考表明确列出 DRk,DRk |
-| INC/DEC DRk,#short | 0B/1B (k/4)C | 参考表列 "INC reg,#short Rm/WRj/DRk" |
-| ORL/ANL/XRL DRk,DRk | 4F/5F/6F | **参考表未列 DRk,DRk 形态** (仅 4E/5E/6E reg,op2) |
-| SLL/SRL/SRA DRk | 3E/1E/0E (k/4)C | **参考表只写 Rm 或 WRj** |
-| MOV DRk,SYM / MOV DRk,#imm32 | 2× 16 位 MOV (7E 7 / 7E 4) | 16 位形态已验证 |
-| MUL (32×32→低32) | 3× 16 位 MUL + 16 位 ADD | 16 位 MUL 已验证 |
-| DIV/MOD (32) | 移位-减法展开 (无计数器) | 纯 16 位/已验证形态 |
+Keil V5.60 (C251.EXE, MODSRC XSMALL OPTIMIZE(9,SIZE) CODE) 实测结果:
 
-> 说明: 编码器与 sim251 是同一次改动一起做的 — 两者自洽**不等于**与 Keil/硬件一致。
-> 上表 "未列" 的形态在拿到 Keil golden 反汇编或硬件验证前不应作为唯一实现手段;
-> 当前 ORL/ANL/XRL/NEG/NOT 同时有 2×16 位实现 (NEG/NOT 即走 16 位), 移位/逻辑若需
-> 去掉 DRk 形态依赖可改成 2×16 位 + 进位传递。
+| 用途 | 实现 (已改为 Keil 实测同款) | Keil 证据 |
+|------|------------------------------|-----------|
+| MOV DRk,DRk | `7F ((k1/4)<<4)|(k2/4)` | `7F20 MOV DR8,DR0` / `7F17 MOV DR4,DR28` |
+| MOV DRk,dir16 | `7E ((k/4)<<4)|F hi lo` | `7E1F0000 MOV DR4,out` / `7E0F0000 MOV DR0,c` |
+| MOV dir16,DRk | `7A ((k/4)<<4)|F hi lo` | `7A1F0000 MOV g,DR4` / `?fn?BYTE+off` 写 |
+| ADD/SUB/CMP DRk,DRk | `2F/9F/BF` 同格式 | `2F10 ADD DR4,DR0` / `9F10 SUB DR4,DR0` / `BF76 CMP DR28,DR24` |
+| CMP DRk,#data16 | `BE ((k/4)<<4)|8 hi lo` | `BE080000 CMP DR0,#00H` |
+| 32 位 AND/OR/XOR | 2× 16 位 `ANL/ORL/XRL WRj,WRk` (5D/4D/6D) | 无 4F/5F/6F DR 形态 |
+| 32 位左移 | n× `ADD DRk,DRk` | `2F11 ADD DR4,DR4` 循环 |
+| 32 位右移 | `SRL WRlo; SRL/SRA WRhi; JNC; ORL R(lo),#80H` | golden g2/g3/g4 循环 |
+| 32 位取负 | `SUB DRd,DRd; SUB DRd,DRs` | golden ops `out[10] = -a` |
+| 32 位取反 | 2× `XRL WRj,#0FFFFH` | golden ops `out[11] = ~a` |
+| 32 位逻辑零测试 | `ORL WRhi,WRlo; JNE` | golden cmp0 `if(a)` |
+| INC WRj,#1 | `0B ((j/2)<<4)|4` | golden `0B04 INC WR0,#01H` |
+| MUL (32×32→低32) | 3× 16 位 MUL (`AD`) + 16 位 ADD | 16 位 `MUL WRj,WRk = AD` 已验证; 32 位 Keil 用 `LCALL ?C?LMUL` |
+| DIV/MOD (32) | 移位-减法 32 轮展开 (仅用上表形态) | Keil 用 `?C?SLDIV`/`?C?ULDIV` (DR4/DR0 → 商 DR4 余 DR0) |
 
-### 运算降级
+> 设计原表的 `ANL/ORL/XRL DRk,DRk (5F/4F/6F)`、`SLL/SRL/SRA DRk (3E/1E/0E (k/4)C)`、
+> `INC DRk (0B (k/4)C)` 在 Keil 的 long 代码里**从未出现**; 已全部改用上表的 Keil 实测序列,
+> 生成的 asm 中 DR 形态只剩 ADD/SUB/CMP/MOV 四种。
+> 遗留: Keil 把 32 位 MUL/DIV 交给库例程 `?C?LMUL/?C?SLDIV/?C?ULDIV` (接口约定已记录),
+> c251cc 目前仍内联展开 — 功能等价, 尺寸更大。
+
+### 运算降级 (全部用 Keil 实测指令形态)
 
 - MUL (32×32→低32): `dest = aL*bL; dest.hi += aL*bH_lo; dest.hi += aH*bL_lo`
   — **只用 2 个 DR** (dest + 1 个部分积临时, 复用 3 次), 操作数字经单个临时 WR。
-- DIV/MOD (32): 经典恢复式移位-减法, **3 个 DR**: kq (被除数→商) / kb (除数) / kr (余数)。
-  每轮: `SLL kr; SLL kq; JNC; INC kr; CMP kr,kb; JC; SUB kr,kb; INC kq`。
-  32 轮展开 (无计数器 — 8 个 WR 槽都被 3 对 DR + 临时占满); 标签用 `isel_new_label` (唯一)。
-  符号: fa/fb 存 2 字节槽, 负数取绝对值后按 C99 截断向零修符号; **A 已自由** (DR8 排除)。
-  有符号商符号修正必须三段分离 (fa<0 分支不得落进 fa>=0 分支 — 否则双负被二次取反)。
-- NEG: XRL 两字 #FFFF + INC DRk; NOT: XRL 两字 #FFFF。
-- 32 位比较: CMP DRk,DRk (BF); 比较结果物化为 16 位 0/1 (类型 int)。
-- 32 位存储: 符号直接写 / 指针间接写都按 `mem_type` 宽度 4 → 高字 + `+2` 低字两写。
+- DIV/MOD (32): 恢复式移位-减法, **3 个 DR**: kq (被除数→商) / kb (除数) / kr (余数), 32 轮展开。
+  每轮 12 条 (全部 Keil 实测形态):
+  `ADD kq,kq; JNC nobit; ADD kr,kr; INC WR(kr+2); SJMP have; nobit: ADD kr,kr; have:`
+  `CMP kr,kb; JC nosub; SUB kr,kb; INC WR(kq+2); nosub:`
+  - `ADD DRk,DRk` 的 CY = 移出的被除数位; 低字 bit0 在 ADD 后必为 0 → `INC WRlo,#1` 等价置位,
+    无进位问题 (不用未验证的 `INC DRk`)。
+  - 取负统一用 `SUB kb,kb; SUB kb,src; MOV src,kb` (kb 循环后已死)。
+  - 符号修正必须运行时选路 + 搬回同一寄存器 (不能编译期改 `src` 名 — 不取负路径会读错寄存器)。
+  - 标签用 `isel_new_label` (唯一)。
+- NEG: `SUB DRd,DRd; SUB DRd,DRs` (2 DR, 2 指令)。
+- NOT: 2× `XRL WRj,#0FFFFH`。
+- 32 位移位 (常量移位量): 左移 n× `ADD DRk,DRk`; 右移每 1 位
+  `SRL WR(k+2); SRL/SRA WRk; JNC L; ORL R(k+2),#0x80; L:`。
+  右移 >=32: 无符号/左移 → 清零; 有符号 → 按 31 位饱和。
+- 32 位 AND/OR/XOR: 2× 16 位 `ANL/ORL/XRL WRj,WRk`。
+- 32 位逻辑零测试 (!x): `ORL WRhi,WRlo; JNE`。
+- 32 位比较: CMP DRk,DRk; 比较结果物化为 16 位 0/1 (类型 int)。
+- 32 位存储: 符号直接写 / 指针间接写按 `mem_type` 宽度 4 → 高字 + `+2` 低字两写。
 - 32 位 LOAD: 高字 → WRk, 低字 → WR(k+2)。
 
 ## 标志 (sim251)
@@ -92,19 +112,21 @@
 - 内存模型: WRj 大端 (Rj=高字节), DRk 也大端 (Rk=高字节); 例外 DR60=SPX 16 位小端
   (sim251/README.md 已同步)
 
-## ABI (修订: 本编译器内部约定, 未做 Keil golden 核对)
+## ABI (Keil C251 golden 实测一致 — 见 docs/keil-c251-long-golden.md)
 
-- u8: `{A(R11), R7, R6, R5, R4}` (Keil 实测)
-- u16: `{WR6, WR4, WR2, WR0}` (Keil 实测)
-- **u32 (long): `{DR4, DR0, DR12}`**, 返回 `DR4` (高字 WR4, 低字 WR6)
-  - 设计原写 `{DR4, DR0}` 只有 2 槽, 3 个 long 形参就放不下 (109 add3); 第 3 槽用 DR12
-    (DR8 因 A 冲突不可用)。
-  - 与 u16 槽 (WR6/WR4/WR2/WR0) 重叠由 `used[]` 位图按声明序互斥消费
-    (如 `mix(int n, long v)`: n→WR6, v→DR4 冲突 → v→DR0)。
-  - **未验证**: u16 ABI 有 `c251-lib.inc` 实测依据, u32 ABI 尚无 Keil golden。
-    与 Keil 目标码 (库/多模块) 互操作前必须先拿 Keil 清单核对。
-  - 调用方: 源寄存器命中其他实参 ABI 字节槽 (u32 占 4 字节) → 预转存两字到槽并解绑;
-    返回值在 DR4 → 暂存 4 字节槽 → 恢复活值后物化回 dest DR。
+- u8: `{A(R11), R7, R6, R5, R4}`; u16: `{WR6, WR4, WR2, WR0}`; 返回 u8→A, u16→WR6
+- **long: 形参寄存器槽只有 `{DR4, DR0}`, 第 3+ 个 long 形参走内存参数区 `?<fn>?BYTE`**;
+  返回 **DR4** (高字 WR4, 低字 WR6)。
+  - `?<fn>?BYTE` 偏移 = **前面所有形参的字节大小之和** (u8=1 / int=2 / long=4, 无对齐) —
+    Keil 实测: f4 c@+8 d@+12; f5 +8/+12/+16; h1(int,int,long,long,long): d@+8 e@+12;
+    h2(long,int,long,long): b@+6 c@+10。
+  - 与 u16 槽的重叠由 `used[]` 位图按声明序互斥消费 (`mix(int,long)`: n→WR6 → v→DR0)。
+  - 调用方: 先写内存参数 (`MOV (?fn?BYTE + off),DRk` = 7A (k/4)F, 暂用 DR12), 再逆序装载
+    寄存器实参, 最后 LCALL; 被调方 `MOV DRk,(?fn?BYTE + off)` (7E (k/4)F)。
+    间接调用无法定位 `?fn?BYTE` → 第 3+ 个 long 实参明确报错。
+  - `?fn?BYTE` 由 c251_gen 预扫描 (有 long 内存形参的被调函数) 或首次调用处分配,
+    大小 max(需要字节和, 64)。
+  - 返回值在 DR4 → 暂存 4 字节槽 → 恢复活值后物化回 dest DR。
 
 ## 诊断策略（新增）
 
@@ -118,6 +140,8 @@
 - 编码器 `MOV A,Rn` / `MOV Rn,A`: `0xE8+r` / `0xF8+r` 只覆盖 R0-R7 (1 字节);
   R8-R15 走通用 `MOV Rm,Rn` (0x7C)。旧实现 R12 时 `0xE8+12=0xF4=CPL A` →
   32 位除法符号判断读到假负数。
+- 编码器新增 Keil 实测 DR 形态: `MOV DRk,DRk` (7F)、`MOV DRk,dir16` (7E (k/4)F)、
+  `MOV dir16,DRk` (7A (k/4)F) — sim251 原本已支持这三种解码。
 - ISR 保存范围 R0-R7 → **R0-R15** (DR12 = R12..R15 与 16 位 WR8-WR14 也要保存)。
 - 16 位有符号 DIV 符号标志从 R0/R1 改到 2 字节槽 (R0/R1 ∈ DR0)。
 - 常量折叠: 比较结果类型归一 int 后, 比较折叠加宽符号性由操作数类型决定 (已有逻辑保留)。
@@ -135,18 +159,25 @@
 - 111_ulong_ops: unsigned long (0x80000000 类字面量)
 - **112_long_stress**: 多 long 同时保活 + 反复 DIV/MOD/MUL; 32 位活值跨越 16 位有符号除法;
   同函数多次 DIV/MOD; long 比较结果参与逻辑运算
-- **113_long_abi**: 非内联 call 的 long 形参 (DR4/DR0/DR12) 与 long 返回值 (DR4)、
+- **113_long_abi**: 非内联 call 的 long 形参 (DR4/DR0 + `?fn?BYTE`) 与 long 返回值 (DR4)、
   long+int 混合形参 (WR6 与 DR4 重叠 → DR0)
+- **114_long_keil_abi**: 按 Keil golden 校准 — 4/5 个 long 形参 (f4/f5)、
+  int+long 混合 (`?h1?BYTE` d@8 e@12; `?h2?BYTE` b@6 c@10)、32 位移位/取负/逻辑/转换
 
 ## 验收状态 (2026-08-18 修订时实测, gcc 构建 + Linux sim251)
 
-- `test/suite` 113/113 通过 (含 103-113 全部 32 位用例)
+- `test/suite` **114/114 通过** (含 103-114 全部 32 位用例)
 - `test/execute` 未重跑 (脚本在 Windows 环境; 建议在 Windows 上再跑一遍)
 - c51cc (8051 后端) 无回归 (同批 ssa.c 改动使 13 个历史失败用例转为通过)
+- Keil C251 golden 核对完成 (V5.60, 见 docs/keil-c251-long-golden.md + docs/keil_golden/):
+  · long ABI 与 Keil 一致 (DR4/DR0 + ?fn?BYTE 偏移规则 + 返回 DR4)
+  · 代码生成不再发射任何无 Keil 佐证的 DR 形态 (DR 只剩 ADD/SUB/CMP/MOV)
 - 已知遗留:
-  - 32 位 MUL/DIV 为内联展开 (每次 DIV ≈ 330 条指令), 尺寸约 keil 193% 的基准会受影响;
-    后续可改为 out-of-line 库例程 (需给 c251 后端加 runtime helper 发射/链接机制)
-  - `4F/5F/6F` / `3E/1E/0E (k/4)C` 编码未做 Keil/硬件验证
-  - u32 ABI 未做 Keil golden 核对
-  - 32 位变量移位量 (运行期移位) 仍发射 0 兜底 (原有限制)
-  - sim251 `tests/functional.py` 8 项外设用例失败为环境/基线既有 (HEAD 同样失败)
+  - 32 位 MUL/DIV 仍内联展开 (DIV 每轮 12 条 × 32 轮), Keil 用库例程
+    `?C?LMUL/?C?SLDIV/?C?ULDIV` (接口已记录); 改 out-of-line 需给 c251 后端加
+    runtime helper 发射/链接机制
+  - 指令级变参/变量移位量为既有缺口: 32 位变量移位量仍发射 0 兜底
+  - 寄存器分配比 Keil 保守 (DR 限 {DR0,DR4,DR12})
+  - sim251 `tests/functional.py` 8 项外设用例失败为环境/基线既有 (HEAD 同样失败); 该脚本还会
+    覆盖 `tmp/` (运行前清一下)
+  - `c251_simdis.py` 未按 sim 的 hex 路由规则处理 EDATA 记录 (code>0x80 会被 EDATA 覆盖显示乱码)

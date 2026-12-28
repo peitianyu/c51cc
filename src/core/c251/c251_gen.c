@@ -61,6 +61,28 @@ char* c251_value_spill(C251GenContext* ctx, ValueName val) {
     return sp;
 }
 
+/* Keil 参数区符号 ?<fn>?BYTE: 声明序字节布局 (long 第 3+ 形参经此传递,
+ * Keil golden: add3(long,long,long) 第 3 个形参在 ?add3?BYTE+8;
+ * h2(long,int,long,long): b@+6, c@+10 = 前序形参字节和)。 */
+char* c251_ensure_param_area(C251GenContext* ctx, const char* fname, int need) {
+    if (!ctx || !fname || !fname[0]) return NULL;
+    char name[160];
+    snprintf(name, sizeof(name), "?%s?BYTE", fname);
+    for (Iter it = list_iter(ctx->obj->symbols); !iter_end(it);) {
+        Symbol *s = iter_next(&it);
+        if (s && s->name && strcmp(s->name, name) == 0) return strdup(s->name);
+    }
+    int sec_idx = obj_find_or_add_section(ctx->obj, "?ED?", SEC_EDATA, 1);
+    Section *sec = obj_get_section(ctx->obj, sec_idx);
+    if (sec->bytes_len == 0) section_append_zeros(sec, C251_EDATA_BASE);
+    int sz = need;
+    if (sz < 64) sz = 64;   /* 外部函数/多调用点余量 (调用方可能先用较小偏移) */
+    int offset = sec->bytes_len;
+    section_append_zeros(sec, sz);
+    obj_add_symbol(ctx->obj, name, SYM_DATA, sec_idx, offset, sz, SYM_FLAG_LOCAL);
+    return strdup(name);
+}
+
 /* 溢出槽: 2 字节 (u8/u16) 或 4 字节 (long)。值类型可从 value_type 查 (spill 调用时
  * 可能早于 def 类型记录 — phi dest 在 isel_block 预分配; 调用方用 sz 显式指定)。
  * 32 位槽布局: 大端, slot=高字 (MSB 起), slot+2=低字。 */
@@ -249,6 +271,21 @@ ObjFile *c251_gen(SSAUnit *unit) {
     if (!ctx) return NULL;
     ctx->unit = unit;
 
+    /* Keil 参数区预扫描: 被调函数若有第 3+ 个 long 形参 → 预分配 ?fn?BYTE (字节和) */
+    for (Iter pfit = list_iter(unit->funcs); !iter_end(pfit);) {
+        Func *pf = iter_next(&pfit);
+        if (!pf || !pf->param_types || !pf->name) continue;
+        int pused[16]; memset(pused, 0, sizeof(pused));
+        int pu8 = 0, pu16 = 0, pu32 = 0, pcum = 0, pmem = 0;
+        for (Iter pit = list_iter(pf->param_types); !iter_end(pit);) {
+            Ctype *pt = iter_next(&pit);
+            int psz = (pt && pt->size >= 4) ? 4 : ((pt && pt->size > 1) ? 2 : 1);
+            int preg = c251_abi_param_reg(pused, psz, &pu8, &pu16, &pu32);
+            pcum += psz;
+            if (preg == -3) pmem = 1;
+        }
+        if (pmem) { char *pn = c251_ensure_param_area(ctx, pf->name, pcum); free(pn); }
+    }
     for (Iter git = list_iter(unit->globals); !iter_end(git);) {
         GlobalVar *g = iter_next(&git);
         if (g) process_global_var(ctx, g);

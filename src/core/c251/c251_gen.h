@@ -42,6 +42,11 @@ void c251_error(const char* fmt, ...);
  * 符号 __spill_N）。返回符号名（strdup，ctx 持有）；已分配过则复用 */
 char* c251_alloc_spill(C251GenContext* ctx, ValueName val);
 char* c251_alloc_spill_sz(C251GenContext* ctx, ValueName val, int sz);
+
+/* Keil 参数区符号 `?<fname>?BYTE` (EDATA, 声明序字节布局; long 第 3+ 形参放这里)。
+ * 首次创建时分配 max(need, 64) 字节 (64 = 外部函数/多调用点的余量); 已存在直接复用。
+ * 返回符号名 (strdup) */
+char* c251_ensure_param_area(C251GenContext* ctx, const char* fname, int need);
 char* c251_value_spill(C251GenContext* ctx, ValueName val);
 
 /* 主入口 */

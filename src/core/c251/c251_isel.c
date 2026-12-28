@@ -647,6 +647,25 @@ static void load_hiword_src(ISelContext* isel, Instr* ins, ValueName v, int w) {
 }
 
 /* 32 位二元运算 (ADD/SUB/ANL/ORL/XRL): DRk,DRk 形态。s1→dest DR, s2→临时 DR。 */
+/* 32 位 DRk,DRk 运算发射:
+ *   ADD/SUB: ADD/SUB DRk,DRk (2F/9F — Keil 验证)
+ *   ANL/ORL/XRL: Keil 对 32 位逻辑用 2× 16 位 WRj,WRk (5D/4D/6D);
+ *                4F/5F/6F (DRk,DRk) 在 Keil golden 中从未出现 → 不用 */
+static void emit_dr_op(ISelContext* isel, const char* opm, int k1, int k2) {
+    if (!strcmp(opm, "ANL") || !strcmp(opm, "ORL") || !strcmp(opm, "XRL")) {
+        char a1[16], a2[16], b1[16], b2[16];
+        wr_name(a1, sizeof(a1), k1);      wr_name(a2, sizeof(a2), k1 + 2);
+        wr_name(b1, sizeof(b1), k2);      wr_name(b2, sizeof(b2), k2 + 2);
+        isel_emit(isel, opm, a1, b1);
+        isel_emit(isel, opm, a2, b2);
+        return;
+    }
+    char d1[16], d2[16];
+    snprintf(d1, sizeof(d1), "DR%d", k1);
+    snprintf(d2, sizeof(d2), "DR%d", k2);
+    isel_emit(isel, opm, d1, d2);
+}
+
 static void emit_dr_binop(ISelContext* isel, const char* opm, Instr* ins,
                           ValueName s1, ValueName s2) {
     C251GenContext *ctx = isel->ctx;
@@ -670,8 +689,8 @@ static void emit_dr_binop(ISelContext* isel, const char* opm, Instr* ins,
                 return;
             }
         }
-        char d2[16]; snprintf(d2, sizeof(d2), "DR%d", k2);
-        isel_emit(isel, opm, d1, d2);
+        (void)d1;
+        emit_dr_op(isel, opm, k, k2);
     } else {
         /* dest 溢出: 临时 DR 计算 → 4 字节槽 */
         int kt = isel_temp_dr(isel, -1);
@@ -689,8 +708,8 @@ static void emit_dr_binop(ISelContext* isel, const char* opm, Instr* ins,
                 load_value_to_dr(isel, s2, k2);
             }
         }
-        char d2[16]; snprintf(d2, sizeof(d2), "DR%d", k2);
-        isel_emit(isel, opm, d1, d2);
+        (void)d1;
+        emit_dr_op(isel, opm, kt, k2);
         char *sp = alloc_spill_w(isel, ins->dest);
         spill_store32(isel, ins->dest, sp);
     }
@@ -764,40 +783,44 @@ static void emit_mul32(ISelContext* isel, Instr* ins, ValueName s1, ValueName s2
     isel_emit(isel, "ADD", dh, kl);
 }
 
-/* 32 位除法核心: kq=被除数(移位后→商), kb=除数, kr=余数。32 次展开 (无计数器)。
- * 每轮: kr<<=1; kq<<=1 (CY=kq.31); CY→kr.0; kr>=kb ? kr-=kb, kq.0=1。
- * 标签用 isel_new_label (函数名+序号唯一 — 同函数多 DIV/MOD 不得重名)。 */
+/* 32 位除法核心: kq=被除数(移位后→商), kb=除数, kr=余数。32 轮展开 (无计数器)。
+ * 只用 Keil golden 验证过的形态:
+ *   ADD DRk,DRk (2F, CY=移出位) / CMP·SUB DRk,DRk (BF/9F) / INC WRj,#1 (0B (j/2)4)
+ * 每轮: ADD q,q (CY=被除数位); 按 CY: r<<=1 后 |1; 比较 r>=b 则减并置商位。
+ * 16 位 INC 设在低字 bit0: ADD DR,DR 后 bit0 必为 0, 故 INC 无进位、等价置位。 */
 static void udivmod32_core(ISelContext* isel, int kq, int kb, int kr) {
     char dq[16], db[16], dr[16];
+    char qlo[16], rlo[16];
     snprintf(dq, sizeof(dq), "DR%d", kq);
     snprintf(db, sizeof(db), "DR%d", kb);
     snprintf(dr, sizeof(dr), "DR%d", kr);
-    /* kr = 0 */
-    char rl[16], rh[16];
-    wr_name(rl, sizeof(rl), kr + 2);
-    wr_name(rh, sizeof(rh), kr);
-    isel_emit(isel, "MOV", rl, "#0");
-    isel_emit(isel, "MOV", rh, "#0");
+    wr_name(qlo, sizeof(qlo), kq + 2);
+    wr_name(rlo, sizeof(rlo), kr + 2);
+    isel_emit(isel, "SUB", dr, dr);            /* r = 0 (SUB DRk,DRk = 0, Keil 同款) */
     for (int i = 0; i < 32; i++) {
-        char *l_noinc = isel_new_label(isel, "?V");
+        char *l_nobit = isel_new_label(isel, "?V");
+        char *l_have  = isel_new_label(isel, "?V");
         char *l_nosub = isel_new_label(isel, "?V");
-        isel_emit(isel, "SLL", dr, NULL);      /* kr <<= 1 */
-        isel_emit(isel, "SLL", dq, NULL);      /* kq <<= 1; CY = 移出的被除数位 */
-        isel_emit(isel, "JNC", l_noinc, NULL);
-        isel_emit(isel, "INC", dr, NULL);      /* kr |= 1 (kr 最低位刚移入 0) */
-        isel_emit_label(isel, l_noinc);
+        isel_emit(isel, "ADD", dq, dq);        /* q <<= 1, CY = 移出的被除数位 */
+        isel_emit(isel, "JNC", l_nobit, NULL);
+        isel_emit(isel, "ADD", dr, dr);        /* r <<= 1 */
+        isel_emit(isel, "INC", rlo, NULL);     /* r |= 1 (低字 bit0 刚清零, 无进位) */
+        isel_emit(isel, "SJMP", l_have, NULL);
+        isel_emit_label(isel, l_nobit);
+        isel_emit(isel, "ADD", dr, dr);        /* 无进位: 只 r <<= 1 */
+        isel_emit_label(isel, l_have);
         isel_emit(isel, "CMP", dr, db);
-        isel_emit(isel, "JC", l_nosub, NULL);  /* kr < kb → 不除 */
+        isel_emit(isel, "JC", l_nosub, NULL);  /* r < b → 不除 */
         isel_emit(isel, "SUB", dr, db);
-        isel_emit(isel, "INC", dq, NULL);      /* 商的当前位 = 1 */
+        isel_emit(isel, "INC", qlo, NULL);     /* 商当前位 = 1 */
         isel_emit_label(isel, l_nosub);
-        free(l_noinc);
-        free(l_nosub);
+        free(l_nobit); free(l_have); free(l_nosub);
     }
 }
 
 /* 32 位除/模 (C99 截断向零)。3 对 DR: kq(被除数→商) / kb(除数) / kr(余数)。
- * 符号: fa/fb 存 2 字节槽; A (R11) 已不在任何可分配 DR 内 (DR8 排除) → 可自由使用。 */
+ * 符号处理: fa/fb 存 2 字节槽 (A 已自由: DR8 不参与分配)。
+ * 取负不用 INC DRk (未验证): 用死寄存器做 SUB kt,kt; SUB kt,src 再换名。 */
 static void emit_divmod32(ISelContext* isel, Instr* ins, ValueName s1, ValueName s2, bool want_mod) {
     C251GenContext *ctx = isel->ctx;
     bool us = value_is_unsigned(isel, s1) || value_is_unsigned(isel, s2);
@@ -814,122 +837,122 @@ static void emit_divmod32(ISelContext* isel, Instr* ins, ValueName s1, ValueName
         return;
     }
     char dq[16], db[16], dr[16];
-    char qlo[16], qhi[16], blo[16], bhi[16], rlo[16], rhi[16];
     snprintf(dq, sizeof(dq), "DR%d", kq);
     snprintf(db, sizeof(db), "DR%d", kb);
     snprintf(dr, sizeof(dr), "DR%d", kr);
-    wr_name(qlo, sizeof(qlo), kq + 2); wr_name(qhi, sizeof(qhi), kq);
-    wr_name(blo, sizeof(blo), kb + 2); wr_name(bhi, sizeof(bhi), kb);
-    wr_name(rlo, sizeof(rlo), kr + 2); wr_name(rhi, sizeof(rhi), kr);
     if (s1 < 0 && has_imm_label(ins)) materialize_imm32_to_dr(isel, ins->imm.ival, kq);
     else load_value_to_dr(isel, s1, kq);
     if (s2 < 0 && has_imm_label(ins)) materialize_imm32_to_dr(isel, ins->imm.ival, kb);
     else load_value_to_dr(isel, s2, kb);
     char *fa_sp = NULL, *fb_sp = NULL;
     if (!us) {
-        /* fa = a<0 (大端: 高字节 = R<base>); 负数取绝对值 */
-        fa_sp = c251_alloc_spill_sz(ctx, -101, 2);
-        fb_sp = c251_alloc_spill_sz(ctx, -102, 2);
         char *l_pos1 = isel_new_label(isel, "?D");
         char *l_pos2 = isel_new_label(isel, "?D");
+        fa_sp = c251_alloc_spill_sz(ctx, -101, 2);
+        fb_sp = c251_alloc_spill_sz(ctx, -102, 2);
         char ra[8], rb[8];
         snprintf(ra, sizeof(ra), "R%d", kq);
         snprintf(rb, sizeof(rb), "R%d", kb);
+        /* fa = a<0; a<0 → kq = -kq (经 kr 暂存: kq 不能自减取负) */
         isel_emit(isel, "MOV", "A", ra);
         isel_emit(isel, "MOV", fa_sp, "A");
         isel_emit(isel, "JNB", "0xE7", l_pos1);
-        isel_emit(isel, "XRL", qhi, "#FFFF");
-        isel_emit(isel, "XRL", qlo, "#FFFF");
-        isel_emit(isel, "INC", dq, NULL);
+        isel_emit(isel, "SUB", dr, dr);
+        isel_emit(isel, "SUB", dr, dq);
+        isel_emit(isel, "MOV", dq, dr);         /* MOV DRk,DRk (7F) */
         isel_emit_label(isel, l_pos1);
+        /* fb = b<0; b<0 → kb = -kb (经 kr 暂存, kr 随后被核心清零) */
         isel_emit(isel, "MOV", "A", rb);
         isel_emit(isel, "MOV", fb_sp, "A");
         isel_emit(isel, "JNB", "0xE7", l_pos2);
-        isel_emit(isel, "XRL", bhi, "#FFFF");
-        isel_emit(isel, "XRL", blo, "#FFFF");
-        isel_emit(isel, "INC", db, NULL);
+        isel_emit(isel, "SUB", dr, dr);
+        isel_emit(isel, "SUB", dr, db);
+        isel_emit(isel, "MOV", db, dr);
         isel_emit_label(isel, l_pos2);
         free(l_pos1); free(l_pos2);
     }
     udivmod32_core(isel, kq, kb, kr);
     int src = want_mod ? kr : kq;
-    char slo[16], shi[16], sdv[16];
-    wr_name(slo, sizeof(slo), src + 2); wr_name(shi, sizeof(shi), src);
-    snprintf(sdv, sizeof(sdv), "DR%d", src);
+    /* 符号修正: 需取负时用死寄存器 kb 做 SUB kb,kb; SUB kb,src, 再 MOV src,kb 搬回
+     * (不能编译期改 src 名 — 不取负的运行期路径结果仍在原 DR, 否则读错寄存器) */
     if (!us) {
         if (want_mod) {
-            /* 余数符号 = fa */
             char *l_skip = isel_new_label(isel, "?D");
             isel_emit(isel, "MOV", "A", fa_sp);
             isel_emit(isel, "JNB", "0xE7", l_skip);
-            isel_emit(isel, "XRL", shi, "#FFFF");
-            isel_emit(isel, "XRL", slo, "#FFFF");
-            isel_emit(isel, "INC", sdv, NULL);
+            isel_emit(isel, "SUB", db, db);
+            isel_emit(isel, "SUB", db, dr);
+            isel_emit(isel, "MOV", dr, db);            /* MOV DRk,DRk (7F) */
             isel_emit_label(isel, l_skip);
             free(l_skip);
         } else {
-            /* 商符号 = fa^fb: 异号才取反。
-             *   fa<0: fb<0 → done ; fb>=0 → neg
-             *   fa>=0: fb>=0 → done ; fb<0 → neg */
             char *l_fapos = isel_new_label(isel, "?D");
             char *l_neg = isel_new_label(isel, "?D");
             char *l_done = isel_new_label(isel, "?D");
             isel_emit(isel, "MOV", "A", fa_sp);
-            isel_emit(isel, "JNB", "0xE7", l_fapos);
+            isel_emit(isel, "JNB", "0xE7", l_fapos);   /* fa >= 0 → 查 fb */
             isel_emit(isel, "MOV", "A", fb_sp);
-            isel_emit(isel, "JB", "0xE7", l_done);
+            isel_emit(isel, "JB", "0xE7", l_done);     /* fa<0, fb<0 → 同号 */
             isel_emit(isel, "SJMP", l_neg, NULL);
             isel_emit_label(isel, l_fapos);
             isel_emit(isel, "MOV", "A", fb_sp);
-            isel_emit(isel, "JNB", "0xE7", l_done);
+            isel_emit(isel, "JNB", "0xE7", l_done);    /* fa>=0, fb>=0 → 同号 */
             isel_emit_label(isel, l_neg);
-            isel_emit(isel, "XRL", shi, "#FFFF");
-            isel_emit(isel, "XRL", slo, "#FFFF");
-            isel_emit(isel, "INC", sdv, NULL);
+            isel_emit(isel, "SUB", db, db);
+            isel_emit(isel, "SUB", db, dq);
+            isel_emit(isel, "MOV", dq, db);            /* 结果搬回 kq */
             isel_emit_label(isel, l_done);
             free(l_fapos); free(l_neg); free(l_done);
         }
     }
-    /* 结果 → dest */
+    /* 结果(src) → dest */
     int kd = isel_alloc_dr(isel, ins->dest);
     if (kd >= 0) {
         if (kd != src) {
-            char ddl[16], ddh[16];
-            wr_name(ddl, sizeof(ddl), kd + 2); wr_name(ddh, sizeof(ddh), kd);
-            isel_emit(isel, "MOV", ddl, slo);
-            isel_emit(isel, "MOV", ddh, shi);
+            char dsrc[16];
+            snprintf(dsrc, sizeof(dsrc), "DR%d", src);
+            char dkd[16];
+            snprintf(dkd, sizeof(dkd), "DR%d", kd);
+            isel_emit(isel, "MOV", dkd, dsrc);   /* MOV DRk,DRk (7F) */
         }
     } else {
         char *sp = alloc_spill_w(isel, ins->dest);
-        char spl[80]; snprintf(spl, sizeof(spl), "(%s + 2)", sp);
-        isel_emit(isel, "MOV", spl, slo);
+        char slo[80]; snprintf(slo, sizeof(slo), "(%s + 2)", sp);
+        char shi[16], slo2[16];
+        wr_name(shi, sizeof(shi), src);
+        wr_name(slo2, sizeof(slo2), src + 2);
         isel_emit(isel, "MOV", sp, shi);
+        isel_emit(isel, "MOV", slo, slo2);
     }
 }
 
-/* 32 位 NEG: XRL 两字 #FFFF + INC DRk (补码)。v 在 DR 或先物化到临时 DR。 */
+/* 32 位 NEG: SUB DRd,DRd; SUB DRd,DRs (Keil 同款, 2 指令) — 需要 dest/src 两个 DR。
+ * (旧实现 XRL+INC DRk 用了未验证的 INC DRk 形态) */
 static void emit_neg32(ISelContext* isel, Instr* ins, ValueName s1) {
     C251GenContext *ctx = isel->ctx;
-    int k = isel_alloc_dr(isel, ins->dest);
+    int kd = isel_alloc_dr(isel, ins->dest);
     int kt = -1;
-    if (k < 0) {
-        kt = isel_temp_dr(isel, -1);
-        k = kt;
-    }
-    if (k < 0) {
+    if (kd < 0) { kt = isel_temp_dr(isel, -1); kd = kt; }
+    if (kd < 0) {
         c251_error("c251 isel: DR 耗尽 (NEG)");
         char *sp = alloc_spill_w(isel, ins->dest);
         zero32_spill(isel, sp);
         return;
     }
-    load_value_to_dr(isel, s1, k);
-    char wlo[16], whi[16];
-    wr_name(wlo, sizeof(wlo), k + 2);
-    wr_name(whi, sizeof(whi), k);
-    isel_emit(isel, "XRL", whi, "#FFFF");
-    isel_emit(isel, "XRL", wlo, "#FFFF");
-    char dk[16]; snprintf(dk, sizeof(dk), "DR%d", k);
-    isel_emit(isel, "INC", dk, NULL);
+    int av[1] = { kd };
+    int ks = isel_take_dr(isel, av, 1);
+    if (ks < 0) {
+        c251_error("c251 isel: DR 耗尽 (NEG src)");
+        char *sp = alloc_spill_w(isel, ins->dest);
+        zero32_spill(isel, sp);
+        return;
+    }
+    load_value_to_dr(isel, s1, ks);
+    char dd[16], ds[16];
+    snprintf(dd, sizeof(dd), "DR%d", kd);
+    snprintf(ds, sizeof(ds), "DR%d", ks);
+    isel_emit(isel, "SUB", dd, dd);
+    isel_emit(isel, "SUB", dd, ds);
     if (kt >= 0) {
         char *sp = alloc_spill_w(isel, ins->dest);
         spill_store32(isel, ins->dest, sp);
@@ -1042,12 +1065,13 @@ static void block_label_name(ISelContext* isel, char* out, size_t n, int id) {
  * Keil C251 ABI 参数寄存器（tinycc_c251 c251-lib.inc:169 实测验证）：
  *   u8:  {A(R11), R7, R6, R5, R4}  按序取第一个未被占用的字节寄存器
  *   u16: {WR6, WR4, WR2, WR0}      按序取第一个未被占用的 WR 对
- *   u32: {DR4, DR0}                (M2 报错，M3 支持)
+ *   u32: {DR4, DR0}                第 3+ 个 long 形参 → 内存参数区 ?fn?BYTE+字节偏移
+ *                                   (Keil C251 golden 实测: add3 的 c@+8; 返回 DR4)
  * 参数按声明序；u16 占用 R6:R7 影响后续 u8 槽（Keil 实测 three_args
  * u8,u16,u8 → A, WR6, R5：R7/R6 被 WR6 占）。
  * 返回: u8 → 字节寄存器号(0-15)；u16 → WR 索引(0/2/4/6)；-1 不足；-2 不支持的宽度
  * ============================================================ */
-static int abi_param_reg(int *used, int sz, int *u8i, int *u16i, int *u32i) {
+int c251_abi_param_reg(int *used, int sz, int *u8i, int *u16i, int *u32i) {
     if (sz <= 1) {
         static const int u8seq[5] = { 11, 7, 6, 5, 4 };  /* A, R7, R6, R5, R4 */
         while (*u8i < 5) {
@@ -1064,22 +1088,22 @@ static int abi_param_reg(int *used, int sz, int *u8i, int *u16i, int *u32i) {
         }
         return -1;
     }
-    /* u32 (long): 本编译器内部 ABI — {DR4, DR0, DR12} (设计文档原写 {DR4, DR0},
-     * 但 3 个 long 形参 (109 add3) 需要第 3 槽; DR8 不可用, 因 A=R11 在其内)。
-     * DR4 = WR4:WR6 = R4..R7; DR0 = WR0:WR2 = R0..R3; DR12 = WR12:WR14 = R12..R15。
-     * 与 u16 槽 (WR6/WR4/WR2/WR0) 重叠 → 由 used[] 位图按声明序互斥消费。
-     * 注意: 该 ABI 尚未拿 Keil golden 核对 (u16 ABI 有 c251-lib.inc 实测依据);
-     * 与 Keil 目标码互操作前必须验证。返回 DR 基址 (4 / 0 / 12)。 */
-    if (sz >= 4 && used && u32i) {
-        static const int u32seq[3] = { 4, 0, 12 };  /* DR4, DR0, DR12 */
-        while (*u32i < 3) {
-            int dr = u32seq[(*u32i)++];
-            if (!used[dr] && !used[dr+1] && !used[dr+2] && !used[dr+3]) {
-                used[dr] = used[dr+1] = used[dr+2] = used[dr+3] = 1;
-                return dr;
+    /* u32 (long): Keil C251 golden 实测 — 寄存器只给 {DR4, DR0}
+     *   (DR4 = WR4:WR6 = R4..R7; DR0 = WR0:WR2 = R0..R3), 返回 DR4;
+     *   第 3+ 个 long 形参放内存参数区 ?fn?BYTE + 声明序字节和 (返回 -3)。
+     * 与 u16 槽 (WR6/WR4/WR2/WR0) 重叠 → 由 used[] 位图按声明序互斥消费。 */
+    if (sz >= 4) {
+        if (used && u32i) {
+            static const int u32seq[2] = { 4, 0 };  /* DR4, DR0 */
+            while (*u32i < 2) {
+                int dr = u32seq[(*u32i)++];
+                if (!used[dr] && !used[dr+1] && !used[dr+2] && !used[dr+3]) {
+                    used[dr] = used[dr+1] = used[dr+2] = used[dr+3] = 1;
+                    return dr;
+                }
             }
         }
-        return -1;
+        return -3;   /* long 形参: 内存参数区 ?fn?BYTE + off */
     }
     return -2;  /* 其他宽度不支持 */
 }
@@ -1895,6 +1919,31 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
         int sz = isel->param_abi_sz[idx];
         int reg = isel->param_abi_reg[idx];
         if (reg == -2) { c251_error("c251 isel: 参数 %d 宽度>16位 M3 支持\n", idx); break; }
+        if (reg == -3) {
+            /* long 内存参数 (Keil golden): ?fn?BYTE + 声明序字节和; 单条 MOV DRk,dir16 */
+            int off = isel->param_abi_off[idx];
+            const char *fn = (ctx->current_func && ctx->current_func->name)
+                ? ctx->current_func->name : "?";
+            char symexpr[160];
+            snprintf(symexpr, sizeof(symexpr), "(?%s?BYTE + %d)", fn, off);
+            int kd = isel_alloc_dr(isel, ins->dest);
+            if (kd < 0) {
+                int kt = isel_take_dr(isel, NULL, 0);
+                if (kt < 0) { c251_error("c251 isel: DR 耗尽 (long 内存参数)\n"); break; }
+                char ktname[16]; snprintf(ktname, sizeof(ktname), "DR%d", kt);
+                isel_emit(isel, "MOV", ktname, symexpr);
+                char *sp = alloc_spill_w(isel, ins->dest);
+                char slo[80]; snprintf(slo, sizeof(slo), "(%s + 2)", sp);
+                char wh[16], wl[16];
+                wr_name(wh, sizeof(wh), kt); wr_name(wl, sizeof(wl), kt + 2);
+                isel_emit(isel, "MOV", sp, wh);
+                isel_emit(isel, "MOV", slo, wl);
+            } else {
+                char kdname[16]; snprintf(kdname, sizeof(kdname), "DR%d", kd);
+                isel_emit(isel, "MOV", kdname, symexpr);
+            }
+            break;
+        }
         if (reg < 0) { c251_error("c251 isel: 参数 %d 寄存器不足 (M3 栈传参)\n", idx); break; }
         /* 其他参数的 ABI 字节槽（物化目标必须避开，防覆写未消费参数） */
         int avoid[32]; int navoid = 0;
@@ -2083,9 +2132,12 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             int kt = isel_temp_dr(isel, -1);
             if (kt < 0) kt = isel_alloc_dr(isel, -1);
             if (kt >= 0) {
-                char dk[16]; snprintf(dk, sizeof(dk), "DR%d", kt);
                 load_value_to_dr(isel, s1, kt);
-                isel_emit(isel, "ORL", dk, dk);   /* Z = (x == 0) */
+                /* Z = (x == 0): ORL 高字,低字 (16 位 4D, Keil 同款; 不用未验证的 ORL DRk,DRk) */
+                char wh[16], wl[16];
+                wr_name(wh, sizeof(wh), kt);
+                wr_name(wl, sizeof(wl), kt + 2);
+                isel_emit(isel, "ORL", wh, wl);
                 isel_emit(isel, "MOV", "WR0", "#0");
                 isel_emit(isel, "JNE", l1, NULL);
                 isel_emit(isel, "MOV", "WR0", "#1");
@@ -2159,28 +2211,45 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             }
             load_value_to_dr(isel, s1, k);
             char dk[16]; snprintf(dk, sizeof(dk), "DR%d", k);
-            char zlo[16], zhi[16];
+            char zlo[16], zhi[16], rlow[16];
             wr_name(zlo, sizeof(zlo), k + 2);
             wr_name(zhi, sizeof(zhi), k);
+            /* 低字 WR(k+2) = R(k+2)(高字节):R(k+3); 低字 bit15 = R(k+2).7 */
+            snprintf(rlow, sizeof(rlow), "R%d", k + 2);
             if (!have_amt) {
                 c251_error("c251 isel: 变量移位量 M2.5 支持 (v%d)，发射 0 兜底\n", ins->dest);
                 isel_emit(isel, "MOV", zlo, "#0");
                 isel_emit(isel, "MOV", zhi, "#0");
             } else {
                 long long n = amt & 0xFFFF;
-                const char *opm = is_shr ? (is_signed_shr ? "SRA" : "SRL") : "SLL";
-                if (n == 0) {
-                    /* 无操作 */
-                } else if (n >= 32) {
+                /* Keil C251 golden 验证的 32 位移位写法 (不用 SLL/SRL/SRA DRk — Keil 自身不发射):
+                 *   左移 1 位: ADD DRk,DRk (2F)
+                 *   右移 1 位: SRL WRlo; SRL/SRA WRhi; JNC L; ORL R(k+2),#80H; L: */
+                if (n >= 32) {
                     if (is_signed_shr) {
-                        /* 算术右移 ≥32: 符号饱和 (32 次 SRA 后全 0 或全 1) */
-                        for (int i = 0; i < 32; i++) isel_emit(isel, "SRA", dk, NULL);
+                        n = 31;   /* 算术右移 >=31 已饱和 (0 或全 1) */
                     } else {
                         isel_emit(isel, "MOV", zlo, "#0");
                         isel_emit(isel, "MOV", zhi, "#0");
+                        n = 0;
                     }
-                } else {
-                    for (long long i = 0; i < n; i++) isel_emit(isel, opm, dk, NULL);
+                }
+                if (n > 0) {
+                    if (!is_shr) {
+                        for (long long bi = 0; bi < n; bi++)
+                            isel_emit(isel, "ADD", dk, dk);
+                    } else {
+                        const char *hop = is_signed_shr ? "SRA" : "SRL";
+                        for (long long bi = 0; bi < n; bi++) {
+                            char *l_skip = isel_new_label(isel, "?S");
+                            isel_emit(isel, "SRL", zlo, NULL);
+                            isel_emit(isel, hop, zhi, NULL);
+                            isel_emit(isel, "JNC", l_skip, NULL);
+                            isel_emit(isel, "ORL", rlow, "#0x80");
+                            isel_emit_label(isel, l_skip);
+                            free(l_skip);
+                        }
+                    }
                 }
             }
             if (kt >= 0) {
@@ -2461,8 +2530,9 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             for (int i = 0; i < nargs && !fail; i++) {
                 ValueName av = *(ValueName*)list_get(ins->args, i + 1);
                 int asz = value_size_of(isel, av);
-                int reg = abi_param_reg(used, asz, &u8i, &u16i, &u32i);
+                int reg = c251_abi_param_reg(used, asz, &u8i, &u16i, &u32i);
                 if (reg == -2) { c251_error("c251 isel: 间接调用 实参 %d 宽度不支持\n", i); fail = 1; break; }
+                if (reg == -3) { c251_error("c251 isel: 间接调用 实参 %d 是第 3+ 个 long (内存参数区需要被调函数名, 不支持)\n", i); fail = 1; break; }
                 if (reg < 0) { c251_error("c251 isel: 间接调用 实参 %d 寄存器不足 (M3 栈传参)\n", i); fail = 1; break; }
                 abi_regs[nabi] = reg;
                 abi_sz[nabi] = asz;
@@ -2591,17 +2661,52 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
         int used[16] = { 0 };
         int u8i = 0, u16i = 0, u32i = 0;
         int fail = 0;
-        int abi_regs[32], abi_sz[32], abi_sz8[32];
+        int abi_regs[32], abi_sz[32], abi_memoff[32];
         int nabi = 0;
+        int cumoff = 0;
         for (int i = 0; i < nargs && !fail; i++) {
             ValueName av = *(ValueName*)list_get(ins->args, i);
             int asz = value_size_of(isel, av);
-            int reg = abi_param_reg(used, asz, &u8i, &u16i, &u32i);
+            int reg = c251_abi_param_reg(used, asz, &u8i, &u16i, &u32i);
             if (reg == -2) { c251_error("c251 isel: %s 实参 %d 宽度不支持\n", fname, i); fail = 1; break; }
+            if (reg == -3) {
+                abi_memoff[nabi] = cumoff;   /* long 第 3+ 个实参: ?fn?BYTE + 声明序字节和 */
+                abi_regs[nabi] = -3;
+                abi_sz[nabi] = asz;
+                cumoff += asz;
+                nabi++;
+                continue;
+            }
             if (reg < 0) { c251_error("c251 isel: %s 实参 %d 寄存器不足 (M3 栈传参)\n", fname, i); fail = 1; break; }
             abi_regs[nabi] = reg;
+            abi_memoff[nabi] = -1;
             abi_sz[nabi] = asz;
+            cumoff += asz;
             nabi++;
+        }
+        /* ②'' 内存参数: 先写 ?fname?BYTE (在任何寄存器实参装载之前 — 源可能就在 ABI 寄存器里)。
+         * 用 DR12 暂存 (ABI 寄存器只用 DR4/DR0)。 */
+        if (!fail) {
+            int mem_need = 0;
+            for (int i = 0; i < nargs; i++)
+                if (abi_regs[i] == -3 && abi_memoff[i] + 4 > mem_need) mem_need = abi_memoff[i] + 4;
+            if (mem_need > 0) {
+                char *parea = c251_ensure_param_area(ctx, fname, mem_need);
+                if (!parea) { c251_error("c251 isel: %s 参数区符号分配失败\n", fname); fail = 1; }
+                for (int i = 0; i < nargs && !fail; i++) {
+                    if (abi_regs[i] != -3) continue;
+                    ValueName av = *(ValueName*)list_get(ins->args, i);
+                    int avoid[2] = { 4, 0 };
+                    int kd = isel_take_dr(isel, avoid, 2);
+                    if (kd < 0) { c251_error("c251 isel: %s 内存实参 %d DR 耗尽\n", fname, i); fail = 1; break; }
+                    load_value_to_dr(isel, av, kd);
+                    char dk[16]; snprintf(dk, sizeof(dk), "DR%d", kd);
+                    char symexpr[200];
+                    snprintf(symexpr, sizeof(symexpr), "(%s + %d)", parea, abi_memoff[i]);
+                    isel_emit(isel, "MOV", symexpr, dk);
+                }
+                free(parea);
+            }
         }
         /* ②' 预转存：源值寄存器命中其他实参的 ABI 目标 → 溢出到独立槽并解除寄存器绑定
          *   （装载自动走槽路径，彻底避免逆序装载互相覆盖）。
@@ -2614,6 +2719,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             int nsrc = (asz2 >= 4) ? 4 : (asz2 <= 1 ? 1 : 2);
             int hit = 0;
             for (int j = 0; j < nargs && !hit; j++) {
+                if (abi_regs[j] < 0) continue;        /* 内存参数不占寄存器 */
                 int asz3 = abi_sz[j];
                 int ntgt = (asz3 >= 4) ? 4 : (asz3 <= 1 ? 1 : 2);
                 for (int b = 0; b < nsrc && !hit; b++)
@@ -2647,8 +2753,9 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
         int is_self_recursive = ctx->current_func && ctx->current_func->name
             && fname && strcmp(ctx->current_func->name, fname) == 0;
         List *spill_slots = is_self_recursive ? save_spill_slots_stack(isel) : NULL;
-        /* ③ 逆序装载（源已搬离 ABI 目标集，装载不会互相覆盖） */
+        /* ③ 逆序装载（源已搬离 ABI 目标集，装载不会互相覆盖; 内存参数已写 ?fn?BYTE） */
         for (int i = nargs - 1; i >= 0 && !fail; i--) {
+            if (abi_regs[i] < 0) continue;
             ValueName av = *(ValueName*)list_get(ins->args, i);
             int reg = abi_regs[i], asz = abi_sz[i];
             if (asz <= 1) load_u8_to_r(isel, av, reg);
@@ -3978,14 +4085,17 @@ void isel_function(C251GenContext* ctx, Func* func) {
     /* 预计算全部参数的 ABI 寄存器表（声明序；PARAM 指令查表消费，保证与调用方装载同序） */
     isel.param_abi_count = 0;
     isel.param_abi_nbytes = 0;
+    int pcumoff = 0;
     if (func->param_types) {
         for (Iter pit = list_iter(func->param_types); !iter_end(pit);) {
             Ctype *pt = iter_next(&pit);
             int psz = (pt && pt->size >= 4) ? 4 : ((pt && pt->size > 1) ? 2 : 1);
-            int preg = abi_param_reg(isel.param_used, psz, &isel.param_u8i, &isel.param_u16i, &isel.param_u32i);
+            int preg = c251_abi_param_reg(isel.param_used, psz, &isel.param_u8i, &isel.param_u16i, &isel.param_u32i);
             int idx = isel.param_abi_count;
             isel.param_abi_reg[idx] = preg;
             isel.param_abi_sz[idx] = psz;
+            isel.param_abi_off[idx] = pcumoff;   /* 声明序字节和 (Keil ?fn?BYTE 偏移) */
+            pcumoff += psz;
             isel.param_abi_count++;
             if (preg >= 0) {
                 isel.param_abi_bytes[isel.param_abi_nbytes++] = preg;

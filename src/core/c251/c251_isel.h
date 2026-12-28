@@ -38,7 +38,8 @@ typedef struct ISelContext {
     int param_u32i;         /* u32 候选序列游标 {DR4, DR0} (设计 ABI, 未做 Keil golden 核对) */
     /* 参数 ABI 预计算表（isel_function 建立；PARAM 查表消费，避免重复分配） */
     int param_abi_reg[16];  /* 参数 i → ABI 寄存器 (u8: 字节号 / u16: WR 索引), -2 宽度不支持, -1 不足 */
-    int param_abi_sz[16];   /* 参数 i → 宽度 (1/2) */
+    int param_abi_sz[16];   /* 参数 i → 宽度 (1/2/4) */
+    int param_abi_off[16];  /* 参数 i → 声明序字节偏移 (long 内存参数 ?fn?BYTE+off 用) */
     int param_abi_count;    /* 参数总数 */
     int param_abi_bytes[32]; /* 全部参数 ABI 字节槽集（物化冲突检查用） */
     int param_abi_nbytes;   /* param_abi_bytes 长度 */
@@ -67,6 +68,10 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next);
 
 /* 发射汇编指令 */
 void isel_emit(ISelContext* isel, const char* op, const char* arg1, const char* arg2);
+
+/* Keil C251 ABI 参数槽选择 (c251_gen 预扫描也用):
+ * 返回 >=0 寄存器; -1 无槽; -2 不支持宽度; -3 u32 第 3+ 个形参 → 内存参数区 (?fn?BYTE) */
+int c251_abi_param_reg(int *used, int sz, int *u8i, int *u16i, int *u32i);
 
 /* 值 → 寄存器分配：空闲优先 → 块内死值释放 → 返回 -1（调用方走溢出路径） */
 int isel_alloc_wr(ISelContext* isel, ValueName val);

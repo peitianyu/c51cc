@@ -1,0 +1,92 @@
+# Keil C251 long(32 位) 编码与 ABI 实证
+
+> 2026-08-18. 用本机 Keil `C:\Keil_v5\C251\BIN\C251.EXE` (V5.60.0.0) 生成汇编清单,
+> 核对 c251 后端对 long 使用的指令编码与参数/返回值 ABI。
+> 源文件: `docs/keil_golden/{t,g2,g3,g4,g5}.c`。
+
+## 复现方法
+
+```
+C251 <src>.c MODSRC XSMALL OPTIMIZE(9,SIZE) CODE OBJECT(x.obj) PRINT(x.lst)
+```
+`CODE` 指令让 .lst 含 "ASSEMBLY LISTING OF GENERATED OBJECT CODE"
+(地址、机器码字节、Keil 助记符、寄存器分配注释、`?fn?BYTE` 参数区重定位)。
+
+## 1. long 参数 / 返回值 ABI (实测)
+
+| 场景 | 形参落点 | 返回 |
+|------|----------|------|
+| `long f(long a, long b)` | a → DR4, b → DR0 | DR4 |
+| `long add3(long a, long b, long c)` | a → DR4, b → DR0, **c → `?add3?BYTE+8`** | DR4 |
+| `long f4(long a, long b, long c, long d)` | a → DR4, b → DR0, c → `?f4?BYTE+8`, d → `+12` | DR4 |
+| `long f5(..., long e)` | c → +8, d → +12, e → +16 | DR4 |
+| `long h1(int a, int b, long c, long d, long e)` | a→WR6, b→WR4, c→DR0, **d → `?h1?BYTE+8`, e → `+12`** | DR4 |
+| `long h2(long a, int n, long b, long c)` | a→DR4, n→WR2, **b → `?h2?BYTE+6`, c → `+10`** | DR4 |
+| `long mix(int n, long v)` | n→WR6, v→DR0 (DR4 与 WR6 冲突) | DR4 |
+
+**规则**:
+- long 形参寄存器槽只有 `{DR4, DR0}` (DR4=R4..R7 被 u16 的 WR6/WR4 占用时不可用, 同 u16 槽由位图按声明序互斥)
+- **第 3+ 个 long 形参走内存参数区 `?<fn>?BYTE`**, 偏移 = **前面所有形参的字节大小之和**
+  (u8=1, int=2, long=4; 无对齐填充), 如 h2: a(4)+n(2)=6 → b@+6, c@+10。
+- 调用方: 先把内存参数写 `?fn?BYTE+off` (`MOV ?h1?BYTE+8,DR4` = `7A 1F addr16`), 再装载寄存器实参
+  (`MOV DR4,#imm16` / `MOV DR0,#imm16` / `MOV WR6,#imm16`), 最后 `LCALL`。
+- 被调方: 内存参数读 `MOV DRk,dir16` (`7E (k/4)F addr16`, 例 `7E0F0000 MOV DR0,c`)。
+- 返回: `DR4` (高字 WR4, 低字 WR6); 调用方 `MOV g,DR4` (`7A 1F addr16`)。
+
+## 2. 指令编码 (Keil golden 实测)
+
+| 形态 | Keil 字节/助记符 | 例子 |
+|------|------------------|------|
+| `MOV DRk,DRk` | `7F ((k1/4)<<4)|(k2/4)` | `7F20 MOV DR8,DR0`; `7F17 MOV DR4,DR28` |
+| `MOV DRk,#imm16` | `7E ((k/4)<<4)|8 hi lo` | `7E180001 MOV DR4,#1`; `7E08012C MOV DR0,#012CH` |
+| `MOV DRk,dir16` | `7E ((k/4)<<4)|F hi lo` | `7E1F0000 MOV DR4,out`; `7E0F0000 MOV DR0,c` |
+| `MOV dir16,DRk` | `7A ((k/4)<<4)|F hi lo` | `7A1F0000 MOV g,DR4`; `7A1F0000 MOV ?f5?BYTE+8,DR4` |
+| `ADD DRk,DRk` | `2F ((k1/4)<<4)|(k2/4)` | `2F10 ADD DR4,DR0`; `2F11 ADD DR4,DR4` |
+| `SUB DRk,DRk` | `9F` 同格式 | `9F10 SUB DR4,DR0`; `9F11 SUB DR4,DR4` (=0); 取负 `SUB d,d; SUB d,x` |
+| `CMP DRk,DRk` | `BF` 同格式 | `BF76 CMP DR28,DR24` |
+| `CMP DRk,#data16` | `BE ((k/4)<<4)|8 hi lo` | `BE080000 CMP DR0,#00H` |
+| `MOVS WRj,Rm` | `1A ((j/2)<<4)|m` | int→long 符号扩展: `1A26 MOVS WR4,R6; 1A24 MOVS WR4,R4` |
+| `MOV WRj,#imm16` | `7E ((j/2)<<4)|4 hi lo` | `7E3486A0 MOV WR6,#086A0H` |
+| `MOV dir16,WRj` | `7A ((j/2)<<4)|7 hi lo` | `7A370000 MOV g,WR6` |
+| `MUL WRj,WRk` | `AD ((j/2)<<4)|(k/2)` | `AD32 MUL WR6,WR4` |
+| `DIV WRj,WRk` | `8D` 同格式 | `8D32 DIV WR6,WR4` |
+| `INC WRj,#1` | `0B ((j/2)<<4)|4` | `0B04 INC WR0,#01H`; `0B34 INC WR6,#01H` |
+| `SRL/SRA/SLL WRj` | `1E/0E/3E ((j/2)<<4)|4` | `1E34 SRL WR6`; `0E24 SRA WR4` |
+| `ORL/ANL/XRL WRj,WRk` | `4D/5D/6D ((j1/2)<<4)|(j2/2)` | `4D01 ORL WR0,WR2`; `6D3F XRL WR6,WR30` |
+| `XRL WRj,#imm16` | `6E ((j/2)<<4)|4 hi lo` | `6E34FFFF XRL WR6,#0FFFFH` |
+| `ORL Rm,#data8` | `4E (m<<4)|0 data` | `4E6080 ORL R6,#080H` |
+| `MOV @WRj+dis16,WRj` | `59` 家族 | `59120000 MOV @WR4+garr+0x2,WR2` |
+| `MOV WRj,@WR2+dis16` | `49` 家族 | `49310000 MOV WR6,@WR2+garr+0x6` |
+
+**Keil 不发射的形态** (设计原表曾列为方案, 实测从未出现, 已改用下列验证序列):
+
+| 目标 | 未在 Keil 出现 | Keil 实际做法 (已验证) |
+|------|----------------|------------------------|
+| 32 位 ANL/ORL/XRL | `5F/4F/6F DRk,DRk` | 2× 16 位 `ANL/ORL/XRL WRj,WRk` (`5D/4D/6D`) |
+| 32 位 SLL | `3E (k/4)C` | `ADD DRk,DRk` 循环 (`2F`) |
+| 32 位 SRL/SRA | `1E/0E (k/4)C` | `SRL WRlo; SRL/SRA WRhi; JNC +; ORL R(lo),#80H` 循环 |
+| 32 位 INC | `0B (k/4)C` | `INC WRlo,#1` (低字 bit0 置位, 配合 ADD DRk,DRk) |
+| 32 位 NEG | — | `SUB DRd,DRd; SUB DRd,DRs` |
+| 32 位 NOT | — | 2× 16 位 `XRL WRj,#0FFFFH` |
+| 32 位逻辑零测试 | `ORL DRk,DRk` | `ORL WRhi,WRlo; JNE/JE` 或 `CMP DRk,#00H` |
+| 32 位 MUL | — | 库 `LCALL ?C?LMUL` (DR4 × DR0 → DR4) |
+| 32 位 DIV/MOD | — | 库 `LCALL ?C?SLDIV` (有符号) / `?C?ULDIV` (无符号): DR4/DR0 → 商 DR4, 余 DR0 |
+| 16 位有符号 DIV/MOD | — | 库 `LCALL ?C?SIDIV` |
+| 变量移位量 | — | A 计数循环 (`MOV R11,Rn; JZ; loop: 移位1位; DEC A; JNE`) |
+
+## 3. 与 c251cc 的对照结论
+
+- 已按上表把 c251cc 的 32 位代码生成改为 Keil 验证序列 (`c251_isel.c`: `emit_dr_op` /
+  32 位移位 / `emit_neg32` / LNOT / `udivmod32_core` / `emit_divmod32`),
+  生成的 asm 中 DR 形态只剩 `ADD/SUB/CMP DRk,DRk`、`MOV DRk,DRk` (7F)、`MOV DRk,dir16` (7E …F)、
+  `MOV dir16,DRk` (7A …F)。
+- ABI 已改为 Keil 一致: long 形参 `{DR4, DR0}` + 第 3+ 个走 `?fn?BYTE+声明序字节和`, 返回 `DR4`
+  (调用方/被调方实测偏移与 Keil 相同: f4 8/12, f5 8/12/16, h1 d@8 e@12, h2 b@6 c@10)。
+- 未跟随 Keil 的两点 (功能等价、非编码问题):
+  1. 32 位 MUL/DIV 仍内联展开 (Keil 用 `?C?LMUL/?C?SLDIV/?C?ULDIV` 库例程); 库接口约定已记录,
+     后续可改 out-of-line;
+  2. Keil 的寄存器分配会用 DR8/DR24/DR28 等 (它知道 A 活跃期); c251cc 保守限制 DR 基址为
+     `{DR0,DR4,DR12}` (避开含 A=R11 的 DR8)。
+- 16 位乘法/除法编码 `AD`/`8D` 与 Keil 相同 (`MUL/DIV WRj,WRk`)。
+- 注意: Keil 的 `MOV A,Rn` 用 `7C Bn` (source 模式通用 MOV Rm,Rn); 8051 的 `E8+n` 在 sim251 里也
+  可用, 两者并存 (c251cc 对 R0-R7 用 `E8+n`, R8-R15 用 `7C`)。

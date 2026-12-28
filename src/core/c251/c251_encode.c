@@ -458,6 +458,27 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
     }
 
     if (!strcmp(op, "MOV")) {
+        /* DR 形态 (Keil C251 golden 验证: 7F20/7F17 MOV DRk,DRk; 7E1F0000 MOV DR4,out;
+         * 7A1F0000 MOV g,DR4)。必须排在 C/bit 与通用 WRj/Rm 分支之前 (DR 不是 WR/Rm)。 */
+        {
+            int d1 = parse_dr(a1), d2 = parse_dr(a2);
+            if (d1 >= 0 && d2 >= 0) {
+                emit2(st, 0x7F, (unsigned char)(((d1 / 4) << 4) | (d2 / 4)));
+                return 0;
+            }
+            if (d1 >= 0 && a2 && a2[0] != '#' && is_symbol_arg(a2)) {
+                unsigned addr = symbol_addr(st, a2);
+                emit4(st, 0x7E, (unsigned char)(((d1 / 4) << 4) | 0x0F),
+                      (unsigned char)((addr >> 8) & 0xFF), (unsigned char)(addr & 0xFF));
+                return 0;
+            }
+            if (d2 >= 0 && a1 && a1[0] != '#' && is_symbol_arg(a1)) {
+                unsigned addr = symbol_addr(st, a1);
+                emit4(st, 0x7A, (unsigned char)(((d2 / 4) << 4) | 0x0F),
+                      (unsigned char)((addr >> 8) & 0xFF), (unsigned char)(addr & 0xFF));
+                return 0;
+            }
+        }
         /* 位操作: MOV C,bit (0xA2) / MOV bit,C (0x92) — 8051 位寻址 */
         if (a1 && !strcmp(a1, "C")) {
             char *end = NULL; long ba = a2 ? strtol(a2, &end, 16) : -1;
