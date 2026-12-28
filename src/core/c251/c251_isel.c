@@ -194,6 +194,15 @@ static int isel_temp_wr(ISelContext* isel, int avoid1, int avoid2) {
     return isel_temp_wr_avoid_list(isel, avoid, 2);
 }
 
+/* 值是否被 RET 直接返回 (优先分配 WR6) */
+static bool value_is_ret(ISelContext* isel, ValueName val) {
+    if (!isel || !isel->ret_vals || val < 0) return false;
+    char *k = c251_key(val);
+    void *pv = dict_get(isel->ret_vals, k);
+    free(k);
+    return pv != NULL;
+}
+
 /* 值 → 寄存器分配：已分配复用 → 空闲 → 块内死值释放 → -1（调用方走溢出） */
 int isel_alloc_wr(ISelContext* isel, ValueName val) {
     C251GenContext *ctx = isel->ctx;
@@ -203,6 +212,11 @@ int isel_alloc_wr(ISelContext* isel, ValueName val) {
 
     int pos = isel->block_instr_pos;
     int w = -1;
+    /* RETURN 值优先 WR6 (ABI 返回寄存器, 省 RET 前 MOV) */
+    if (value_is_ret(isel, val) && isel->reg_val[3] < 0) {
+        w = 6;
+        goto got_wr;
+    }
     /* 跳过 WR10 (R10:R11): R11 == A, 任何隐式写 A 的指令 (u8 读/位操作/setcc/除法标志)
      * 都会静默破坏 WR10 持有的值 → 不分配给 16 位值。 */
     for (int i = 0; i < 8; i++) {
@@ -217,6 +231,7 @@ int isel_alloc_wr(ISelContext* isel, ValueName val) {
         }
     }
     if (w < 0) { free(key); return -1; }
+got_wr:
     if (getenv("C251_DEBUG_ISEL")) {
         fprintf(stderr, "[alloc] v%d -> WR%d (block %d, prev=WR%d holds v%d)\n",
                 val, w, isel->current_block_id, w, isel->reg_val[w/2]);
@@ -4714,6 +4729,17 @@ void isel_function(C251GenContext* ctx, Func* func) {
     for (int i = 0; i < 8; i++) isel.reg_val[i] = -1;
     isel.global_live = global_live;
     isel.block_map = make_dict(NULL);
+    isel.ret_vals = make_dict(NULL);
+    for (Iter rbit = list_iter(func->blocks); !iter_end(rbit);) {
+        Block *rb = iter_next(&rbit);
+        if (!rb || !rb->instrs) continue;
+        for (Iter rit = list_iter(rb->instrs); !iter_end(rit);) {
+            Instr *ri = iter_next(&rit);
+            if (!ri || ri->op != IROP_RET || !ri->args || ri->args->len < 1) continue;
+            ValueName rv = *(ValueName*)list_get(ri->args, 0);
+            if (rv > 0) dict_put(isel.ret_vals, c251_key(rv), (void*)1);
+        }
+    }
     /* Keil ABI 参数分配状态（每函数重置） */
     isel.param_counter = 0;
     memset(isel.param_used, 0, sizeof(isel.param_used));

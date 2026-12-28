@@ -31,6 +31,10 @@ typedef struct ISelContext {
      * 1 = 不清空 value_to_reg/reg_val（省下槽 load）; 0 = 原行为清空 */
     int keep_regs_entry;
 
+    /* RET 直接返回值集合 (值 → 1): 分配寄存器时优先 WR6 (返回 ABI 寄存器),
+     * 省掉 RET 前的 MOV WR6,WRx */
+    Dict* ret_vals;
+
     /* 块 id → Block* 映射（phi 拷贝查找目标块，isel_function 建立） */
     Dict* block_map;
 
