@@ -1517,6 +1517,10 @@ static bool sbit_use_load(ISelContext *isel, Instr *u, int k, int saddr, int sbi
 static bool sbit_use_lnot(ISelContext *isel, Instr *u, int k, int saddr, int sbit);
 static bool sbit_use_zext(ISelContext *isel, Instr *u, int k, int saddr, int sbit);
 static bool sbit_load_suppressible(ISelContext *isel, Instr *ld, ValueName v, int saddr, int sbit);
+static bool isel_ssa_const_value(ISelContext *isel, ValueName v, int64_t *out);
+static bool sbit_bool_chain_suppress(ISelContext *isel, ValueName v);
+static bool sbit_cmp_const01(ISelContext *isel, Instr *ins);
+static bool sbit_use_branch(ISelContext *isel, Instr *u, int k, int saddr, int sbit);
 
 /* 值类型 unsigned 判断（def 时 value_type 已记录）；未知默认有符号（C 语义）
  * 注意：rank < int 的 uchar/ushort 会提升为 int（有符号），只有 size>=2 的原生
@@ -2053,6 +2057,15 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
     /* 记录值类型（供比较有符号判断等；def 先于 use，SSA 顺序保证） */
     if (ins->dest >= 0 && ins->type) {
         dict_put(ctx->value_type, c251_key(ins->dest), ins->type);
+    }
+
+    /* sbit 分支布尔链的中间值抑制: 结果只被 sbit 分支 JB/JNB 消费 (BR 侧直接读位)
+     * → 不物化 (省 CMP/MOV 0/1 序列) */
+    if (ins->dest >= 0
+        && (ins->op == IROP_LNOT || ins->op == IROP_NE || ins->op == IROP_EQ
+            || ins->op == IROP_ZEXT || ins->op == IROP_SEXT || ins->op == IROP_TRUNC)
+        && sbit_bool_chain_suppress(isel, ins->dest)) {
+        return;
     }
 
     switch (ins->op) {
@@ -3086,6 +3099,12 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
         if (sym && ctx->sfr_addr) {
             int saddr = 0, sbit = -1;
             if (sfr_lookup(ctx, sym, &saddr, &sbit)) {
+                /* 值全部由位直接模式 (CPL/JNB/JB) 消费 → 抑制物化 (在任何 emit 之前判定,
+                 * 否则 MOV A,dir 仍会发射), 由位操作重读。 */
+                if (sbit >= 0 && sbit_load_suppressible(isel, ins, ins->dest, saddr, sbit)) {
+                    if (isel->sbit_sup_n < 32) isel->sbit_sup[isel->sbit_sup_n++] = ins->dest;
+                    break;
+                }
                 char dirdesc[32]; snprintf(dirdesc, sizeof(dirdesc), "0x%02X", saddr);
                 int lo = (wr >= 0) ? wr : isel_temp_wr(isel, -1, -1);
                 char wbuf[16]; wr_name(wbuf, sizeof(wbuf), lo);
@@ -3093,11 +3112,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 /* 读取 SFR 到 A, 再转 Rm (u8) */
                 isel_emit(isel, "MOV", "A", dirdesc);
                 isel_emit(isel, "MOV", rbuf, "A");
-                if (sbit >= 0) {                    /* 值全部由位直接模式 (CPL/JNB/JB) 消费 → 抑制物化, 由位操作重读 */
-                    if (sbit_load_suppressible(isel, ins, ins->dest, saddr, sbit)) {
-                        if (isel->sbit_sup_n < 32) isel->sbit_sup[isel->sbit_sup_n++] = ins->dest;
-                        break;
-                    }
+                if (sbit >= 0) {
                     /* sbit 读: A 右移 sbit 位, AND 1 → 0/1 */
                     for (int b = 0; b < sbit; b++) isel_emit(isel, "SRL", "A", NULL);
                     isel_emit(isel, "ANL", "A", "#1");
@@ -3146,26 +3161,25 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 /* 指针间接: @WRj (高字) / @WRj+2 (低字) */
                 const char *fold_sym = NULL; int fold_off = 0;
                 bool folded = offset_fold_lookup(ctx, ptr, &fold_sym, &fold_off);
-                int addr_wr = isel_temp_wr(isel, -1, -1);
                 if (folded) {
-                    char saddr[64]; snprintf(saddr, sizeof(saddr), "#%s", fold_sym);
-                    char ab[16]; wr_name(ab, sizeof(ab), addr_wr);
-                    isel_emit(isel, "MOV", ab, saddr);
-                    char hi_ind[64], lo_ind[64];
-                    snprintf(hi_ind, sizeof(hi_ind), "@%s+%d", ab, fold_off);
-                    snprintf(lo_ind, sizeof(lo_ind), "@%s+%d", ab, fold_off + 2);
-                    isel_emit(isel, "MOV", whi, hi_ind);
-                    isel_emit(isel, "MOV", wlo, lo_ind);
-                } else if (load_value_to_wr(isel, ptr, addr_wr) == 0) {
-                    char ab[16]; wr_name(ab, sizeof(ab), addr_wr);
-                    char hi_ind[64], lo_ind[64];
-                    snprintf(hi_ind, sizeof(hi_ind), "@%s", ab);
-                    snprintf(lo_ind, sizeof(lo_ind), "@%s+2", ab);
-                    isel_emit(isel, "MOV", whi, hi_ind);
-                    isel_emit(isel, "MOV", wlo, lo_ind);
+                    /* 绝对寻址: 单条 MOV DRk,(sym+off) 4B 覆盖 32 位 (Keil 同形) */
+                    char dk[16]; snprintf(dk, sizeof(dk), "DR%d", k);
+                    char absaddr[80];
+                    snprintf(absaddr, sizeof(absaddr), "(%s + %d)", fold_sym, fold_off);
+                    isel_emit(isel, "MOV", dk, absaddr);
                 } else {
-                    isel_emit(isel, "MOV", whi, "#0");
-                    isel_emit(isel, "MOV", wlo, "#0");
+                    int addr_wr = isel_temp_wr(isel, -1, -1);
+                    if (load_value_to_wr(isel, ptr, addr_wr) == 0) {
+                        char ab[16]; wr_name(ab, sizeof(ab), addr_wr);
+                        char hi_ind[64], lo_ind[64];
+                        snprintf(hi_ind, sizeof(hi_ind), "@%s", ab);
+                        snprintf(lo_ind, sizeof(lo_ind), "@%s+2", ab);
+                        isel_emit(isel, "MOV", whi, hi_ind);
+                        isel_emit(isel, "MOV", wlo, lo_ind);
+                    } else {
+                        isel_emit(isel, "MOV", whi, "#0");
+                        isel_emit(isel, "MOV", wlo, "#0");
+                    }
                 }
             }
             if (kt >= 0) {
@@ -3250,12 +3264,14 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
              * @WRj+dis16 折叠: ptr 是 OFFSET(ADDR @sym, 常量) → 基址 #sym + @WRj+off */
             const char *fold_sym = NULL; int fold_off = 0;
             bool folded = offset_fold_lookup(ctx, ptr, &fold_sym, &fold_off);
-            int addr_wr = isel_temp_wr(isel, wr, -1);
+            char abuf[16];
+            char ind[80];
             if (folded) {
-                char saddr[64]; snprintf(saddr, sizeof(saddr), "#%s", fold_sym);
-                char ab[16]; wr_name(ab, sizeof(ab), addr_wr);
-                isel_emit(isel, "MOV", ab, saddr);
-            } else if (load_value_to_wr(isel, ptr, addr_wr) < 0) {
+                /* 绝对寻址 (Keil 同形): MOV dst,(sym+off) — 免基址寄存器装载 */
+                snprintf(ind, sizeof(ind), "(%s + %d)", fold_sym, fold_off);
+            } else {
+                int addr_wr = isel_temp_wr(isel, wr, -1);
+                if (load_value_to_wr(isel, ptr, addr_wr) < 0) {
                 /* ptr 未物化（如 OFFSET 产物，任务 2 实现）：兜底 dest=0，不产生未定义值 */
                 if (wr >= 0) {
                     char wbuf[16]; wr_name(wbuf, sizeof(wbuf), wr);
@@ -3268,16 +3284,15 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                     isel_emit(isel, "MOV", sp, tbuf);
                 }
                 break;
+                }
+                wr_name(abuf, sizeof(abuf), addr_wr);
+                snprintf(ind, sizeof(ind), "@%s", abuf);
             }
-            char abuf[16]; wr_name(abuf, sizeof(abuf), addr_wr);
-            char ind[32];
-            if (folded) snprintf(ind, sizeof(ind), "@%s+%d", abuf, fold_off);
-            else snprintf(ind, sizeof(ind), "@%s", abuf);
             if (msz <= 1) {
-                int lo = (wr >= 0) ? wr : isel_temp_wr(isel, addr_wr, -1);
+                int lo = (wr >= 0) ? wr : isel_temp_wr(isel, -1, -1);
                 char wbuf[16]; wr_name(wbuf, sizeof(wbuf), lo);
                 char rbuf[16]; snprintf(rbuf, sizeof(rbuf), "R%d", lo + 1);
-                isel_emit(isel, "MOV", rbuf, ind);   /* 8 位间接读 */
+                isel_emit(isel, "MOV", rbuf, ind);   /* 8 位读 (绝对/间接) */
                 if (!msign)
                     isel_emit(isel, "MOVZ", wbuf, rbuf);
                 else
@@ -3288,9 +3303,9 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 }
             } else if (wr >= 0) {
                 char wbuf[16]; wr_name(wbuf, sizeof(wbuf), wr);
-                isel_emit(isel, "MOV", wbuf, ind);    /* 16 位间接读 */
+                isel_emit(isel, "MOV", wbuf, ind);    /* 16 位读 (绝对/间接) */
             } else {
-                int tmp = isel_temp_wr(isel, addr_wr, -1);
+                int tmp = isel_temp_wr(isel, -1, -1);
                 char tbuf[16]; wr_name(tbuf, sizeof(tbuf), tmp);
                 isel_emit(isel, "MOV", tbuf, ind);
                 char *sp = alloc_spill_w(isel, ins->dest);
@@ -3490,29 +3505,30 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             bool folded = offset_fold_lookup(ctx, ptr, &fold_sym, &fold_off);
             /* 32 位值在 DR 时, 地址临时 WR 必须避开该对 (否则强制溢出破坏值) */
             int vdr = value_dr_base(ctx, val);
-            int addr_wr;
-            if (dsz >= 4 && vdr >= 0) {
-                int av[2] = { vdr, vdr + 2 };
-                addr_wr = isel_temp_wr_avoid_list(isel, av, 2);
-            } else {
-                addr_wr = isel_temp_wr(isel, -1, -1);
-            }
+            int addr_wr = -1;
+            char abuf[16];
+            char ind[80];
             if (folded) {
-                char saddr[64]; snprintf(saddr, sizeof(saddr), "#%s", fold_sym);
-                char ab[16]; wr_name(ab, sizeof(ab), addr_wr);
-                isel_emit(isel, "MOV", ab, saddr);
-            } else if (load_value_to_wr(isel, ptr, addr_wr) < 0) {
-                c251_error("c251 isel: STORE 指针值无法装载 (v%d)\n", ptr);
-                break;
+                /* 绝对寻址 (Keil 同形): MOV (sym+off),src — 免基址寄存器装载 */
+                snprintf(ind, sizeof(ind), "(%s + %d)", fold_sym, fold_off);
+            } else {
+                if (dsz >= 4 && vdr >= 0) {
+                    int av[2] = { vdr, vdr + 2 };
+                    addr_wr = isel_temp_wr_avoid_list(isel, av, 2);
+                } else {
+                    addr_wr = isel_temp_wr(isel, -1, -1);
+                }
+                if (load_value_to_wr(isel, ptr, addr_wr) < 0) {
+                    c251_error("c251 isel: STORE 指针值无法装载 (v%d)\n", ptr);
+                    break;
+                }
+                wr_name(abuf, sizeof(abuf), addr_wr);
+                snprintf(ind, sizeof(ind), "@%s", abuf);
             }
-            char abuf[16]; wr_name(abuf, sizeof(abuf), addr_wr);
-            char ind[32];
-            if (folded) snprintf(ind, sizeof(ind), "@%s+%d", abuf, fold_off);
-            else snprintf(ind, sizeof(ind), "@%s", abuf);
             if (dsz >= 4) {
-                /* long 元素: 高字 → @ind, 低字 → @ind+2 */
-                char ind2[40];
-                if (folded) snprintf(ind2, sizeof(ind2), "@%s+%d", abuf, fold_off + 2);
+                /* long 元素: 高字 → (ind), 低字 → (ind+2) */
+                char ind2[80];
+                if (folded) snprintf(ind2, sizeof(ind2), "(%s + %d)", fold_sym, fold_off + 2);
                 else snprintf(ind2, sizeof(ind2), "@%s+2", abuf);
                 int thi, tlo;
                 if (vdr >= 0) { thi = vdr; tlo = vdr + 2; }
@@ -3678,6 +3694,27 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                             if (src1_of(u) != ins->dest) fold_ok = false;
                         }
                     }
+                }
+            }
+        }
+        /* 绝对地址折叠 (Keil 同形): dest 只被 LOAD/STORE 当 ptr 消费、base 是 ADDR @sym、
+         * index 常量 → 不物化任何地址寄存器，记录 (dest → {sym, off})。
+         * LOAD/STORE 用 MOV (sym+off),reg / MOV reg,(sym+off) (4B)，省基址 MOV #sym。 */
+        if (fold_ok && ins->labels && list_len(ins->labels) >= 2 && ins->dest >= 0) {
+            const char *atag = (const char*)list_get(ins->labels, 0);
+            const char *aims = (const char*)list_get(ins->labels, 1);
+            if (atag && strcmp(atag, "imm") == 0 && aims) {
+                ValueName abase = src1_of(ins);
+                char *base_sym = value_to_addr_lookup(ctx, abase);
+                long aidx = strtol(aims, NULL, 10);
+                long aoff = aidx * size;
+                if (base_sym && aoff >= 0 && aoff <= 0x7FFF
+                    && !(ctx->sfr_addr && dict_get(ctx->sfr_addr, base_sym))) {
+                    OffInfo *oi = malloc(sizeof(OffInfo));
+                    oi->sym = strdup(base_sym);
+                    oi->off = (int)aoff;
+                    dict_put(ctx->value_to_off, c251_key(ins->dest), oi);
+                    break;
                 }
             }
         }
@@ -3904,21 +3941,41 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             emit_jmp_edge(isel, go_t ? tid : fid);
             break;
         }
-        /* sbit 位分支: cond = zext(load @bit) → JB bit, 真目标 (bit 置位跳真);
-         *           cond = zext(lnot(load @bit)) → JNB bit, 真目标 (bit 清除跳真) */
+        /* sbit 位分支: 解析 cond 的 sbit 布尔链 (zext/lnot/ne|eq 常量 0/1):
+         * 真条件等价于 "bit 置位" (JB) 或 "bit 清除" (JNB)，真目标恒为 tid。 */
         {
-            Instr *cdef = isel_find_def_in_block(isel, cond);
-            if (cdef && cdef->op == IROP_ZEXT && cdef->args && cdef->args->len > 0) {
-                bool inv = false;
-                ValueName cv = *(ValueName*)list_get(cdef->args, 0);
-                Instr *d2 = isel_find_def_in_block(isel, cv);
-                if (d2 && d2->op == IROP_LNOT && d2->args && d2->args->len > 0) {
-                    inv = true;
-                    cv = *(ValueName*)list_get(d2->args, 0);
-                    d2 = isel_find_def_in_block(isel, cv);
+            ValueName sv = cond;
+            bool inv = false;
+            bool done = false;
+            for (int depth = 0; depth < 6 && sv >= 0 && !done; depth++) {
+                Instr *d = isel_find_def_in_block(isel, sv);
+                if (!d) break;
+                if (d->op == IROP_ZEXT || d->op == IROP_TRUNC || d->op == IROP_SEXT) {
+                    if (!d->args || d->args->len < 1) break;
+                    sv = *(ValueName*)list_get(d->args, 0);
+                    continue;
                 }
-                if (d2 && d2->op == IROP_LOAD && d2->args && d2->args->len > 0) {
-                    const char *lsym = value_to_addr_lookup(ctx, *(ValueName*)list_get(d2->args, 0));
+                if (d->op == IROP_LNOT) {
+                    inv = !inv;
+                    if (!d->args || d->args->len < 1) break;
+                    sv = *(ValueName*)list_get(d->args, 0);
+                    continue;
+                }
+                if (d->op == IROP_NE || d->op == IROP_EQ) {
+                    int64_t cv = 0; bool hasc = false;
+                    ValueName s2 = src2_of(d);
+                    if (s2 >= 0 && isel_ssa_const_value(isel, s2, &cv)) hasc = true;
+                    if (!hasc && has_imm_label(d)) { cv = d->imm.ival; hasc = true; }
+                    if (!hasc || (cv != 0 && cv != 1)) break;
+                    /* sbit 值域 {0,1}: ne 0 / eq 1 → 真值 = bit; ne 1 / eq 0 → 真值 = !bit */
+                    bool flip = (d->op == IROP_NE) ? (cv == 1) : (cv == 0);
+                    if (flip) inv = !inv;
+                    if (!d->args || d->args->len < 1) break;
+                    sv = *(ValueName*)list_get(d->args, 0);
+                    continue;
+                }
+                if (d->op == IROP_LOAD && d->args && d->args->len > 0) {
+                    const char *lsym = value_to_addr_lookup(ctx, *(ValueName*)list_get(d->args, 0));
                     int lsaddr = 0, lsbit = -1;
                     if (lsym && sfr_lookup(ctx, (char*)lsym, &lsaddr, &lsbit) && lsbit >= 0) {
                         char ba[16]; snprintf(ba, sizeof(ba), "0x%02X", (unsigned char)(lsaddr | lsbit));
@@ -3940,10 +3997,13 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                                 isel_emit(isel, "SJMP", f, NULL);
                             }
                         }
-                        break;
+                        done = true;
                     }
+                    break;
                 }
+                break;
             }
+            if (done) break;
         }
         /* BR 免物化：条件值命中紧邻比较的 hint（比较指令已发 CMP，直接 Jcc）。
          * 模式 B（NE dest,0 → BR）中 BR 条件 = NE 结果（br_hint_ne_skip）。 */
@@ -4126,12 +4186,103 @@ static bool sbit_all_uses_ok(ISelContext *isel, ValueName v,
 }
 
 /* sbit load 值的直接使用: 仅 lnot/zext/store 位拷贝合格 (zext→br 由后续层校验) */
+/* 常量值解析: ①isels 已处理过的 CONST (value_to_const) ②内联 imm 标签 ③SSA 中 CONST 指令 */
+static bool isel_ssa_const_value(ISelContext *isel, ValueName v, int64_t *out) {
+    if (v < 0 || !isel || !isel->ctx) return false;
+    C251GenContext *ctx = isel->ctx;
+    char *k = c251_key(v);
+    int64_t *cp = (int64_t*)dict_get(ctx->value_to_const, k);
+    free(k);
+    if (cp) { *out = *cp; return true; }
+    Func *fn = ctx->current_func;
+    if (!fn || !fn->blocks) return false;
+    for (Iter bit = list_iter(fn->blocks); !iter_end(bit);) {
+        Block *b = iter_next(&bit);
+        if (!b) continue;
+        List *lists[2] = { b->phis, b->instrs };
+        for (int li = 0; li < 2; li++) {
+            if (!lists[li]) continue;
+            for (Iter it = list_iter(lists[li]); !iter_end(it);) {
+                Instr *ii = iter_next(&it);
+                if (ii && ii->dest == v && ii->op == IROP_CONST) { *out = ii->imm.ival; return true; }
+            }
+        }
+    }
+    return false;
+}
+
+/* 值 v 的 sbit 布尔链抑制: v 的所有 use 都在布尔链上 (BR/zext/lnot/ne|eq const01)，
+ * 且当前块 BR 的 cond 沿同一条链最终到达 sbit LOAD → 该中间值无需物化
+ * (BR 侧直接用 JB/JNB 读位)。 */
+static bool sbit_bool_chain_suppress(ISelContext *isel, ValueName v) {
+    if (v < 0 || !isel || !isel->block_instrs) return false;
+    if (!sbit_all_uses_ok(isel, v, sbit_use_branch, 0, -1)) return false;
+    Instr *br = NULL;
+    for (int i = 0; i < isel->block_instr_count; i++) {
+        Instr *ii = isel->block_instrs[i];
+        if (ii && ii->op == IROP_BR) { br = ii; break; }
+    }
+    if (!br) return false;
+    ValueName sv = src1_of(br);
+    bool passed_v = false;
+    for (int depth = 0; depth < 6 && sv >= 0; depth++) {
+        if (sv == v) passed_v = true;
+        Instr *d = NULL;
+        for (int i = 0; i < isel->block_instr_count; i++) {
+            Instr *ii = isel->block_instrs[i];
+            if (ii && ii->dest == sv) { d = ii; break; }
+        }
+        if (!d) return false;
+        if (d->op == IROP_ZEXT || d->op == IROP_TRUNC || d->op == IROP_SEXT || d->op == IROP_LNOT) {
+            if (!d->args || d->args->len < 1) return false;
+            sv = *(ValueName*)list_get(d->args, 0);
+            continue;
+        }
+        if (d->op == IROP_NE || d->op == IROP_EQ) {
+            if (!sbit_cmp_const01(isel, d)) return false;
+            if (!d->args || d->args->len < 1) return false;
+            sv = *(ValueName*)list_get(d->args, 0);
+            continue;
+        }
+        if (d->op == IROP_LOAD && d->args && d->args->len > 0) {
+            const char *lsym = value_to_addr_lookup(isel->ctx, *(ValueName*)list_get(d->args, 0));
+            int lsaddr = 0, lsbit = -1;
+            return passed_v && lsym && sfr_lookup(isel->ctx, (char*)lsym, &lsaddr, &lsbit) && lsbit >= 0;
+        }
+        return false;
+    }
+    return false;
+}
+
+/* 比较指令是否对 sbit 值 (0/1) 与常量 0/1 比较 */
+static bool sbit_cmp_const01(ISelContext *isel, Instr *ins) {
+    if (!ins) return false;
+    int64_t cv = 0; bool has = false;
+    ValueName s2 = src2_of(ins);
+    if (s2 >= 0 && isel_ssa_const_value(isel, s2, &cv)) has = true;
+    if (!has && has_imm_label(ins)) { cv = ins->imm.ival; has = true; }
+    return has && (cv == 0 || cv == 1);
+}
+
+/* 布尔结果的使用: 仅 BR 条件 (经 zext/lnot/ne/eq 链) 合格 (JB/JNB 模式) */
+static bool sbit_use_branch(ISelContext *isel, Instr *u, int k, int saddr, int sbit) {
+    if (u->op == IROP_BR && k == 0) return true;
+    if ((u->op == IROP_ZEXT || u->op == IROP_LNOT) && k == 0)
+        return sbit_all_uses_ok(isel, u->dest, sbit_use_branch, saddr, sbit);
+    if ((u->op == IROP_NE || u->op == IROP_EQ) && k == 0 && sbit_cmp_const01(isel, u))
+        return sbit_all_uses_ok(isel, u->dest, sbit_use_branch, saddr, sbit);
+    return false;
+}
+
 static bool sbit_use_load(ISelContext *isel, Instr *u, int k, int saddr, int sbit) {
     if (u->op == IROP_LNOT && k == 0) {
-        return sbit_all_uses_ok(isel, u->dest, sbit_use_lnot, saddr, sbit);
+        return sbit_all_uses_ok(isel, u->dest, sbit_use_branch, saddr, sbit);
     }
     if (u->op == IROP_ZEXT && k == 0) {
-        return sbit_all_uses_ok(isel, u->dest, sbit_use_zext, saddr, sbit);
+        return sbit_all_uses_ok(isel, u->dest, sbit_use_branch, saddr, sbit);
+    }
+    if ((u->op == IROP_NE || u->op == IROP_EQ) && k == 0 && sbit_cmp_const01(isel, u)) {
+        return sbit_all_uses_ok(isel, u->dest, sbit_use_branch, saddr, sbit);
     }
     if (u->op == IROP_STORE && k == 1) {
         /* 位拷贝: store 目标是 sbit → 存储侧 MOV C 重读, load 可抑制 */
@@ -4151,14 +4302,13 @@ static bool sbit_use_lnot(ISelContext *isel, Instr *u, int k, int saddr, int sbi
     if (u->op == IROP_STORE && k == 1)
         return store_target_same_sbit(isel->ctx, u, saddr, sbit);
     if (u->op == IROP_ZEXT && k == 0)
-        return sbit_all_uses_ok(isel, u->dest, sbit_use_zext, saddr, sbit);
+        return sbit_all_uses_ok(isel, u->dest, sbit_use_branch, saddr, sbit);
     return false;
 }
 
-/* zext 结果的使用: 仅 BR 条件合格 */
+/* zext 结果的使用: 布尔链消费 (BR 条件) 合格 */
 static bool sbit_use_zext(ISelContext *isel, Instr *u, int k, int saddr, int sbit) {
-    (void)saddr; (void)sbit;
-    return u->op == IROP_BR && k == 0;
+    return sbit_use_branch(isel, u, k, saddr, sbit);
 }
 
 /* sbit load 值是否全部由位直接模式消费 (抑制 load 物化) */
@@ -4332,6 +4482,7 @@ void isel_function(C251GenContext* ctx, Func* func) {
     if (ctx->value_to_reg) { dict_free(ctx->value_to_reg, free); ctx->value_to_reg = make_dict(NULL); }
     if (ctx->value_to_const) { dict_free(ctx->value_to_const, free); ctx->value_to_const = make_dict(NULL); }
     if (ctx->value_to_addr) { dict_free(ctx->value_to_addr, free); ctx->value_to_addr = make_dict(NULL); }
+    if (ctx->value_to_off) { dict_free(ctx->value_to_off, free); ctx->value_to_off = make_dict(NULL); }
     /* value_to_spill 跨函数保留（EDATA 槽可复用；槽符号持续有效） */
     ctx->label_counter = 0;   /* 每函数重置寄存器分配计数器（多函数编译必需） */
 
