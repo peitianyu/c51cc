@@ -352,3 +352,18 @@ Keil V5.60 (C251.EXE, MODSRC XSMALL OPTIMIZE(9,SIZE) CODE) 实测结果:
   (OffInfo 需存 index 的 pinned WR)。
 - 寄存器约定层面可压空间已小: ABI (A/WR6/DR4 + ?fn?BYTE) 已对齐 Keil;
   DR 池 {0,4,12} 排除 DR8 (含 A=R11) 与 WR10 排除是为正确性; call 保存已按 clobber。
+
+## SSA 层现状评估 (2026 第 7 轮)
+
+扫描最终 SSA 输出 (115 用例):
+- phi: 93 个全部 2 臂, 无单臂/同臂 phi, 无 const 臂残留 (常量已内联)
+- 冗余转换: 仅 zext(比较/逻辑 0/1) 330 处 (已由 pass_zext_bool_fold 折叠为直用源值,
+  放 pipeline 尾部避免与 select/phi 折叠交互; 早期放入曾致 83 SSA 错乱)
+- 恒等运算 (x+0 / x|0 / x&-1) 仅 2 处; 常量数组折叠/存储转发/CSE/内联/DCE 均到位
+- 循环: 54 处回边 SJMP (108B, 每次迭代执行) + 入口条件检查; 这是 SSA 层剩余
+  最大机会 (loop rotation / 归纳变量强度削减), 但需改写 CFG+phi 语义, 风险高
+- 其余主要空间在 isel: 32 位值无 pinned/DR 固定分配 (long 用例 113_long_abi 218%,
+  112 166%), 跨块动态索引 OFFSET (@WRi+sym, index 为 pinned phi) 尚未折叠。
+
+实测 (第 7 轮后): 97 用例 Keil 11845B, cc-O1 13202B (111.5%);
+全 115 用例 21148B; suite 115/115, execute 106/107。
