@@ -108,20 +108,6 @@ static int parse_indirect_wr(const char *s) {
 }
 
 /* @WRn+off → WR 索引 + 偏移（Keil 位移寻址 MOV @WRj+dis16,Rm）; 无 + 返回 0 偏移 */
-static int parse_indirect_wr_off(const char *s, int *off) {
-    if (off) *off = 0;
-    if (!s || s[0] != '@' || s[1] != 'W' || s[2] != 'R') return -1;
-    char *end; long v = strtol(s + 3, &end, 10);
-    if (v < 0 || v > 30 || (v % 2) != 0) return -1;
-    if (*end == '\0') return -1;   /* 无偏移: 普通 @WRj (非位移寻址, 交普通分支) */
-    if (*end == '+' || *end == '-') {
-        long o = strtol(end, &end, 10);
-        if (*end != '\0') return -1;
-        if (off) *off = (int)o;
-        return (int)v;
-    }
-    return -1;
-}
 
 /* @DRn → DR 索引（24 位间接地址寄存器，far 指针访问），失败返回 -1 */
 static int parse_indirect_dr(const char *s) {
@@ -451,6 +437,28 @@ static unsigned symbol_addr(EncodeState *st, const char *name) {
                 symname, s->value, s->section, s->kind);
     }
     return (unsigned)(s->value + addend);
+}
+
+/* 解析 "@WRj+dis" / "@WRj+sym" (Keil 位移寻址):
+ * dis 可为数值常量或符号表达式 (symbol_addr 可解析 sym / (sym + N))。
+ * 返回 WR 起始字节寄存器号 (失败 -1); *addr 输出 16 位偏移。 */
+static int parse_indirect_wr_dis(EncodeState *st, const char *s, int *addr) {
+    if (addr) *addr = 0;
+    if (!s || s[0] != '@' || s[1] != 'W' || s[2] != 'R') return -1;
+    char *end; long v = strtol(s + 3, &end, 10);
+    if (v < 0 || v > 30 || (v % 2) != 0) return -1;
+    if (*end != '+') return -1;
+    const char *rest = end + 1;
+    if (!rest[0]) return -1;
+    if ((rest[0] >= '0' && rest[0] <= '9') || rest[0] == '-') {
+        char *e2 = NULL;
+        long o = strtol(rest, &e2, 0);
+        if (!e2 || *e2 != '\0') return -1;
+        if (addr) *addr = (int)(o & 0xFFFF);
+        return (int)v;
+    }
+    if (addr) *addr = (int)(symbol_addr(st, rest) & 0xFFFF);
+    return (int)v;
 }
 
 /* 判定操作数是否为符号名：非 #imm、非 R0-R7、非 WRj、非纯数字 */
@@ -795,7 +803,7 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
         /* @WRj+dis16 间接目标 (Keil 位移寻址): MOV @WRj+dis16,Rm = 19 (m<<4|j/2) hi lo;
          * 字级 MOV @WRj+dis16,WRk = 59 ((k/2)<<4|j/2) hi lo */
         int off1 = 0;
-        int indo1 = parse_indirect_wr_off(a1, &off1);
+        int indo1 = parse_indirect_wr_dis(st, a1, &off1);
         if (indo1 >= 0) {
             int r2 = parse_reg(a2, &w2);
             if (r2 >= 0 && w2) {
@@ -829,7 +837,7 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
         /* @WRj+dis16 间接源: MOV Rm,@WRj+dis16 = 09 (m<<4|j/2) hi lo;
          * 字级 MOV WRk,@WRj+dis16 = 49 ((k/2)<<4|j/2) hi lo */
         int off2 = 0;
-        int indo2 = parse_indirect_wr_off(a2, &off2);
+        int indo2 = parse_indirect_wr_dis(st, a2, &off2);
         if (indo2 >= 0) {
             int r1b = parse_reg(a1, &w1);
             if (r1b >= 0 && w1) {

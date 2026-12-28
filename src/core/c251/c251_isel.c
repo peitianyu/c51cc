@@ -3253,13 +3253,27 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 /* 指针间接: @WRj (高字) / @WRj+2 (低字) */
                 const char *fold_sym = NULL; int fold_off = 0;
                 bool folded = offset_fold_lookup(ctx, ptr, &fold_sym, &fold_off);
-                if (folded) {
+                if (folded && fold_off < 0) {
+                    /* 动态索引: ptr 寄存器承载 index*size → 两条 @WRi+sym 位移读 */
+                    int pr = isel_value_reg(ctx, ptr);
+                    if (pr >= 0) {
+                        char symlo[96], his[96], los[96];
+                        snprintf(symlo, sizeof(symlo), "(%s + 2)", fold_sym);
+                        snprintf(his, sizeof(his), "@WR%d+%s", pr, fold_sym);
+                        snprintf(los, sizeof(los), "@WR%d+%s", pr, symlo);
+                        isel_emit(isel, "MOV", whi, his);
+                        isel_emit(isel, "MOV", wlo, los);
+                    } else {
+                        folded = false;
+                    }
+                } else if (folded) {
                     /* 绝对寻址: 单条 MOV DRk,(sym+off) 4B 覆盖 32 位 (Keil 同形) */
                     char dk[16]; snprintf(dk, sizeof(dk), "DR%d", k);
                     char absaddr[80];
                     snprintf(absaddr, sizeof(absaddr), "(%s + %d)", fold_sym, fold_off);
                     isel_emit(isel, "MOV", dk, absaddr);
-                } else {
+                }
+                if (!folded) {
                     int addr_wr = isel_temp_wr(isel, -1, -1);
                     if (load_value_to_wr(isel, ptr, addr_wr) == 0) {
                         char ab[16]; wr_name(ab, sizeof(ab), addr_wr);
@@ -3362,10 +3376,17 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             bool folded = offset_fold_lookup(ctx, ptr, &fold_sym, &fold_off);
             char abuf[16];
             char ind[80];
-            if (folded) {
+            if (folded && fold_off < 0) {
+                /* 动态索引: @WRi+sym 位移寻址 (ptr 寄存器承载 index) */
+                int pr = isel_value_reg(ctx, ptr);
+                if (pr >= 0) snprintf(ind, sizeof(ind), "@WR%d+%s", pr, fold_sym);
+                else folded = false;
+            }
+            if (folded && fold_off >= 0) {
                 /* 绝对寻址 (Keil 同形): MOV dst,(sym+off) — 免基址寄存器装载 */
                 snprintf(ind, sizeof(ind), "(%s + %d)", fold_sym, fold_off);
-            } else {
+            }
+            if (!folded) {
                 int addr_wr = isel_temp_wr(isel, wr, -1);
                 if (load_value_to_wr(isel, ptr, addr_wr) < 0) {
                 /* ptr 未物化（如 OFFSET 产物，任务 2 实现）：兜底 dest=0，不产生未定义值 */
@@ -3606,10 +3627,18 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             int addr_wr = -1;
             char abuf[16];
             char ind[80];
-            if (folded) {
+            int fold_reg = -1;
+            if (folded && fold_off < 0) {
+                /* 动态索引: @WRi+sym 位移寻址 (ptr 寄存器承载 index) */
+                fold_reg = isel_value_reg(ctx, ptr);
+                if (fold_reg >= 0) snprintf(ind, sizeof(ind), "@WR%d+%s", fold_reg, fold_sym);
+                else folded = false;
+            }
+            if (folded && fold_off >= 0) {
                 /* 绝对寻址 (Keil 同形): MOV (sym+off),src — 免基址寄存器装载 */
                 snprintf(ind, sizeof(ind), "(%s + %d)", fold_sym, fold_off);
-            } else {
+            }
+            if (!folded) {
                 if (dsz >= 4 && vdr >= 0) {
                     int av[2] = { vdr, vdr + 2 };
                     addr_wr = isel_temp_wr_avoid_list(isel, av, 2);
@@ -3626,7 +3655,11 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             if (dsz >= 4) {
                 /* long 元素: 高字 → (ind), 低字 → (ind+2) */
                 char ind2[80];
-                if (folded) snprintf(ind2, sizeof(ind2), "(%s + %d)", fold_sym, fold_off + 2);
+                if (folded && fold_off < 0) {
+                    char symlo[96]; snprintf(symlo, sizeof(symlo), "(%s + 2)", fold_sym);
+                    snprintf(ind2, sizeof(ind2), "@WR%d+%s", fold_reg, symlo);
+                }
+                else if (folded) snprintf(ind2, sizeof(ind2), "(%s + %d)", fold_sym, fold_off + 2);
                 else snprintf(ind2, sizeof(ind2), "@%s+2", abuf);
                 int thi, tlo;
                 if (vdr >= 0) { thi = vdr; tlo = vdr + 2; }
@@ -3793,6 +3826,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 }
             }
         }
+        ValueName base0 = src1_of(ins);
         /* 绝对地址折叠 (Keil 同形): dest 只被 LOAD/STORE 当 ptr 消费、base 是 ADDR @sym、
          * index 常量 → 不物化任何地址寄存器，记录 (dest → {sym, off})。
          * LOAD/STORE 用 MOV (sym+off),reg / MOV reg,(sym+off) (4B)，省基址 MOV #sym。 */
@@ -3817,6 +3851,34 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
         int wr = isel_alloc_wr(isel, ins->dest);
         if (wr >= 0) {
             char wbuf[16]; wr_name(wbuf, sizeof(wbuf), wr);
+            /* 0) 动态索引绝对折叠 (Keil: MOV @WRi+sym): base 是 ADDR @sym、index 非常量、
+             * dest 仅被 LOAD/STORE 当 ptr 消费且同块 → wr 承载 index*size，
+             * 记录 (dest → {sym, off=-1})；LOAD/STORE 用 @WRi+sym 位移寻址 (4B, 免 ADD)。 */
+            {
+                bool has_imm_idx = ins->labels && list_len(ins->labels) >= 2
+                    && strcmp((char*)list_get(ins->labels, 0), "imm") == 0;
+                if (fold_ok && !has_imm_idx && ins->dest >= 0) {
+                    ValueName idxv0 = src2_of(ins);
+                    char *bsym = value_to_addr_lookup(ctx, base0);
+                    if (bsym && idxv0 >= 0 && !(ctx->sfr_addr && dict_get(ctx->sfr_addr, bsym))) {
+                        if (load_value_to_wr(isel, idxv0, wr) == 0) {
+                            char ibuf[16]; wr_name(ibuf, sizeof(ibuf), wr);
+                            int sz = size, shift = 0;
+                            while (sz > 1 && (sz & 1) == 0) { shift++; sz >>= 1; }
+                            if (sz == 1) {
+                                for (int i = 0; i < shift; i++) isel_emit(isel, "SLL", ibuf, NULL);
+                            } else {
+                                c251_error("c251 isel: OFFSET 非2幂元素大小 %d\n", size);
+                            }
+                            OffInfo *oi = malloc(sizeof(OffInfo));
+                            oi->sym = strdup(bsym);
+                            oi->off = -1;
+                            dict_put(ctx->value_to_off, c251_key(ins->dest), oi);
+                            break;
+                        }
+                    }
+                }
+            }
             /* 1) 基址物化到 wr（ADDR 产物 → MOV WRj,#sym；嵌套 OFFSET → 其 dest 寄存器已物化） */
             ValueName base = src1_of(ins);
             if (load_value_to_wr(isel, base, wr) < 0) {
