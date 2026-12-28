@@ -218,6 +218,90 @@ static void free_asminstr_simple(AsmInstr *ai) {
     free(ai);
 }
 
+/* 死溢出槽存储删除: 目标为 __spill_N (或 __spill_N+2) 且该槽在整段代码中
+ * 从未作为源操作数出现 → 删除该 MOV 存储 (MOV 不影响标志, 安全)。
+ * 溢出槽符号按 ValueName 唯一, 整段 CODE 扫描不会跨函数误伤。幂等。 */
+static void peephole_dead_spill(Section *sec) {
+    if (!sec || !sec->asminstrs) return;
+    int m = (int)list_len(sec->asminstrs);
+    if (m < 1) return;
+    AsmInstr **arr = malloc(sizeof(AsmInstr*) * m);
+    int cnt = 0;
+    for (Iter it = list_iter(sec->asminstrs); !iter_end(it);) {
+        AsmInstr *ai = iter_next(&it);
+        if (!ai) continue;
+        arr[cnt++] = ai;
+    }
+    /* 收集被读取的溢出槽符号名 */
+    List *reads = make_list();
+    for (int i = 0; i < cnt; i++) {
+        AsmInstr *ai = arr[i];
+        if (!ai->args) continue;
+        int idx = 0;
+        for (Iter at = list_iter(ai->args); !iter_end(at);) {
+            const char *a = iter_next(&at);
+            if (idx >= 1 && a) {
+                const char *p = strstr(a, "__spill_");
+                while (p) {
+                    const char *q = p + 8;
+                    while (*q >= '0' && *q <= '9') q++;
+                    char nm[48];
+                    int len = (int)(q - p);
+                    if (len > 0 && len < (int)sizeof(nm)) {
+                        memcpy(nm, p, (size_t)len); nm[len] = 0;
+                        int dup = 0;
+                        for (Iter rt = list_iter(reads); !iter_end(rt);) {
+                            if (strcmp((const char*)iter_next(&rt), nm) == 0) { dup = 1; break; }
+                        }
+                        if (!dup) list_push(reads, strdup(nm));
+                    }
+                    p = strstr(q, "__spill_");
+                }
+            }
+            idx++;
+        }
+    }
+    /* 删除写入未读槽的 MOV */
+    List *nl = make_list();
+    int removed = 0;
+    for (int i = 0; i < cnt; i++) {
+        AsmInstr *ai = arr[i];
+        int drop = 0;
+        if (ai->op && strcmp(ai->op, "MOV") == 0 && ai->args && list_len(ai->args) >= 2) {
+            const char *dst = (const char*)list_get(ai->args, 0);
+            const char *p = dst ? strstr(dst, "__spill_") : NULL;
+            if (p) {
+                const char *q = p + 8;
+                while (*q >= '0' && *q <= '9') q++;
+                char nm[48];
+                int len = (int)(q - p);
+                if (len > 0 && len < (int)sizeof(nm)) {
+                    memcpy(nm, p, (size_t)len); nm[len] = 0;
+                    int is_read = 0;
+                    for (Iter rt = list_iter(reads); !iter_end(rt);) {
+                        if (strcmp((const char*)iter_next(&rt), nm) == 0) { is_read = 1; break; }
+                    }
+                    if (!is_read) drop = 1;
+                }
+            }
+        }
+        if (drop) { free_asminstr_simple(ai); removed++; }
+        else list_push(nl, ai);
+    }
+    list_free(reads); free(reads);
+    if (removed > 0) {
+        struct __ListNode *node = ((List*)sec->asminstrs)->head;
+        while (node) { struct __ListNode *nxt = node->next; free(node); node = nxt; }
+        free(sec->asminstrs);
+        sec->asminstrs = nl;
+    } else {
+        struct __ListNode *node = nl->head;
+        while (node) { struct __ListNode *nxt = node->next; free(node); node = nxt; }
+        free(nl);
+    }
+    free(arr);
+}
+
 /* 跳转 peephole (语义等价, 只在组装后的 asm 指令表上做):
  *  (a) 删除目标为「下一条可达指令之前紧邻标签」的 SJMP (贯穿跳转, 2B/处)
  *  (b) `Jcc L1; SJMP L2; <标签...含 L1>` → `J!cc L2; <标签...含 L1>` (省 SJMP, 2B/处)
@@ -338,16 +422,17 @@ static Symbol *c251_find_symbol(const ObjFile *obj, const char *name) {
 /* 符号地址 = sym->value（EDATA 从 0 布局，value 即地址，与 hex 输出一致） */
 static unsigned symbol_addr(EncodeState *st, const char *name) {
     if (getenv("C251_DBG_SYM")) fprintf(stderr, "[sym] resolve: %s\n", name ? name : "?");
-    /* 支持 (sym + N) 地址偏移语法: 提取符号名与偏移 (0046-inits: long 低 16 位) */
+    /* 支持 (sym + N) 地址偏移语法 (0046-inits 等); buf 放函数作用域,
+     * 因为 symname 会在下面的 if 块外使用 (出块后块内数组生命周期结束) */
     int addend = 0;
     const char *symname = name;
+    char buf[128];
     if (name && name[0] == '(') {
         const char *p = name + 1;
         const char *plus = strchr(p, '+');
         if (plus) {
             int len = (int)(plus - p);
             while (len > 0 && (p[len-1] == ' ' || p[len-1] == '\t')) len--;
-            char buf[128];
             if (len > 0 && len < (int)sizeof(buf)) {
                 memcpy(buf, p, (size_t)len);
                 buf[len] = '\0';
@@ -1208,6 +1293,7 @@ void c251_encode(C251GenContext* ctx, ObjFile* obj) {
     for (Iter sit = list_iter(obj->sections); !iter_end(sit);) {
         Section *sec = iter_next(&sit);
         if (!sec || sec->kind != SEC_CODE || !sec->asminstrs) continue;
+        peephole_dead_spill(sec);   /* 未读溢出槽的存储删除 (幂等) */
         peephole_jumps(sec);   /* 贯穿 SJMP / Jcc+SJMP 反转 (幂等) */
         /* rel8 越界降级决策（跨轮次保留）：List<int*> 跳转序号 */
         List *degraded_seqs = make_list();

@@ -2955,16 +2955,16 @@ static Instr *clone_instr_inline(Instr *i, ValueMapEntry *vmap, int vmap_count,
         ni->labels = make_list();
         for (int k = 0; k < i->labels->len; ++k) {
             char *orig = (char *)list_get(i->labels, k);
-            char *dup = orig ? pass_alloc(strlen(orig) + 1) : NULL;
-            if (dup) strcpy(dup, orig);
-            if (dup && bmap) {
-                int bid = -1;
-                if (sscanf(dup, "block%d", &bid) == 1) {
-                    int to = block_map_get(bmap, bmap_count, bid);
-                    if (to >= 0) {
-                        char rep[32];
-                        snprintf(rep, sizeof(rep), "block%d", to);
-                        strcpy(dup, rep);
+            /* 多留 24B: 重映射后的 block<新id> 可能比原 label 长 (如 block9→block123),
+             * 原 strcpy 会堆越界 (ASAN heap-buffer-overflow, 13_if_else 等 6 个用例) */
+            char *dup = orig ? pass_alloc(strlen(orig) + 24) : NULL;
+            if (dup) {
+                strcpy(dup, orig);
+                if (bmap) {
+                    int bid = -1;
+                    if (sscanf(orig, "block%d", &bid) == 1) {
+                        int to = block_map_get(bmap, bmap_count, bid);
+                        if (to >= 0) snprintf(dup, strlen(orig) + 24, "block%d", to);
                     }
                 }
             }
@@ -3006,17 +3006,14 @@ static Instr *clone_phi_inline(Instr *p, ValueMapEntry *vmap, int vmap_count,
     if (p->labels) {
         for (Iter lt = list_iter(p->labels); !iter_end(lt);) {
             char *lbl = iter_next(&lt);
-            char *dup = lbl ? pass_alloc(strlen(lbl) + 1) : NULL;
-            if (dup) strcpy(dup, lbl);
+            /* 多留 24B: 重映射后 block<新id> 可能更长 (同 clone_instr_inline 修复) */
+            char *dup = lbl ? pass_alloc(strlen(lbl) + 24) : NULL;
             if (dup) {
+                strcpy(dup, lbl);
                 int bid = -1;
-                if (sscanf(dup, "block%d", &bid) == 1) {
+                if (sscanf(lbl, "block%d", &bid) == 1) {
                     int to = block_map_get(bmap, bmap_count, bid);
-                    if (to >= 0) {
-                        char rep[32];
-                        snprintf(rep, sizeof(rep), "block%d", to);
-                        strcpy(dup, rep);
-                    }
+                    if (to >= 0) snprintf(dup, strlen(lbl) + 24, "block%d", to);
                 }
             }
             list_push(np->labels, dup);

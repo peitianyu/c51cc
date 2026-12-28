@@ -235,9 +235,29 @@ Keil V5.60 (C251.EXE, MODSRC XSMALL OPTIMIZE(9,SIZE) CODE) 实测结果:
 - `test/suite` 115/115; `test/execute` 104 → **106/107** (`0085/0086-variadic` 因 SSA 修复恢复通过;
   仅 `0041-queen` 超周期预算, 与基线一致)
 
+### 第四轮: spill/phi 拷贝/死存储与 ASAN 修复 (2026-08-18)
+
+- **emit_phi_copies 重写**: 多拷贝场景下源已在寄存器 (WR / DR 对) 也直接
+  `MOV slot,reg` / `MOV slot,DRk` (不再经过快照临时寄存器拷贝); 非直接源 (槽/常量)
+  才分配临时 WR 并避开所有直接源寄存器 (防覆盖)。同时支持 32 位 phi 直写。
+- **force_spill_wr**: 修两处寄存器强制溢出 fallback (isel_temp_wr_avoid_list /
+  isel_temp_wr_avoid_bytes) 只写 16 位单字且不清 partner 的隐患 — 32 位 DR 对统一走
+  dr_pair_force 两字写槽。
+- **needs_def_spill**: 值 def 时若跨块使用仅是"来源标签=当前块"的 phi 操作数
+  (边拷贝在本块末读寄存器), 不再 def 即落槽; 同块内 phi 的 loop back-edge (标签≠本块)
+  仍需落槽 (82_printf_chain 根因)。
+- **死溢出槽存储删除** (c251_encode peephole_dead_spill): 目标为 `__spill_N`(或 +2)
+  且全程未被读的 `MOV` 存储删除 (187 处 ≈ 748B)。
+- **内存安全修复** (ASAN 全 suite 干净):
+  · clone_instr_inline / clone_phi_inline: 重映射 label 缓冲按 strlen+1 分配后
+    `strcpy("block<更大id>")` 堆越界 (13_if_else 等 6 用例)。
+  · symbol_addr: 指向块内 `char buf[128]` 的 symname 在块外使用 (stack-use-after-scope)。
+- 量化: 97 用例 21463B (181.2%) → **20701B (174.8%)**; test/suite 115/115;
+  test/execute 106/107; ASAN (detect_leaks=0) suite 0 违规。
+
 遗留 (下一轮方向):
 - 块布局 fallthrough 最大化 & 空块跳转链消除
-- spill 模型: `__spill` 读写占比仍高 (call 前后 save/restore + 跨块槽)
+- call 前后 save/restore + 跨块槽仍是主要 spill 开销 (82_printf_chain 369%, multi_isr 305%)
 - ISR 只保存实际用到的寄存器 (~32B/ISR)
 - 大常量分解 (`INC/DEC WRhi,#H` + 16 位 imm 运算, 如 `a ± 0x12345L`)
 - 1138 条中间态 stale-arm 告警 (pass_const_fold 先于 const_branch 产生) 逐步清理

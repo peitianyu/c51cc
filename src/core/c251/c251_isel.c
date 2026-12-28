@@ -129,6 +129,31 @@ static char* alloc_spill_w(ISelContext* isel, ValueName v) {
     return c251_alloc_spill_sz(ctx, v, value_is_32(ctx, v) ? 4 : 2);
 }
 
+static void dr_pair_force(ISelContext* isel, int k);
+
+/* 强制溢出 WR w 上当前绑定的值:
+ *   32 位值占 DR 对 → 两字写槽 + 清两槽 (dr_pair_force);
+ *   16 位值 → 单字写槽 + 清一槽。
+ * (旧 fallback 只写一个 16 位字且不清 partner, 32 位值会槽半写/绑定不一致) */
+static void force_spill_wr(ISelContext* isel, int w) {
+    int i = w / 2;
+    ValueName rv = isel->reg_val[i];
+    if (rv < 0) return;
+    if (value_is_32(isel->ctx, rv)) {
+        for (int di = 0; di < C251_N_DR; di++) {
+            int kb = c251_dr_bases[di];
+            if (w == kb || w == kb + 2) { dr_pair_force(isel, kb); return; }
+        }
+    }
+    char *sp = alloc_spill_w(isel, rv);
+    char wbuf[16]; wr_name(wbuf, sizeof(wbuf), w);
+    isel_emit(isel, "MOV", sp, wbuf);
+    char *k = c251_key(rv);
+    dict_remove(isel->ctx->value_to_reg, k);
+    free(k);
+    isel->reg_val[i] = -1;
+}
+
 /* 选临时寄存器：避开 avoid 列表（含 -1 忽略）→ 空闲 → 块内死值 → 强制溢出兜底。
  * 临时不登记占用（reg_val/value_to_reg 不变），连续调用可能返回同一 WR ——
  * 调用方需自行避免复用（emit_phi_copies 用 avoid 列表收集已用 WR）。 */
@@ -152,18 +177,8 @@ static int isel_temp_wr_avoid_list(ISelContext* isel, const int *avoid, int navo
         int hit = 0;
         for (int i = 0; i < navoid; i++) if (w == avoid[i]) { hit = 1; break; }
         if (hit) continue;
-        ValueName rv = isel->reg_val[w/2];
-        if (rv >= 0) {
-            if (getenv("C251_DEBUG_ISEL")) {
-                fprintf(stderr, "[forced-spill] WR%d holds v%d (block %d)\n", w, rv, isel->current_block_id);
-            }
-            char *sp = alloc_spill_w(isel, rv);
-            char wbuf[16]; wr_name(wbuf, sizeof(wbuf), w);
-            isel_emit(isel, "MOV", sp, wbuf);
-            char *k = c251_key(rv);
-            dict_remove(ctx->value_to_reg, k);
-            free(k);
-            isel->reg_val[w/2] = -1;
+        if (isel->reg_val[w/2] >= 0) {
+            force_spill_wr(isel, w);
             return w;
         }
     }
@@ -231,15 +246,8 @@ static int isel_temp_wr_avoid_bytes(ISelContext* isel, int avoid1, int avoid2,
     for (int w = 0; w <= 14; w += 2) {
         if (w == avoid1 || w == avoid2) continue;
         if (wr_conflicts_abi(w, bytes, n)) continue;
-        ValueName rv = isel->reg_val[w/2];
-        if (rv >= 0) {
-            char *sp = alloc_spill_w(isel, rv);
-            char wbuf[16]; wr_name(wbuf, sizeof(wbuf), w);
-            isel_emit(isel, "MOV", sp, wbuf);
-            char *k = c251_key(rv);
-            dict_remove(ctx->value_to_reg, k);
-            free(k);
-            isel->reg_val[w/2] = -1;
+        if (isel->reg_val[w/2] >= 0) {
+            force_spill_wr(isel, w);
             return w;
         }
     }
@@ -287,6 +295,42 @@ static int isel_temp_dr_avoid(ISelContext* isel, const int *avoid, int nav);
 static void spill_partner_if_live(ISelContext* isel, int wr);
 static char* isel_new_label(ISelContext* isel, const char* prefix);
 static void isel_emit_label(ISelContext* isel, const char* name);
+
+/* 值 v 的"跨块"使用是否必须先落槽?
+ * 同块使用直接读寄存器; 若跨块使用仅是"来源标签=当前块"的 phi 操作数,
+ * 边拷贝也在本块末尾执行(读寄存器) → 无需 def 即落槽 (省一条 MOV)。 */
+static bool needs_def_spill(ISelContext* isel, ValueName v) {
+    C251GenContext *ctx = isel->ctx;
+    if (!ctx || !ctx->current_func || !ctx->current_func->blocks) return true;
+    int cur = isel->current_block_id;
+    char plbl[32]; snprintf(plbl, sizeof(plbl), "block%d", cur);
+    for (Iter bit = list_iter(ctx->current_func->blocks); !iter_end(bit);) {
+        Block *b = iter_next(&bit);
+        if (!b) continue;
+        List *lists[2];
+        lists[0] = b->instrs; lists[1] = b->phis;
+        for (int li = 0; li < 2; li++) {
+            if (!lists[li]) continue;
+            for (Iter iit = list_iter(lists[li]); !iter_end(iit);) {
+                Instr *ins = iter_next(&iit);
+                if (!ins || ins->op == IROP_NOP || !ins->args) continue;
+                for (int k = 0; k < ins->args->len; k++) {
+                    ValueName av = *(ValueName*)list_get(ins->args, k);
+                    if (av != v) continue;
+                    bool is_phi_arm = (li == 1 && ins->op == IROP_PHI && ins->labels && k < (int)list_len(ins->labels));
+                    if (is_phi_arm) {
+                        const char *lbl = (const char*)list_get(ins->labels, k);
+                        if (lbl && strcmp(lbl, plbl) == 0) continue; /* 本块出边的边拷贝: 读寄存器 */
+                        return true;   /* 其他前驱块的边: 需要槽 (含本块内 phi 的 loop back-edge) */
+                    }
+                    if (b->id == cur) continue;  /* 同块普通使用: 寄存器 ok */
+                    return true;                 /* 其他块使用: 需要槽 */
+                }
+            }
+        }
+    }
+    return false;
+}
 
 /* 把值 v 加载到寄存器 w：v 已在 w 跳过；否则按 寄存器/常量/溢出槽 顺序。
  * 32 位源取低字 (TRUNC 语义; 高字在 DR 路径单独处理)。 */
@@ -1356,51 +1400,14 @@ static void emit_phi_copies(ISelContext* isel, int succ_id) {
     char pred_label[32];
     snprintf(pred_label, sizeof(pred_label), "block%d", isel->current_block_id);
 
-    /* 单拷贝快捷路径: 源值已在寄存器 (16 位 WR 或 32 位 DR) → 直接 MOV slot,reg,
-     * 免去 快照临时 `MOV WRt,WRs; MOV slot,WRt` 的中间拷贝 (Keil 验证 dir16,reg)。 */
-    {
-        Instr *only = NULL; int nphi = 0;
-        for (Iter pit = list_iter(succ->phis); !iter_end(pit);) {
-            Instr *phi = iter_next(&pit);
-            if (!phi || phi->op != IROP_PHI || !phi->args || !phi->labels) continue;
-            nphi++;
-            only = phi;
-        }
-        if (nphi == 1 && only) {
-            int idx = -1;
-            for (int i = 0; i < (int)list_len(only->labels); i++) {
-                const char *l = (const char*)list_get(only->labels, i);
-                if (l && strcmp(l, pred_label) == 0) { idx = i; break; }
-            }
-            if (idx >= 0 && idx < (int)list_len(only->args)) {
-                ValueName src = *(ValueName*)list_get(only->args, idx);
-                char *sp = c251_value_spill(ctx, only->dest);
-                if (!sp) sp = alloc_spill_w(isel, only->dest);
-                int is32 = value_is_32(ctx, only->dest) || value_is_32(ctx, src);
-                int r = isel_value_reg(ctx, src);
-                if (r >= 0 && is32 && (r == 0 || r == 4 || r == 12)) {
-                    char ds[16]; snprintf(ds, sizeof(ds), "DR%d", r);
-                    isel_emit(isel, "MOV", sp, ds);        /* dir16,DRk (4B) */
-                    return;
-                }
-                if (r >= 0 && !is32) {
-                    char ws[16]; wr_name(ws, sizeof(ws), r);
-                    isel_emit(isel, "MOV", sp, ws);        /* dir16,WRj (4B) */
-                    return;
-                }
-                /* 无寄存器绑定 (槽/常量): 落到下面的快照路径 */
-            }
-        }
-    }
-    /* 阶段 1：收集 (src, dest_slot) 对，并把源值快照到独立临时寄存器
-     * （load_value_to_wr 处理源在寄存器/槽/常量三种情况；每个拷贝独立临时，互不干扰）。
-     * 32 位 phi: 快照两字 (高 → tmp2, 低 → tmp), 阶段 2 写 slot=高字 / slot+2=低字。 */
-    typedef struct PhiCopy { ValueName src; char *slot; int is32; } PhiCopy;
+    /* 收集 (src, slot, is32) 并分类:
+     *  - 源已在寄存器 (16 位 WR / 32 位 DR) → 阶段 3 直接 MOV slot,reg (4B, 免快照拷贝)
+     *  - 槽/常量 → 阶段 2 装入临时 WR (避开所有直接源寄存器, 防覆盖)
+     * 32 位 phi: slot=高字, slot+2=低字。 */
+    typedef struct PhiCopy { ValueName src; char *slot; int is32; int direct; int lo, hi; int tmp_lo, tmp_hi; } PhiCopy;
     PhiCopy copies[64];
     int ncopies = 0;
-    int tmp_wr[64];   /* 低字 / 唯一字 临时（-2 物化失败） */
-    int tmp_wr2[64];  /* 32 位高字临时 */
-    int used_wr[128]; int nused = 0;  /* 已占用临时 WR（不登记占用, 需自行避免复用） */
+    int used_wr[128]; int nused = 0;
     for (Iter pit = list_iter(succ->phis); !iter_end(pit);) {
         Instr *phi = iter_next(&pit);
         if (!phi || phi->op != IROP_PHI || !phi->args || !phi->labels) continue;
@@ -1410,51 +1417,79 @@ static void emit_phi_copies(ISelContext* isel, int succ_id) {
             if (l && strcmp(l, pred_label) == 0) { idx = i; break; }
         }
         if (idx < 0 || idx >= (int)list_len(phi->args)) continue;
+        if (ncopies >= 64) { c251_error("c251 isel: phi 拷贝过多\n"); break; }
         ValueName src = *(ValueName*)list_get(phi->args, idx);
         char *sp = c251_value_spill(ctx, phi->dest);
         if (!sp) sp = alloc_spill_w(isel, phi->dest);
-        if (ncopies >= 64) { c251_error("c251 isel: phi 拷贝过多\n"); break; }
-        copies[ncopies].src = src;
-        copies[ncopies].slot = sp;
-        int is32 = value_is_32(ctx, phi->dest) || value_is_32(ctx, src);
-        copies[ncopies].is32 = is32;
-        tmp_wr2[ncopies] = -2;
-        /* 3+ phi 拷贝时 prev_tmp 只能避免连续 2 个 → 用 used_wr 列表避免全部已用 WR
-         * （t82d: f/width/zero 3 个 phi, 第 3 个复用第 1 个临时覆盖源值） */
-        int tmp = isel_temp_wr_avoid_list(isel, used_wr, nused);
-        used_wr[nused++] = tmp;
-        tmp_wr[ncopies] = -2;
-        if (is32) {
-            int tmp2 = isel_temp_wr_avoid_list(isel, used_wr, nused);
-            used_wr[nused++] = tmp2;
-            load_hiword_to_wr(isel, src, tmp2);
-            tmp_wr2[ncopies] = tmp2;
-        }
-        if (load_value_to_wr(isel, src, tmp) == 0) {
-            tmp_wr[ncopies] = tmp;
-        } else {
-            c251_error("c251 isel: phi 参数无法物化 (v%d)\n", src);
-            tmp_wr[ncopies] = -2;  /* 跳过 */
+        PhiCopy *c = &copies[ncopies];
+        c->src = src; c->slot = sp;
+        c->is32 = value_is_32(ctx, phi->dest) || value_is_32(ctx, src);
+        c->direct = 0; c->lo = -1; c->hi = -1; c->tmp_lo = -2; c->tmp_hi = -2;
+        int r = isel_value_reg(ctx, src);
+        if (r >= 0 && c->is32 && (r == 0 || r == 4 || r == 12)) {
+            c->direct = 1; c->hi = r; c->lo = r + 2;
+            if (nused < 126) { used_wr[nused++] = r; used_wr[nused++] = r + 2; }
+        } else if (r >= 0 && !c->is32) {
+            c->direct = 1; c->lo = r;
+            if (nused < 128) used_wr[nused++] = r;
+        } else if (r >= 0) {
+            /* 非法 32 位绑定 / 宽度不匹配: 走装载路径, 但源寄存器也须避开 */
+            if (nused < 128) used_wr[nused++] = r;
         }
         ncopies++;
     }
-    /* 阶段 2：统一写目标槽（源值已快照在临时寄存器，槽覆盖不再互相干扰） */
+    /* 阶段 2: 非直接源装入临时 WR */
     for (int i = 0; i < ncopies; i++) {
-        if (tmp_wr[i] == -2) continue;
-        if (copies[i].is32 && tmp_wr2[i] != -2) {
+        PhiCopy *c = &copies[i];
+        if (c->direct) continue;
+        int tmp = isel_temp_wr_avoid_list(isel, used_wr, nused);
+        used_wr[nused++] = tmp;
+        c->tmp_lo = tmp;
+        if (c->is32) {
+            int tmp2 = isel_temp_wr_avoid_list(isel, used_wr, nused);
+            used_wr[nused++] = tmp2;
+            load_hiword_to_wr(isel, c->src, tmp2);
+            c->tmp_hi = tmp2;
+        }
+        if (load_value_to_wr(isel, c->src, tmp) != 0) {
+            c251_error("c251 isel: phi 参数无法物化 (v%d)\n", c->src);
+            c->tmp_lo = -2;
+        }
+    }
+    /* 阶段 3: 写目标槽 */
+    for (int i = 0; i < ncopies; i++) {
+        PhiCopy *c = &copies[i];
+        char slo[80]; snprintf(slo, sizeof(slo), "(%s + 2)", c->slot);
+        if (c->direct) {
+            if (c->is32) {
+                char hbuf[16], lbuf[16];
+                wr_name(hbuf, sizeof(hbuf), c->hi);
+                wr_name(lbuf, sizeof(lbuf), c->lo);
+                char dhi[16], dlo[16];
+                snprintf(dhi, sizeof(dhi), "DR%d", c->hi);
+                snprintf(dlo, sizeof(dlo), "DR%d", c->lo);
+                /* DR 对 → 单条 MOV dir16,DRk (7A (k/4)F, 4B 覆盖两字) */
+                isel_emit(isel, "MOV", c->slot, dhi);
+            } else {
+                char lbuf[16];
+                wr_name(lbuf, sizeof(lbuf), c->lo);
+                isel_emit(isel, "MOV", c->slot, lbuf);
+            }
+            continue;
+        }
+        if (c->tmp_lo == -2) continue;
+        if (c->is32 && c->tmp_hi != -2) {
             char hbuf[16], lbuf[16];
-            wr_name(hbuf, sizeof(hbuf), tmp_wr2[i]);
-            wr_name(lbuf, sizeof(lbuf), tmp_wr[i]);
-            char slo[80]; snprintf(slo, sizeof(slo), "(%s + 2)", copies[i].slot);
-            isel_emit(isel, "MOV", copies[i].slot, hbuf);
+            wr_name(hbuf, sizeof(hbuf), c->tmp_hi);
+            wr_name(lbuf, sizeof(lbuf), c->tmp_lo);
+            isel_emit(isel, "MOV", c->slot, hbuf);
             isel_emit(isel, "MOV", slo, lbuf);
         } else {
-            char tbuf[16]; wr_name(tbuf, sizeof(tbuf), tmp_wr[i]);
-            isel_emit(isel, "MOV", copies[i].slot, tbuf);
+            char tbuf[16]; wr_name(tbuf, sizeof(tbuf), c->tmp_lo);
+            isel_emit(isel, "MOV", c->slot, tbuf);
         }
     }
 }
-
 
 /* 生成内部标签名（无冒号）；发射时用 isel_emit_label */
 static char* isel_new_label(ISelContext* isel, const char* prefix) {
@@ -4195,7 +4230,8 @@ void isel_block(ISelContext* isel, Block* block) {
          * 跳过 CONST (value_to_const 优先) 与 PHI (槽由边缘拷贝写)。 */
         if (dins && dins->dest >= 0 && dins->op != IROP_PHI && dins->op != IROP_NOP
             && dins->op != IROP_CONST
-            && is_global_live(isel->global_live, dins->dest)) {
+            && is_global_live(isel->global_live, dins->dest)
+            && needs_def_spill(isel, dins->dest)) {
             int r = isel_value_reg(isel->ctx, dins->dest);
             if (r >= 0) {
                 char *sp = alloc_spill_w(isel, dins->dest);
