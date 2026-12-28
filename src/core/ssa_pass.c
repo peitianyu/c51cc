@@ -212,6 +212,136 @@ static void list_clear_shallow(List *list) {
     list->head = list->tail = NULL;
 }
 
+static bool phi_label_in_preds(Block *b, const char *lbl);
+
+/* 从 blk 的 phi 里删除来自 pred_id 的 arm (args/labels 成对移除)。
+ * CFG 边消失后必须做: 残留 arm 会挡常量折叠, 也让死块永远清不掉。 */
+static bool phi_drop_arm(Block *blk, int pred_id) {
+    if (!blk || !blk->phis) return false;
+    char lbl[32];
+    snprintf(lbl, sizeof(lbl), "block%d", pred_id);
+    bool changed = false;
+    for (Iter it = list_iter(blk->phis); !iter_end(it);) {
+        Instr *p = iter_next(&it);
+        if (!p || p->op != IROP_PHI || !p->args || !p->labels) continue;
+        int n = (int)list_len(p->args);
+        int nl = (int)list_len(p->labels);
+        if (n != nl || n <= 1) continue;
+        int drop = 0;
+        for (int k = 0; k < nl; k++) {
+            const char *l = (const char*)list_get(p->labels, k);
+            if (l && strcmp(l, lbl) == 0) drop++;
+        }
+        if (drop == 0 || drop >= n) continue;
+        List *na = make_list();
+        List *nlb = make_list();
+        for (int k = 0; k < n; k++) {
+            const char *l = (const char*)list_get(p->labels, k);
+            if (l && strcmp(l, lbl) == 0) continue;
+            list_push(na, list_get(p->args, k));
+            list_push(nlb, list_get(p->labels, k));
+        }
+        list_clear_shallow(p->args);
+        list_clear_shallow(p->labels);
+        for (Iter qit = list_iter(na); !iter_end(qit);) list_push(p->args, iter_next(&qit));
+        for (Iter qit = list_iter(nlb); !iter_end(qit);) list_push(p->labels, iter_next(&qit));
+        free(na); free(nlb);
+        changed = true;
+    }
+    return changed;
+}
+
+/* 仅改终止指令 (JMP/BR) 里的块标签 (合并/消除块后重定向跳转目标)。
+ * 不改 phi 标签: 过时 phi arm 应删除, 不是改成别的块号。 */
+static void replace_label_in_terms(Func *f, int old_id, int new_id) {
+    if (!f || !f->blocks) return;
+    char old_lbl[32], new_lbl[32];
+    snprintf(old_lbl, sizeof(old_lbl), "block%d", old_id);
+    snprintf(new_lbl, sizeof(new_lbl), "block%d", new_id);
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *b = iter_next(&it);
+        if (!b || !b->instrs) continue;
+        for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
+            Instr *i = iter_next(&jt);
+            if (!i || !i->labels) continue;
+            if (i->op != IROP_JMP && i->op != IROP_BR) continue;
+            for (int k = 0; k < i->labels->len; ++k) {
+                const char *lbl = (const char*)list_get(i->labels, k);
+                if (lbl && strcmp(lbl, old_lbl) == 0) {
+                    char *rep2 = pass_alloc(strlen(new_lbl) + 1);
+                    strcpy(rep2, new_lbl);
+                    list_set(i->labels, k, rep2);
+                }
+            }
+        }
+    }
+}
+
+/* SSA 不变量自检 (C51CC_SSA_CHECK=1): 所有使用值有定义 / phi arm label 是真实前驱 */
+static void ssa_check_func(Func *f, const char *where) {
+    if (!getenv("C51CC_SSA_CHECK") || !f || !f->blocks) return;
+    int maxv = max_value_in_func(f) + 2;
+    unsigned char *def = calloc((size_t)maxv, 1);
+    if (!def) return;
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *b = iter_next(&it);
+        if (!b) continue;
+        if (b->instrs) {
+            for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
+                Instr *i = iter_next(&jt);
+                if (i && i->op != IROP_NOP && i->dest > 0 && i->dest < maxv) def[i->dest] = 1;
+            }
+        }
+        if (b->phis) {
+            for (Iter jt = list_iter(b->phis); !iter_end(jt);) {
+                Instr *i = iter_next(&jt);
+                if (i && i->op != IROP_NOP && i->dest > 0 && i->dest < maxv) def[i->dest] = 1;
+            }
+        }
+    }
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *b = iter_next(&it);
+        if (!b) continue;
+        if (b->instrs) {
+            for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
+                Instr *i = iter_next(&jt);
+                if (!i || i->op == IROP_NOP || !i->args) continue;
+                for (Iter at = list_iter(i->args); !iter_end(at);) {
+                    ValueName *ap = iter_next(&at);
+                    if (ap && *ap > 0 && *ap < maxv && !def[*ap])
+                        fprintf(stderr, "[ssa-check] after %s: fn=%s b%ld op=%d uses undefined v%d%c",
+                                where, f->name ? f->name : "?", (long)b->id, (int)i->op, *ap, 10);
+                }
+            }
+        }
+        if (b->phis) {
+            for (Iter jt = list_iter(b->phis); !iter_end(jt);) {
+                Instr *i = iter_next(&jt);
+                if (!i || i->op != IROP_PHI) continue;
+                if (i->args) {
+                    for (Iter at = list_iter(i->args); !iter_end(at);) {
+                        ValueName *ap = iter_next(&at);
+                        if (ap && *ap > 0 && *ap < maxv && !def[*ap])
+                            fprintf(stderr, "[ssa-check] after %s: fn=%s b%ld phi v%d uses undefined v%d%c",
+                                    where, f->name ? f->name : "?", (long)b->id, i->dest, *ap, 10);
+                    }
+                }
+                if (i->labels && b->preds && b->preds->len > 0) {
+                    for (int k = 0; k < (int)list_len(i->labels); k++) {
+                        const char *lbl = (const char*)list_get(i->labels, k);
+                        int bid_chk = -1;
+                        if (!lbl || sscanf(lbl, "block%d", &bid_chk) != 1) continue;
+                        if (!phi_label_in_preds(b, lbl))
+                            fprintf(stderr, "[ssa-check] after %s: fn=%s b%ld phi v%d stale arm lbl=%s%c",
+                                    where, f->name ? f->name : "?", (long)b->id, i->dest, lbl, 10);
+                    }
+                }
+            }
+        }
+    }
+    free(def);
+}
+
 static bool block_only_jmp_in_func(Func *f, Block *b, Instr **term_out) {
     (void)f;
     if (term_out) *term_out = NULL;
@@ -644,10 +774,6 @@ static bool value_used(Func *f, ValueName v) {
             for (Iter jt = list_iter(lists[li]); !iter_end(jt);) {
                 Instr *i = iter_next(&jt);
                 if (!i) continue;
-                if (i->op == IROP_STORE && i->labels && i->labels->len > 0) {
-                    char *label = (char *)list_get(i->labels, 0);
-                    if (label && label[0] == '@') continue;
-                }
                 if (i->args) {
                     for (int k = 0; k < i->args->len; ++k) {
                         ValueName av = *(ValueName *)list_get(i->args, k);
@@ -684,10 +810,6 @@ static int count_uses(Func *f, ValueName v) {
             for (Iter jt = list_iter(lists[li]); !iter_end(jt);) {
                 Instr *i = iter_next(&jt);
                 if (!i) continue;
-                if (i->op == IROP_STORE && i->labels && i->labels->len > 0) {
-                    char *label = (char *)list_get(i->labels, 0);
-                    if (label && label[0] == '@') continue;
-                }
                 if (i->args) {
                     for (int k = 0; k < i->args->len; ++k)
                         if (*(ValueName *)list_get(i->args, k) == v) cnt++;
@@ -840,6 +962,40 @@ static bool phi_label_in_preds(Block *b, const char *lbl) {
 /* 检查phi arm对应的前驱块是否已被完全清空（dead block）。
  * 只有当前驱块的instrs和phis都为空时，才认为该arm可以安全删除。
  * 注意：不依赖terminator是否指向当前块，因为其他pass可能尚未同步更新phi labels。 */
+/* pass_phi 内可达块集合 (entry 沿 terminator 标签 BFS) */
+static int g_phi_reach[1024];
+static int g_phi_reach_n;
+static void phi_reach_reset(Func *f) {
+    g_phi_reach_n = 0;
+    if (!f || !f->entry) return;
+    Block *stack[1024]; int sp = 0;
+    stack[sp++] = f->entry;
+    while (sp > 0) {
+        Block *b = stack[--sp];
+        if (!b) continue;
+        int seen = 0;
+        for (int i = 0; i < g_phi_reach_n; i++)
+            if (g_phi_reach[i] == (int)b->id) { seen = 1; break; }
+        if (seen) continue;
+        if (g_phi_reach_n < 1024) g_phi_reach[g_phi_reach_n++] = (int)b->id;
+        Instr *tm = block_last_effective_instr(b);
+        if (!tm || !tm->labels) continue;
+        for (Iter lit = list_iter(tm->labels); !iter_end(lit);) {
+            const char *tl = iter_next(&lit);
+            int tid = -1;
+            if (tl && sscanf(tl, "block%d", &tid) == 1) {
+                Block *tb = find_block_by_id(f, tid);
+                if (tb && sp < 1024) stack[sp++] = tb;
+            }
+        }
+    }
+}
+static int phi_reach_has(int id) {
+    for (int i = 0; i < g_phi_reach_n; i++)
+        if (g_phi_reach[i] == id) return 1;
+    return 0;
+}
+
 static bool phi_pred_reachable_via_term(Func *f, Block *b, const char *pred_lbl) {
     (void)b;
     if (!f || !pred_lbl) return true; /* 保守：保留 */
@@ -863,9 +1019,16 @@ static bool phi_prune_dead_edges(Block *b, Instr *p, Func *f) {
 
     for (int i = 0; i < n; i++) {
         const char *lbl = (const char *)list_get(p->labels, i);
-        /* 通过查询函数的CFG（terminator）来验证phi arm的有效性，
-         * 而不是依赖可能不准确的preds列表 */
-        if (phi_pred_reachable_via_term(f, b, lbl)) {
+        /* CFG 验证: terminator 可达 + preds 精确匹配 (pass_phi 开头已 rebuild_preds)
+         * + entry 可达性 (剪掉"死块仍带指令"的过时 arm) */
+        bool alive = phi_pred_reachable_via_term(f, b, lbl);
+        if (alive && b->preds && b->preds->len > 0)
+            alive = phi_label_in_preds(b, lbl);
+        if (alive && lbl && g_phi_reach_n > 0) {
+            int bid = -1;
+            if (sscanf(lbl, "block%d", &bid) == 1 && !phi_reach_has(bid)) alive = false;
+        }
+        if (alive) {
             list_push(new_args, list_get(p->args, i));
             list_push(new_labels, list_get(p->labels, i));
         } else {
@@ -928,6 +1091,7 @@ static bool pass_phi(Func *f, Stats *s) {
     int rm0 = s->phi_rm;
     bool changed = false;
     rebuild_preds(f);
+    phi_reach_reset(f);
     for (Iter it = list_iter(f->blocks); !iter_end(it);) {
         Block *b = iter_next(&it);
         if (!b) continue;
@@ -956,7 +1120,16 @@ static bool pass_phi(Func *f, Stats *s) {
         if (list_len(moved) > 0) {
             List *ni = make_list();
             for (Iter jt2 = list_iter(moved); !iter_end(jt2);) list_push(ni, iter_next(&jt2));
-            for (Iter jt3 = list_iter(b->instrs); !iter_end(jt3);) list_push(ni, iter_next(&jt3));
+            for (Iter jt3 = list_iter(b->instrs); !iter_end(jt3);) {
+                Instr *ii = iter_next(&jt3);
+                /* ssa_emit 把 phi 同时放进 phis 与 instrs; 移到头部时不能重复添加
+                 * (重复条目会让 const_merge/dce 把同一指令当两份处理 → 自 NOP 悬空) */
+                int dup = 0;
+                for (Iter mt = list_iter(moved); !iter_end(mt);) {
+                    if (iter_next(&mt) == ii) { dup = 1; break; }
+                }
+                if (!dup) list_push(ni, ii);
+            }
             b->instrs = ni;
             changed = true;
         }
@@ -3760,6 +3933,7 @@ static void clear_dead_subtree(Func *f, Block *dead) {
         Block *t = find_block_by_id(f, tids[i]);
         if (!t || t == f->entry) continue;
         if (t->preds) t->preds = preds_remove(t->preds, dead);
+        phi_drop_arm(t, dead->id);
         if (t->preds && t->preds->len == 0) {
             clear_dead_subtree(f, t); /* 先递归: t 的指令尚未清空 */
             list_clear_shallow(t->instrs);
@@ -3806,6 +3980,7 @@ static bool pass_const_branch(Func *f, Stats *s) {
                 /* 从死块的前驱列表中移除当前块 */
                 if (dead_blk->preds) {
                     dead_blk->preds = preds_remove(dead_blk->preds, b);
+                    phi_drop_arm(dead_blk, b->id);
                     /* 如果死块没有其他前驱了，清空它 (连同其死分支子树) */
                     if (dead_blk->preds->len == 0) {
                         clear_dead_subtree(f, dead_blk);
@@ -4013,7 +4188,8 @@ static bool pass_jmp_only_elim(Func *f, Stats *s) {
                 replace_phi_pred_label(succ, b->id, pred->id);
             }
         }
-        replace_label_all(f, b->id, succ->id);
+        phi_drop_arm(succ, b->id);
+        replace_label_in_terms(f, b->id, succ->id);
         b->preds = make_list();
         b->phis = make_list();
         b->instrs = make_list();
@@ -4560,7 +4736,7 @@ void ssa_optimize_func(Func *f, int level) {
     bool changed;
     int it = 0;
     do {
-#define RUN_PASS(_p) do { if (!pass_skipped(#_p)) { if (_p(f, &st)) { changed = true; rebuild_preds(f); } dump_pass_ssa(f, #_p); } } while (0)
+#define RUN_PASS(_p) do { if (!pass_skipped(#_p)) { if (_p(f, &st)) { changed = true; rebuild_preds(f); } dump_pass_ssa(f, #_p); ssa_check_func(f, #_p); } } while (0)
         changed = false;
         RUN_PASS(pass_const_fold);
         RUN_PASS(pass_simplify_redundant_ne);

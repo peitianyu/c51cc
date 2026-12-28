@@ -205,21 +205,48 @@ Keil V5.60 (C251.EXE, MODSRC XSMALL OPTIMIZE(9,SIZE) CODE) 实测结果:
 `--o1` 代码 26305B (222.1%) → **23981B (202.5%)**; 典型 long 用例:
 112_long_stress 2093→1478B, 105_long_div 4902 行 asm → 934 行, 113 879→699B(优化前)。
 
-遗留 (下一轮方向, 收益最大):
-- **SSA phi 过时入边**: 常量分支折叠后 phi 残留 self-arm (`phi [v8,b0],[v3,b3]` 而 b3 非前驱);
-  `phi_pred_reachable_via_term` 过于保守 (仅删"前驱块为空/不存在"的 arm) 导致 11_cmp_lt_gt
-  这类用例整链常量无法折叠、留 15 个 spill。尝试按 preds 精确删 arm 会触发后续 CFG pass
-  交互错误 (10/11 结果错), 需连同 pass_phi/块合并一起审。
-- **块布局 fallthrough 最大化** & 空块跳转链消除
-- **spill 模型**: `__spill` 读写仍占约 14% 指令行 (2005/14096)
+### SSA 层优化 (第三轮, 2026-08-18)
+
+根因: 现有 SSA 优化器在 CFG 改写后**不同步维护 phi arm**, 常量分支折叠后残留过时 arm
+(`phi [v8,b0],[v3,b3]` 而 b3 非前驱), 挡住 `phi_simplify_value` 与后续常量折叠;
+死块又被这些 arm 引用而无法清除 (`unreachable_block_elim` 的 `block_referenced_by_any_label`)。
+本轮修复 (全部在 `src/core/ssa_pass.c`):
+
+1. `phi_drop_arm(blk, pred_id)`: CFG 边消失时从 phi 中成对删除 args/labels。
+   在 `pass_const_branch` (死分支 `b→dead_blk`) 与 `clear_dead_subtree` (递归移除 pred) 调用。
+2. `replace_label_in_terms`: 块被合并/消除后**只重定向终止指令 (JMP/BR) 的块标签**;
+   `pass_jmp_only_elim` 不再用 `replace_label_all` 把过时 phi arm 从 `block2` 改名成 `block3`
+   (那会把死边变自环 arm), 改为删 arm + 终止指令改名。
+3. `pass_phi` 可达性 + preds 精确剪枝 (`phi_reach_reset`/`phi_reach_has`): 在 `phi_prune_dead_edges`
+   中要求 arm 前驱块 (a) 是真实前驱 (b) 从 entry 沿 terminator 可达。
+4. **`pass_phi` moved 去重** (33_logical_ops 悬空值根因): `ssa_emit` 把 phi 同时放进 `b->phis`
+   与 `b->instrs`; `pass_phi` 把化简后的非 PHI 指令移到 instrs 头部时又追加一次 →
+   同一指令出现两份, `pass_const_merge` 当成重复 CONST 把自身 NOP 掉, RET 引用悬空。
+5. `count_uses` 不再整条跳过 `STORE @sym`: 该形态可能仍带值操作数 args,
+   跳过会让 `remove_unused_consts` 删掉仍被 store 使用的 CONST (326 处悬空引用告警清零)。
+6. 新增 **SSA 不变量自检** (`C51CC_SSA_CHECK=1`, 挂在 RUN_PASS 后):
+   检查"所有使用值有定义"与"phi arm label ∈ 真实前驱"。当前 suite 使用值悬空=0,
+   仅余 1138 条中间态 stale-arm 告警 (后续 pass 会修复, 不致命, 待继续清理)。
+
+效果:
+- `10_cmp_eq_ne` `ret const 3`, `11_cmp_lt_gt` `ret const 63`, `33_logical_ops` `ret const 22`
+  (整个函数折叠成常量返回, 与 Keil 同级; 原 92/156/180B)
+- 97 个可比用例: 23719B (200.2%) → **21463B (181.2%)** (相对最初 222.1% 累计 -18.4 个百分点)
+- `test/suite` 115/115; `test/execute` 104 → **106/107** (`0085/0086-variadic` 因 SSA 修复恢复通过;
+  仅 `0041-queen` 超周期预算, 与基线一致)
+
+遗留 (下一轮方向):
+- 块布局 fallthrough 最大化 & 空块跳转链消除
+- spill 模型: `__spill` 读写占比仍高 (call 前后 save/restore + 跨块槽)
 - ISR 只保存实际用到的寄存器 (~32B/ISR)
 - 大常量分解 (`INC/DEC WRhi,#H` + 16 位 imm 运算, 如 `a ± 0x12345L`)
+- 1138 条中间态 stale-arm 告警 (pass_const_fold 先于 const_branch 产生) 逐步清理
 
 ## 验收状态 (2026-08-18 修订时实测, gcc 构建 + Linux sim251)
 
 - `test/suite` **115/115 通过** (含 103-115 全部 32 位用例)
-- `test/execute` 本地实测 (Linux c251cc + sim251, 200M cycles): **104/107 通过, 0 编译错误**
-  (第二轮优化后复核结果相同)
+- `test/execute` 本地实测 (Linux c251cc + sim251, 200M cycles): **106/107 通过, 0 编译错误**
+  (SSA 层修复后 0085/0086-variadic 恢复; 仅 0041-queen 超周期, 与基线一致)
   · 剩余 3 项均与基线 (HEAD 编译器) 一致: 0041-queen 超时 (基线同样超 500M cycles),
     0085/0086-variadic ret=3 (变参后端既有缺口)
   · 0025-string (libc 合并) 在修掉 `clearerr(stdin)` 后通过
