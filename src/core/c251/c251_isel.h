@@ -35,6 +35,12 @@ typedef struct ISelContext {
      * 省掉 RET 前的 MOV WR6,WRx */
     Dict* ret_vals;
 
+    /* 跨块值固定寄存器分配 (Pinned*): key = 值名, val = Pinned{wr,start,end,is_phi} */
+    Dict* pinned_wr;
+    int cur_block_index;
+    /* 1 = 接下来的分配/临时选择须保证 partner (w^2) 处不是 pinned 活值 (MUL/DIV 用) */
+    int partner_free;
+
     /* 块 id → Block* 映射（phi 拷贝查找目标块，isel_function 建立） */
     Dict* block_map;
 
