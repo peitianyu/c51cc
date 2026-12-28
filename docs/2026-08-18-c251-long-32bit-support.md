@@ -321,3 +321,34 @@ Keil V5.60 (C251.EXE, MODSRC XSMALL OPTIMIZE(9,SIZE) CODE) 实测结果:
       而中途 unpin 会让已发射的边拷贝 (写 WR) 与后续 (写槽) 不一致 -> 需在 MUL/DIV 的
       WR 分配阶段整体避开 "partner 被 pinned 占用" 的寄存器, 并限制 pin 数量保证空闲对。
 - 该方向是继续逼近 Keil (循环变量常驻寄存器) 的主要剩余空间。
+
+## 第六轮续: pinned 安全版落地 (117.5% -> 111.7%)
+
+- 跨块固定寄存器 pinned 落地并修复:
+  (1) 回边区间: 有回边时 end 保守扩到函数末 (块索引区间 != 循环活跃区间);
+  (2) MUL/DIV partner 覆盖: isel->partner_free 模式让 alloc/temp 分配跳过
+      "partner (w^2) 处是 pinned 活值" 的 WR;
+  (3) 32 位函数: 只允许 WR8 作为 pinned 池 (WR8 不属于可分配 DR 对 {0,4,12}),
+      且 DR 分配/force/回收全部避开含 pinned 的 DR 对;
+  (4) wide 判定从 size>=4 改为 size==4 (数组 size>4 不再被误判);
+  (5) emit_phi_copies: pinned 目标源在寄存器且不在 pinned 目标集合 → 直写 MOV;
+      源 == 目标 WR → no-op; 否则 temp 中转;
+  (6) value_still_used 增加 value_used_by_outgoing_phi (块末边拷贝使用不释放);
+  (7) needs_def_spill 对 instrs 副本中的 PHI 也按 phi-arm 判定。
+- call 保存集裁剪 (encode 层 peephole_call_saves): 本地函数/_?C? 例程的写集
+  clobber 分析 (arg0 目的白名单 + MUL/DIV partner + 递归 LCALL + 返回 A/WR6/DR4),
+  save_live/restore_live 的 PUSH/POP 对仅保留 "被 clobber 或 准备区间会写" 的项。
+- 其它: RET 值优先 WR6; 二元/移位 in-place (src 死复用其 WR); 短算术 peephole
+  (ADD/SUB #1|2|4 -> INC/DEC, CMP #0 -> ORL); 常量 OEFFSET 绝对折叠跨块放开。
+
+实测: 97 可比用例 Keil 11845B, cc-O1 **13234B (111.7%)**;
+全 115 用例 total **21208B**; suite 115/115, execute 106/107。
+
+剩余主要空间:
+- 32 位 (long) 值没有 pinned/DR 固定分配 (113_long_abi 218%, 112 166%):
+  wide 函数只能 pin 1 个 16 位值到 WR8; 若做 32 位固定 DR 分配需保证 DR 对需求
+  峰值 <=2 对 (无 32 位乘除) 时可预约一个 DR 对。
+- 跨块动态索引 OFFSET (index 为 pinned phi) 的 @WRi+sym 折叠尚未支持
+  (OffInfo 需存 index 的 pinned WR)。
+- 寄存器约定层面可压空间已小: ABI (A/WR6/DR4 + ?fn?BYTE) 已对齐 Keil;
+  DR 池 {0,4,12} 排除 DR8 (含 A=R11) 与 WR10 排除是为正确性; call 保存已按 clobber。
