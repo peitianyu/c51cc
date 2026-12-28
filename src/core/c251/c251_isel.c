@@ -1971,6 +1971,44 @@ static Instr *isel_find_def_any(ISelContext *isel, ValueName v) {
 /* 8 位 LOAD 值可仅保留低字节 (不发射 MOVZ/MOVS 扩展):
  * 所有 uses 都是与常量 (8 位可表示范围) 的 EQ/NE 比较, 且都在 def 同块。
  * 对应比较在 emit_cmp 中用 8 位 CMP Rm,#imm8 (3B); 相等判断只依赖 Z 标志。 */
+/* dest 的所有 uses 都是 store 到 1 字节目标 (值位置 k==1) */
+static bool u8_stored_one_byte_only(ISelContext *isel, ValueName dest) {
+    if (dest <= 0 || !isel || !isel->ctx || !isel->ctx->current_func) return false;
+    Func *fn = isel->ctx->current_func;
+    int uses = 0;
+    for (Iter bit = list_iter(fn->blocks); !iter_end(bit);) {
+        Block *b = iter_next(&bit);
+        if (!b) continue;
+        List *lists[2] = { b->phis, b->instrs };
+        for (int li = 0; li < 2; li++) {
+            if (!lists[li]) continue;
+            for (Iter it = list_iter(lists[li]); !iter_end(it);) {
+                Instr *u = iter_next(&it);
+                if (!u || !u->args) continue;
+                for (int k = 0; k < u->args->len; k++) {
+                    if (*(ValueName*)list_get(u->args, k) != dest) continue;
+                    uses++;
+                    if (u->op != IROP_STORE || k != 1) return false;
+                    if (!u->mem_type || u->mem_type->size > 1) return false;
+                }
+            }
+        }
+    }
+    return uses > 0;
+}
+
+/* u8 值 (+|-) 常量 ±1 且结果仅 store 到 1 字节 -> 可走 8 位 INC/DEC Rm 路径 */
+static bool u8_addsub_held8_ok(ISelContext *isel, Instr *u) {
+    if (!u || !u->type || u->type->size > 1) return false;
+    if (u->op != IROP_ADD && u->op != IROP_SUB) return false;
+    int64_t cv = 0; bool have = false;
+    ValueName s2 = src2_of(u);
+    if (s2 >= 0 && isel_ssa_const_value(isel, s2, &cv)) have = true;
+    if (!have && has_imm_label(u)) { cv = u->imm.ival; have = true; }
+    if (!have || (cv != 1 && cv != -1)) return false;
+    return u8_stored_one_byte_only(isel, u->dest);
+}
+
 static bool u8_load_held8(ISelContext *isel, ValueName v, bool *sign_out) {
     if (v <= 0 || !isel || !isel->ctx || !isel->ctx->current_func) return false;
     C251GenContext *ctx = isel->ctx;
@@ -1995,6 +2033,7 @@ static bool u8_load_held8(ISelContext *isel, ValueName v, bool *sign_out) {
     }
     if (!defb) return false;
     int uses = 0;
+    bool addsub_used = false;
     for (Iter bit = list_iter(fn->blocks); !iter_end(bit);) {
         Block *b = iter_next(&bit);
         if (!b) continue;
@@ -2008,7 +2047,15 @@ static bool u8_load_held8(ISelContext *isel, ValueName v, bool *sign_out) {
                     if (*(ValueName*)list_get(u->args, k) != v) continue;
                     uses++;
                     if (b != defb) return false;
-                    if (k != 0 || (u->op != IROP_EQ && u->op != IROP_NE)) return false;
+                    if (k != 0) return false;
+                    if (u->op == IROP_ADD || u->op == IROP_SUB) {
+                        if (uses != 1) return false;      /* 必须唯一 use */
+                        if (!u8_addsub_held8_ok(isel, u)) return false;
+                        addsub_used = true;
+                        continue;
+                    }
+                    if (addsub_used) return false;
+                    if (u->op != IROP_EQ && u->op != IROP_NE) return false;
                     int64_t cv = 0; bool have = false;
                     ValueName s2 = src2_of(u);
                     if (s2 >= 0 && isel_ssa_const_value(isel, s2, &cv)) have = true;
@@ -2639,6 +2686,25 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             if (ins->op == IROP_MUL) { emit_mul32(isel, ins, s1, s2); break; }
             emit_dr_binop(isel, opm, ins, s1, s2);
             break;
+        }
+        /* u8 值 + 常量 ±1 且结果仅存 1 字节: 8 位 INC/DEC Rm (免 MOVZ/复制) */
+        if (ins->op != IROP_MUL && ins->type && ins->type->size <= 1
+            && s1 > 0 && u8_addsub_held8_ok(isel, ins)) {
+            int64_t cv = 0; bool have = false;
+            if (s2 >= 0 && isel_ssa_const_value(isel, s2, &cv)) have = true;
+            if (!have && has_imm_label(ins)) { cv = ins->imm.ival; have = true; }
+            int r = isel_value_reg(ctx, s1);
+            if (have && (cv == 1 || cv == -1) && r >= 0
+                && !is_global_live(isel->global_live, s1)
+                && !value_still_used(isel, s1, isel->block_instr_pos + 1)) {
+                bool dec = (ins->op == IROP_ADD) ? (cv == -1) : (cv == 1);
+                char rb[8]; snprintf(rb, sizeof(rb), "R%d", r + 1);
+                isel_emit(isel, dec ? "DEC" : "INC", rb, "#1");
+                isel->reg_val[r / 2] = ins->dest;
+                int *slot = malloc(sizeof(int)); *slot = r;
+                dict_put(ctx->value_to_reg, c251_key(ins->dest), slot);
+                break;
+            }
         }
         int wr = (ins->op != IROP_MUL) ? isel_alloc_wr_inplace(isel, ins->dest, s1) : -1;
         if (wr < 0) {
@@ -5051,9 +5117,12 @@ static bool isr_op_writes_dest(const char *op) {
 
 /* 该 asm op 是否破坏 PSW(CY/OV/AC)/PSW1(N/Z) */
 static bool isr_op_writes_flags(const char *op) {
+    /* psW(CY/OV)+PSW1(N/Z) 写入者: 算术/比较/移位 + sim251 的 INC/DEC(8/16 位
+     * logic*_flags 设 Z/N) 与 MOVZ/MOVS/ANL/ORL/XRL(逻辑标志) */
     static const char *const fw[] = {
         "CMP", "ADD", "ADDC", "SUB", "SUBB", "MUL", "DIV",
-        "SRL", "SLL", "SRA", "RLC", "RRC", NULL
+        "SRL", "SLL", "SRA", "RLC", "RRC",
+        "INC", "DEC", "ANL", "ORL", "XRL", NULL
     };
     for (int i = 0; fw[i]; i++) if (!strcmp(op, fw[i])) return true;
     return false;

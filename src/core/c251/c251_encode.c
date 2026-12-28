@@ -1152,6 +1152,12 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
             emit2(st, opc, (unsigned char)(((r1 / 2) << 4) | (1 << 2) | ss));
             return 0;
         }
+        if (r1 >= 0 && !w1) {
+            /* 8 位: INC/DEC Rm,#1 = 0x0B/0x1B (m<<4)|0 (sim inc_dec_short sel=0) */
+            if (immv != 1) return -1;
+            emit2(st, opc, (unsigned char)((r1 << 4) | 0));
+            return 0;
+        }
         if (is_dec && a1 && !strcmp(a1, "A")) { emit1(st, 0x14); return 0; }
         return -1;
     }
