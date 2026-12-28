@@ -101,9 +101,35 @@ static bool is_global_live(Dict *gl, ValueName v) {
 }
 
 /* 值 v 在位置 pos（含）之后是否仍被使用 */
+/* v 是否被某个出边 phi 使用 (phi 的 arm label == 当前块): 边拷贝在块末执行,
+ * 块内任何位置都不能释放该值 (否则边拷贝只能从槽读) */
+static bool value_used_by_outgoing_phi(ISelContext* isel, ValueName v) {
+    if (!isel || !isel->ctx || !isel->ctx->current_func) return false;
+    Func *fn = isel->ctx->current_func;
+    if (!fn->blocks) return false;
+    char plbl[32]; snprintf(plbl, sizeof(plbl), "block%d", isel->current_block_id);
+    for (Iter bit = list_iter(fn->blocks); !iter_end(bit);) {
+        Block *b = iter_next(&bit);
+        if (!b || !b->phis) continue;
+        for (Iter pit = list_iter(b->phis); !iter_end(pit);) {
+            Instr *ph = iter_next(&pit);
+            if (!ph || ph->op != IROP_PHI || !ph->args || !ph->labels) continue;
+            int na = ph->args->len, nl = ph->labels->len;
+            for (int k = 0; k < na && k < nl; k++) {
+                ValueName av = *(ValueName*)list_get(ph->args, k);
+                if (av != v) continue;
+                const char *l = (const char*)list_get(ph->labels, k);
+                if (l && strcmp(l, plbl) == 0) return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool value_still_used(ISelContext* isel, ValueName v, int pos) {
     if (v < 0) return false;
     if (is_global_live(isel->global_live, v)) return true;
+    if (value_used_by_outgoing_phi(isel, v)) return true;
     for (int i = pos; i < isel->block_instr_count; i++) {
         Instr *ins = isel->block_instrs[i];
         if (!ins || !ins->args) continue;
@@ -444,7 +470,7 @@ static bool needs_def_spill(ISelContext* isel, ValueName v) {
                 for (int k = 0; k < ins->args->len; k++) {
                     ValueName av = *(ValueName*)list_get(ins->args, k);
                     if (av != v) continue;
-                    bool is_phi_arm = (li == 1 && ins->op == IROP_PHI && ins->labels && k < (int)list_len(ins->labels));
+                    bool is_phi_arm = (ins->op == IROP_PHI && ins->labels && k < (int)list_len(ins->labels));
                     if (is_phi_arm) {
                         const char *lbl = (const char*)list_get(ins->labels, k);
                         if (lbl && strcmp(lbl, plbl) == 0) continue; /* 本块出边的边拷贝: 读寄存器 */
@@ -1580,6 +1606,7 @@ static void emit_phi_copies(ISelContext* isel, int succ_id) {
             if (pn) {
                 c->pin_wr = pn->wr;
                 c->is32 = 0;
+                c->lo = isel_value_reg(ctx, src);   /* 源寄存器 (可能 -1) */
                 if (nused < 128) used_wr[nused++] = pn->wr;
                 ncopies++;
                 continue;
@@ -1597,6 +1624,24 @@ static void emit_phi_copies(ISelContext* isel, int succ_id) {
             if (nused < 128) used_wr[nused++] = r;
         }
         ncopies++;
+    }
+    /* pinned 目标直写判定: 源在寄存器 r 且 r 不是任何 pinned 目标 WR → 直接 MOV
+     * (免 temp; 否则寄存器紧张时 temp 分配会强制溢出源值到槽再读回) */
+    {
+        int ptgt[64]; int npt = 0;
+        for (int i = 0; i < ncopies; i++)
+            if (copies[i].pin_wr >= 0 && npt < 64) ptgt[npt++] = copies[i].pin_wr;
+        for (int i = 0; i < ncopies; i++) {
+            PhiCopy *c = &copies[i];
+            if (c->pin_wr < 0) continue;
+            int r = c->lo;
+            if (r < 0) continue;
+            bool conflict = false;
+            for (int k = 0; k < npt; k++) if (ptgt[k] == r) { conflict = true; break; }
+            if (conflict) continue;
+            c->direct = 2;
+            if (nused < 128) used_wr[nused++] = r;
+        }
     }
     /* 阶段 2: 非直接源装入临时 WR */
     for (int i = 0; i < ncopies; i++) {
@@ -1620,6 +1665,15 @@ static void emit_phi_copies(ISelContext* isel, int succ_id) {
     for (int i = 0; i < ncopies; i++) {
         PhiCopy *c = &copies[i];
         if (c->pin_wr >= 0) {
+            if (c->direct == 2) {
+                if (c->lo >= 0 && c->lo != c->pin_wr) {
+                    char pb[16], sb[16];
+                    wr_name(pb, sizeof(pb), c->pin_wr);
+                    wr_name(sb, sizeof(sb), c->lo);
+                    isel_emit(isel, "MOV", pb, sb);
+                }
+                continue;
+            }
             if (c->tmp_lo >= 0 && c->tmp_lo != c->pin_wr) {
                 char pb[16], tb[16];
                 wr_name(pb, sizeof(pb), c->pin_wr);
@@ -4889,7 +4943,7 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
     if (nb <= 1) return;
     int maxbid = 0, maxv = 0;
     bool has_wide_or_call = false;
-    for (int i = 0; i < nb && !has_wide_or_call; i++) {
+    for (int i = 0; i < nb; i++) {
         Block *b = (Block*)list_get(func->blocks, i);
         if (!b) continue;
         if ((int)b->id > maxbid) maxbid = (int)b->id;
@@ -4898,11 +4952,11 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
             Instr *ii = iter_next(&it);
             if (!ii) continue;
             if (ii->dest > maxv) maxv = ii->dest;
-            /* 32 位值在函数中: phi pin 保守禁用 (DR 交互); 非 phi pin 已加 DR 保护 */
-            if (ii->type && ii->type->size >= 4) { has_wide_or_call = true; break; }
-            if (ii->mem_type && ii->mem_type->size >= 4) { has_wide_or_call = true; break; }
+            if (ii->type && ii->type->size >= 4) has_wide_or_call = true;
+            if (ii->mem_type && ii->mem_type->size >= 4) has_wide_or_call = true;
         }
     }
+    (void)has_wide_or_call;
     if (maxv <= 0) return;
     int *bid2idx = malloc(sizeof(int) * (maxbid + 1));
     for (int i = 0; i <= maxbid; i++) bid2idx[i] = -1;
@@ -4980,7 +5034,7 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
             cands[nc].v = d->dest; cands[nc].s = s; cands[nc].e = e; cands[nc].is_phi = 0; nc++;
         }
     }
-    for (int i = 0; i < nb && nc < 128 && !has_wide_or_call; i++) {
+    for (int i = 0; i < nb && nc < 128; i++) {
         Block *b = (Block*)list_get(func->blocks, i);
         if (!b || !b->phis) continue;
         for (Iter it = list_iter(b->phis); !iter_end(it);) {
@@ -5000,15 +5054,21 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
         while (j >= 0 && cands[j].s > t.s) { cands[j + 1] = cands[j]; j--; }
         cands[j + 1] = t;
     }
-    static const int wrpool[7] = { 0, 2, 4, 6, 8, 12, 14 };
+    /* WR 池: 含 32 位值的函数只用 WR8 (不属于任何可分配 DR 对 {0,4,12} 的成员,
+     * 不会导致 DR 对耗尽/force spill pinned); 纯 16 位函数用 7 个 WR (排除 WR10 含 A) */
+    static const int wrpool_16[7] = { 0, 2, 4, 6, 8, 12, 14 };
+    static const int wrpool_wide[1] = { 8 };
+    const int *wrpool = has_wide_or_call ? wrpool_wide : wrpool_16;
+    int npool = has_wide_or_call ? 1 : 7;
     int wr_end[7];
     for (int k = 0; k < 7; k++) wr_end[k] = -1;
     int pin_end_global = has_backedge ? nb - 1 : -1;
     const char *plim = getenv("C51CC_PIN_MAX");
     int pin_max = plim ? atoi(plim) : 4;
+    if (has_wide_or_call) pin_max = 1;
     int pin_count = 0;
     for (int i = 0; i < nc && pin_count < pin_max; i++) {
-        for (int k = 0; k < 7; k++) {
+        for (int k = 0; k < npool; k++) {
             if (wr_end[k] < cands[i].s || pin_end_global >= 0) {
                 if (pin_end_global >= 0 && wr_end[k] >= 0) continue;
                 Pinned *pn = malloc(sizeof(Pinned));
@@ -5017,6 +5077,7 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
                 dict_put(isel->pinned_wr, c251_key(cands[i].v), pn);
                 wr_end[k] = cands[i].e;
                 pin_count++;
+                if (getenv("C251_DBG_PIN")) fprintf(stderr, "[pin] v%d -> WR%d [%d,%d] phi=%d%c", cands[i].v, pn->wr, pn->start, pn->end, pn->is_phi, 10);
                 break;
             }
         }
