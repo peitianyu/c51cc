@@ -242,6 +242,29 @@ got_wr:
     return w;
 }
 
+/* 就地分配: 若 dest 未分配, src 在寄存器 r 且 src 在本指令后不再使用
+ * (非跨块活值且块内 pos+1 起无 use) → 把 dest 绑定到同一 WR (省 MOV WR,WR)。
+ * 返回 WR 或 -1 (调用方回退 isel_alloc_wr)。 */
+static int isel_alloc_wr_inplace(ISelContext* isel, ValueName dest, ValueName src) {
+    if (!isel || dest <= 0 || src <= 0) return -1;
+    C251GenContext *ctx = isel->ctx;
+    char *dk = c251_key(dest);
+    int *ex = (int*)dict_get(ctx->value_to_reg, dk);
+    if (ex) { int w = *ex; free(dk); return w; }
+    free(dk);
+    int r = isel_value_reg(ctx, src);
+    if (r < 0) return -1;
+    if (is_global_live(isel->global_live, src)) return -1;
+    if (value_still_used(isel, src, isel->block_instr_pos + 1)) return -1;
+    if (isel->reg_val[r / 2] != src) return -1;
+    /* 保留 src 的 value_to_reg 绑定 (允许本指令的 load_value_to_wr(src, w=r)
+     * 走 "r == w 跳过" 不发射 MOV); reg_val 改指 dest 供分配/释放管理。 */
+    isel->reg_val[r / 2] = dest;
+    int *slot = malloc(sizeof(int)); *slot = r;
+    dict_put(ctx->value_to_reg, c251_key(dest), slot);
+    return r;
+}
+
 /* WR w 覆盖的字节 (w, w+1) 是否命中 abi_bytes 中任一字节（大端 16 位布局: w=高字节） */
 static int wr_conflicts_abi(int w, const int *bytes, int n) {
     for (int j = 0; j < n; j++)
@@ -2362,7 +2385,8 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             emit_dr_binop(isel, opm, ins, s1, s2);
             break;
         }
-        int wr = isel_alloc_wr(isel, ins->dest);
+        int wr = (ins->op != IROP_MUL) ? isel_alloc_wr_inplace(isel, ins->dest, s1) : -1;
+        if (wr < 0) wr = isel_alloc_wr(isel, ins->dest);
         if (wr >= 0) {
             char wbuf[16]; wr_name(wbuf, sizeof(wbuf), wr);
             if (ins->op == IROP_MUL) spill_partner_if_live(isel, wr);
@@ -2393,7 +2417,8 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             emit_dr_binop(isel, opm, ins, s1, s2);
             break;
         }
-        int wr = isel_alloc_wr(isel, ins->dest);
+        int wr = isel_alloc_wr_inplace(isel, ins->dest, s1);
+        if (wr < 0) wr = isel_alloc_wr(isel, ins->dest);
         if (wr >= 0) {
             char wbuf[16]; wr_name(wbuf, sizeof(wbuf), wr);
             load_value_to_wr(isel, s1, wr);
@@ -2613,7 +2638,8 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             }
             break;
         }
-        int wr = isel_alloc_wr(isel, ins->dest);
+        int wr = isel_alloc_wr_inplace(isel, ins->dest, s1);
+        if (wr < 0) wr = isel_alloc_wr(isel, ins->dest);
         int w = wr >= 0 ? wr : isel_temp_wr(isel, -1, -1);
         char wbuf[16]; wr_name(wbuf, sizeof(wbuf), w);
         load_value_to_wr(isel, s1, w);
