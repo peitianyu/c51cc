@@ -33,6 +33,11 @@ typedef struct C251GenContext {
 /* 值名 → dict key（公共，跨文件共享；返回 strdup，dict_free/remove 负责释放） */
 char* c251_key(int n);
 
+/* 后端致命诊断：isel/encode 遇到无法降级的形态必须调 c251_error（而不是只
+ * fprintf）——main 依据计数返回非零，禁止"打印告警 + 退出码 0"的静默错码。 */
+extern int c251_backend_errors;
+void c251_error(const char* fmt, ...);
+
 /* 溢出槽管理：为值分配/查询 EDATA 临时槽（u8/u16 每槽 2 字节, long 4 字节,
  * 符号 __spill_N）。返回符号名（strdup，ctx 持有）；已分配过则复用 */
 char* c251_alloc_spill(C251GenContext* ctx, ValueName val);

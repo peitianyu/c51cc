@@ -35,6 +35,7 @@ typedef struct ISelContext {
     int param_used[16];     /* 字节寄存器占用位图 (0-15) */
     int param_u8i;          /* u8 候选序列游标 {11,7,6,5,4} */
     int param_u16i;         /* u16 候选序列游标 {6,4,2,0} */
+    int param_u32i;         /* u32 候选序列游标 {DR4, DR0} (设计 ABI, 未做 Keil golden 核对) */
     /* 参数 ABI 预计算表（isel_function 建立；PARAM 查表消费，避免重复分配） */
     int param_abi_reg[16];  /* 参数 i → ABI 寄存器 (u8: 字节号 / u16: WR 索引), -2 宽度不支持, -1 不足 */
     int param_abi_sz[16];   /* 参数 i → 宽度 (1/2) */

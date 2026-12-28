@@ -1,4 +1,5 @@
 #include "c251_encode.h"
+#include "c251_gen.h"
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
@@ -232,7 +233,7 @@ static unsigned symbol_addr(EncodeState *st, const char *name) {
     }
     Symbol *s = c251_find_symbol(st->obj, symname);
     if (!s || s->section < 0) {
-        fprintf(stderr, "c251_encode: unknown symbol: %s\n", name);
+        c251_error("c251_encode: unknown symbol: %s\n", name);
         return 0;
     }
     if (getenv("C251_DEBUG_SYM")) {
@@ -486,7 +487,14 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
                 if (a2 && *a2 != '#' && *end == '\0' && dir >= 0x80 && dir <= 0xFF) { emit2(st, 0xE5, (unsigned char)(dir & 0xFF)); return 0; }
             }
             int r2 = parse_reg(a2, &w2);
-            if (r2 >= 0 && !w2) { emit2(st, 0xE8 + (unsigned char)r2, 0x00); return 0; }  /* MOV A,Rn (0xE8+n) — R8-R15: 必须加法非 OR */
+            if (r2 >= 0 && !w2) {
+                /* MOV A,Rn: 0xE8+n 只覆盖 R0-R7 (1 字节)。R8-R15 时 0xE8+n 会
+                 * 溢出到 0xF0+ (0xF4=CPL A!) → 必须走通用 MOV Rm,Rn (0x7C)。
+                 * (32 位 DIV/MOD 符号测试 MOV A,R12 读错累加器根因。) */
+                if (r2 <= 7) emit1(st, (unsigned char)(0xE8 + r2));
+                else emit2(st, 0x7C, (unsigned char)((11 << 4) | r2));
+                return 0;
+            }
             if (is_symbol_arg(a2)) {
                 /* MOV A,dir16 (EDATA 符号): 7E B3 hi lo (32 位 divmod 符号字节读) */
                 unsigned addr = symbol_addr(st, a2);
@@ -501,9 +509,13 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
                 char *end; long dir = strtol(a1, &end, 16);
                 if (a1 && *a1 != '#' && *end == '\0' && dir >= 0x80 && dir <= 0xFF) { emit2(st, 0xF5, (unsigned char)(dir & 0xFF)); return 0; }
             }
-            { /* MOV Rn,A (0xF8+n) — R8-R15: 必须加法非 OR */
+            { /* MOV Rn,A: 0xF8+n 只覆盖 R0-R7；R8-R15 走 MOV Rm,Rn (0x7C) */
                 int r1 = parse_reg(a1, &w1);
-                if (r1 >= 0 && !w1) { emit2(st, 0xF8 + (unsigned char)r1, 0x00); return 0; }
+                if (r1 >= 0 && !w1) {
+                    if (r1 <= 7) emit1(st, (unsigned char)(0xF8 + r1));
+                    else emit2(st, 0x7C, (unsigned char)((r1 << 4) | 11));
+                    return 0;
+                }
             }
         }
         /* @DRk 间接目标 (far 指针写): MOV @DRk,Rm = 7A (k/4)B (m)0;
@@ -913,7 +925,7 @@ static void resolve_fixups(EncodeState *st) {
         RelFixup *fx = iter_next(&it);
         int lp = 0;
         if (!label_pos_before(st, fx->label, fx->offset, &lp)) {
-            fprintf(stderr, "c251_encode: unknown jump label: %s\n", fx->label);
+            c251_error("c251_encode: unknown jump label: %s\n", fx->label);
             continue;
         }
         int rel = lp - (fx->offset + 2);
@@ -939,7 +951,7 @@ static void resolve_abs_label_fixups(EncodeState *st) {
         AbsFixup *fx = iter_next(&it);
         int lp = 0;
         if (!label_pos_before(st, fx->symbol, fx->offset, &lp)) {
-            fprintf(stderr, "c251_encode: unknown abs label target: %s\n", fx->symbol);
+            c251_error("c251_encode: unknown abs label target: %s\n", fx->symbol);
             continue;
         }
         unsigned addr = (unsigned)lp;
@@ -955,7 +967,7 @@ static void resolve_abs_fixups(EncodeState *st) {
         AbsFixup *fx = iter_next(&it);
         Symbol *s = c251_find_symbol(st->obj, fx->symbol);
         if (!s || s->section < 0) {
-            fprintf(stderr, "c251_encode: unknown abs target: %s\n", fx->symbol);
+            c251_error("c251_encode: unknown abs target: %s\n", fx->symbol);
             continue;
         }
         unsigned addr = (unsigned)s->value;
@@ -997,7 +1009,7 @@ void c251_encode(C251GenContext* ctx, ObjFile* obj) {
             for (Iter ait = list_iter(sec->asminstrs); !iter_end(ait);) {
                 AsmInstr *ai = iter_next(&ait);
                 if (encode_instr(&st, ai) < 0) {
-                    fprintf(stderr, "c251_encode: unsupported instruction: %s", ai->op ? ai->op : "?");
+                    c251_error("c251_encode: unsupported instruction: %s", ai->op ? ai->op : "?");
                     if (ai->args) {
                         fprintf(stderr, " (");
                         int _k = 0;

@@ -1138,6 +1138,13 @@ static IrOp ast_to_irop(int ast_op) {
     }
 }
 
+/* 比较运算 token（结果是 0/1，C 语义类型 = int） */
+static bool ast_is_compare_op(int t)
+{
+    return t == PUNCT_EQ || t == PUNCT_NE || t == PUNCT_LE ||
+           t == PUNCT_GE || t == '<' || t == '>';
+}
+
 static inline IrOp compound_assign_to_irop(int ast_op)
 {
     switch (ast_op) {
@@ -1374,11 +1381,15 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
         Ctype *rtype = ast->ctype;
         Ctype *lt = ast->left ? ast->left->ctype : NULL;
         Ctype *rt = ast->right ? ast->right->ctype : NULL;
-        /* Type narrowing: only apply for bitwise/shift/compare ops where operand types
+        /* Type narrowing: only apply for bitwise/shift ops where operand types
          * don't overflow. For arithmetic ops (+,-,*,/,%), keep ast->ctype (int promotion). */
         bool is_arith = (ast->type == '+' || ast->type == '-' ||
                          ast->type == '*' || ast->type == '/' || ast->type == '%');
-        if (!is_arith) {
+        if (ast_is_compare_op(ast->type)) {
+            /* C 语义: 比较结果恒为 int (0/1)。曾用操作数类型 (long 比较 → long 结果),
+             * 32 位化后下游按 32 位 DR 值消费只写了 16 位的布尔结果 (106_long_cmp 根因)。 */
+            rtype = ctype_int;
+        } else if (!is_arith) {
             if (lt && rt && lt->type == rt->type) {
                 rtype = lt;
             } else if (lt && ast->right && ast->right->type == AST_LITERAL) {

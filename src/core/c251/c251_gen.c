@@ -1,9 +1,21 @@
 #include "c251_gen.h"
 #include "c251_isel.h"
 #include "c251_encode.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+int c251_backend_errors = 0;
+
+void c251_error(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "error: ");
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    c251_backend_errors++;
+}
 
 C251GenContext* c251_ctx_new(void) {
     C251GenContext* ctx = calloc(1, sizeof(C251GenContext));

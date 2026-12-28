@@ -429,6 +429,16 @@ int main(int argc, char **argv) {
     /* 输出 */
     if (opt_asm) BACKEND_WRITE_ASM(asm_fp, out);
     if (opt_hex) BACKEND_WRITE_HEX(hex_fp, out);
+#ifdef C251CC_BUILD
+    /* 后端致命诊断（isel/encode 无法降级的形态）→ 非零退出，禁止静默错码 */
+    if (c251_backend_errors > 0) {
+        fprintf(stderr, "error: %d backend diagnostic(s); code generation incomplete\n",
+                c251_backend_errors);
+        if (asm_fp != stdout && asm_path) remove(asm_path);
+        if (hex_fp != stdout && hex_fp != asm_fp && hex_path) remove(hex_path);
+        goto fail_cleanup;
+    }
+#endif
 
     if (out) obj_free(out);
     if (asm_fp != stdout) fclose(asm_fp);

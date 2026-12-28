@@ -4526,8 +4526,36 @@ static void dump_pass_ssa(Func *f, const char *name) {
     }
 }
 
+/* phi 结果类型推断: ssa_read_recursive 建立的 PHI 不带类型 (phi->type == NULL),
+ * 后端 value_size_of 会默认 16 位 → long phi 被按 16 位拷贝/比较 (113_long_abi 根因)。
+ * 从操作数 def 的类型推断 (迭代到不动点; 自引用操作数跳过)。 */
+static void ssa_infer_phi_types(Func *f) {
+    if (!f || !f->blocks) return;
+    bool changed = true;
+    int guard = 0;
+    while (changed && guard++ < 16) {
+        changed = false;
+        for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+            Block *b = iter_next(&it);
+            if (!b || !b->phis) continue;
+            for (Iter pit = list_iter(b->phis); !iter_end(pit);) {
+                Instr *p = iter_next(&pit);
+                if (!p || p->op != IROP_PHI || p->type || !p->args) continue;
+                for (int k = 0; k < p->args->len; k++) {
+                    ValueName v = *(ValueName*)list_get(p->args, k);
+                    if (v <= 0 || v == p->dest) continue;
+                    Instr *d = find_def_instr(f, v);
+                    if (d && d->type) { p->type = d->type; changed = true; break; }
+                }
+            }
+        }
+    }
+}
+
 void ssa_optimize_func(Func *f, int level) {
-    if (!f || level == OPT_O0) return;
+    if (!f) return;
+    ssa_infer_phi_types(f);
+    if (level == OPT_O0) return;
     Stats st = {0};
     bool changed;
     int it = 0;
