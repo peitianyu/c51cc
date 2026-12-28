@@ -4656,6 +4656,237 @@ static bool ensure_block_targets_exist(Func *f) {
 }
 
 /*---------- 统一迭代框架 ----------*/
+/* v 的使用是否仅出现在 phi 指令的 args 中 (const 0 值只被 phi 消费 → 可随块清空) */
+static bool used_only_by_phi(Func *f, ValueName v) {
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *b = iter_next(&it);
+        if (!b) continue;
+        List *lists[2] = {b->phis, b->instrs};
+        for (int li = 0; li < 2; li++) {
+            if (!lists[li]) continue;
+            for (Iter jt = list_iter(lists[li]); !iter_end(jt);) {
+                Instr *i = iter_next(&jt);
+                if (!i || i->op == IROP_PHI || !i->args) continue;
+                for (int k = 0; k < i->args->len; ++k)
+                    if (*(ValueName *)list_get(i->args, k) == v) return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* 块内除 NOP 外的最后一条指令 */
+static Instr *last_non_nop_instr(Block *b) {
+    if (!b || !b->instrs) return NULL;
+    for (int i = b->instrs->len - 1; i >= 0; i--) {
+        Instr *in = (Instr*)list_get(b->instrs, i);
+        if (in && in->op != IROP_NOP) return in;
+    }
+    return NULL;
+}
+
+/* ---- pass_bool_phi_branch_fold: 短路 &&/|| 的 phi-br 折叠 ----
+ * 模式 (短路求值典型形态):
+ *   P:  br c, Z, V          (Z/V 均为 P 的单前驱)
+ *   Z:  v0 = const 0; jmp M (或 Z 只有 jmp M)
+ *   V:  ... vt = <bool 值>; jmp M
+ *   M:  p = phi [v0/Z, vt/V]; (可选 z = zext p); br p(or z), T2, F2
+ * 变换:
+ *   P:  br c, (Z 臂改指 F2), V
+ *   V:  ...; br vt, T2, F2
+ *   Z/M: 清空 (死块)
+ * 语义: c? vt : 0 的非零判定 == (c && vt) → c 假直接 F2，c 真再看 vt。 */
+static bool pass_bool_phi_branch_fold(Func *f, Stats *s) {
+    if (!f || !f->blocks) return false;
+    rebuild_preds(f);
+    bool changed = false;
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *M = iter_next(&it);
+        if (!M || !M->phis || M->phis->len != 1 || !M->instrs) continue;
+        Instr *phi = (Instr*)list_get(M->phis, 0);
+        if (!phi || phi->op != IROP_PHI || !phi->args || !phi->labels) continue;
+        if (phi->args->len != 2 || phi->labels->len != 2) continue;
+        ValueName p = phi->dest;
+        Instr *term = last_non_nop_instr(M);
+        if (!term || term->op != IROP_BR || !term->args || term->args->len < 1
+            || !term->labels || term->labels->len < 2) continue;
+        Instr *zt = NULL;
+        bool m_ok = true;
+        for (int i = 0; i < M->instrs->len; i++) {
+            Instr *in = (Instr*)list_get(M->instrs, i);
+            if (!in || in->op == IROP_NOP || in->op == IROP_PHI) continue;
+            if (in == term) break;
+            if (!zt && in->op == IROP_ZEXT && in->args && in->args->len == 1
+                && get_arg(in, 0) == p) { zt = in; continue; }
+            m_ok = false; break;
+        }
+        if (!m_ok) continue;
+        ValueName brcond = get_arg(term, 0);
+        if (zt) {
+            if (brcond != zt->dest) continue;
+            if (count_uses(f, p) != 1 || count_uses(f, zt->dest) != 1) continue;
+        } else {
+            if (brcond != p) continue;
+            if (count_uses(f, p) != 1) continue;
+        }
+        ValueName v0 = get_arg(phi, 0), v1 = get_arg(phi, 1);
+        int64_t c0 = 0, c1 = 0;
+        bool isconst0 = get_const_value(f, v0, &c0);
+        bool isconst1 = get_const_value(f, v1, &c1);
+        bool isc0 = isconst0 && (c0 == 0 || c0 == 1);
+        bool isc1 = isconst1 && (c1 == 0 || c1 == 1);
+        if (isc0 == isc1) continue;               /* 恰好一个臂是 const 0/1 */
+        int zero_arm = isc0 ? 0 : 1, v_arm = isc0 ? 1 : 0;
+        int const_val = isc0 ? (int)c0 : (int)c1;
+        ValueName vt = (v_arm == 0) ? v0 : v1;
+        if (v_arm == 0 ? isconst0 : isconst1) continue;   /* v_t 不能是常量 */
+        int z_id = -1, v_id = -1;
+        if (sscanf((char*)list_get(phi->labels, zero_arm), "block%d", &z_id) != 1) continue;
+        if (sscanf((char*)list_get(phi->labels, v_arm), "block%d", &v_id) != 1) continue;
+        if (z_id < 0 || v_id < 0 || z_id == v_id) continue;
+        Block *Z = find_block_by_id(f, z_id), *V = find_block_by_id(f, v_id);
+        if (!Z || !V) continue;
+        Instr *tz = last_non_nop_instr(Z), *tv = last_non_nop_instr(V);
+        if (!tz || tz->op != IROP_JMP || !tz->labels || tz->labels->len < 1) continue;
+        if (!tv || tv->op != IROP_JMP || !tv->labels || tv->labels->len < 1) continue;
+        int tz_t = -1, tv_t = -1;
+        if (sscanf((char*)list_get(tz->labels, 0), "block%d", &tz_t) != 1) continue;
+        if (sscanf((char*)list_get(tv->labels, 0), "block%d", &tv_t) != 1) continue;
+        if (tz_t != (int)M->id || tv_t != (int)M->id) continue;
+        /* Z 仅 const 0 (可选) + jmp */
+        bool z_ok = true;
+        for (int i = 0; i < Z->instrs->len; i++) {
+            Instr *in = (Instr*)list_get(Z->instrs, i);
+            if (!in || in->op == IROP_NOP || in == tz) continue;
+            if (in->op == IROP_CONST) {
+                int64_t zc = 0;
+                if (get_const_value(f, in->dest, &zc) && (zc == 0 || zc == 1)
+                    && used_only_by_phi(f, in->dest)) continue;
+            }
+            z_ok = false; break;
+        }
+        if (!z_ok) continue;
+        /* vt 必须在 V 内定义 */
+        bool vt_in_v = false;
+        for (int i = 0; i < V->instrs->len; i++) {
+            Instr *in = (Instr*)list_get(V->instrs, i);
+            if (in && in->dest == vt) { vt_in_v = true; break; }
+        }
+        if (!vt_in_v) continue;
+        /* Z、V 唯一前驱且为同一 BR 块 P */
+        if (!Z->preds || Z->preds->len != 1 || !V->preds || V->preds->len != 1) continue;
+        Block *Pz = (Block*)list_get(Z->preds, 0);
+        Block *Pv = (Block*)list_get(V->preds, 0);
+        if (!Pz || Pz != Pv) continue;
+        Block *P = Pz;
+        Instr *pt = last_non_nop_instr(P);
+        if (!pt || pt->op != IROP_BR || !pt->labels || pt->labels->len < 2) continue;
+        int p0 = -1, p1 = -1;
+        if (sscanf((char*)list_get(pt->labels, 0), "block%d", &p0) != 1) continue;
+        if (sscanf((char*)list_get(pt->labels, 1), "block%d", &p1) != 1) continue;
+        int z_arm = (p0 == z_id) ? 0 : ((p1 == z_id) ? 1 : -1);
+        int v_arm_p = (p0 == v_id) ? 0 : ((p1 == v_id) ? 1 : -1);
+        if (z_arm < 0 || v_arm_p < 0 || z_arm == v_arm_p) continue;
+        int t2 = -1, f2 = -1;
+        if (sscanf((char*)list_get(term->labels, 0), "block%d", &t2) != 1) continue;
+        if (sscanf((char*)list_get(term->labels, 1), "block%d", &f2) != 1) continue;
+        if (t2 < 0 || f2 < 0 || t2 == f2) continue;
+        if (t2 == (int)M->id || f2 == (int)M->id) continue;
+        if (t2 == z_id || f2 == z_id || t2 == v_id || f2 == v_id) continue;
+        if (t2 == (int)P->id || f2 == (int)P->id) continue;
+
+        /* 1) P 指向 const 臂的一臂改指 (const==0 → F2; const==1 → T2) */
+        char f2b[32]; snprintf(f2b, sizeof(f2b), "block%d", f2);
+        char c2b[32]; snprintf(c2b, sizeof(c2b), "block%d", const_val ? t2 : f2);
+        char *nlp = pass_alloc(strlen(c2b) + 1); strcpy(nlp, c2b);
+        list_set(pt->labels, z_arm, nlp);
+        /* 2) V 的 terminator: jmp M → br vt, T2, F2 */
+        char t2b[32]; snprintf(t2b, sizeof(t2b), "block%d", t2);
+        char *l0 = pass_alloc(strlen(t2b) + 1); strcpy(l0, t2b);
+        char *l1 = pass_alloc(strlen(f2b) + 1); strcpy(l1, f2b);
+        ValueName *pa = pass_alloc(sizeof(ValueName)); *pa = vt;
+        tv->op = IROP_BR;
+        tv->args = make_list(); list_push(tv->args, pa);
+        tv->labels = make_list(); list_push(tv->labels, l0); list_push(tv->labels, l1);
+        /* 3) 清空 M 与 Z */
+        list_clear_shallow(M->instrs); M->instrs = make_list();
+        list_clear_shallow(M->phis);   M->phis = make_list();
+        list_clear_shallow(Z->instrs); Z->instrs = make_list();
+        changed = true;
+        if (s) s->fold++;
+    }
+    return changed;
+}
+
+/* ---- pass_phi_ret_fold: if-else 返回常量的 phi+ret 折叠 ----
+ * 模式: P: br c, B0, B1;  B0: (const C0) jmp M;  B1: (const C1) jmp M;
+ *       M: p = phi [v0/B0, v1/B1]; ret p     (v0/v1 均为常量)
+ * 变换: B0 的 jmp 改 ret v0; B1 的 jmp 改 ret v1; M 清空 (phi 槽/mov 省掉)。 */
+static bool pass_phi_ret_fold(Func *f, Stats *s) {
+    if (!f || !f->blocks) return false;
+    rebuild_preds(f);
+    bool changed = false;
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *M = iter_next(&it);
+        if (!M || !M->phis || M->phis->len != 1 || !M->instrs) continue;
+        Instr *phi = (Instr*)list_get(M->phis, 0);
+        if (!phi || phi->op != IROP_PHI || !phi->args || !phi->labels) continue;
+        if (phi->args->len != 2 || phi->labels->len != 2) continue;
+        ValueName p = phi->dest;
+        Instr *term = last_non_nop_instr(M);
+        if (!term || term->op != IROP_RET || !term->args || term->args->len < 1) continue;
+        if (get_arg(term, 0) != p) continue;
+        bool m_ok = true;
+        for (int i = 0; i < M->instrs->len; i++) {
+            Instr *in = (Instr*)list_get(M->instrs, i);
+            if (!in || in->op == IROP_NOP || in->op == IROP_PHI || in == term) continue;
+            m_ok = false; break;
+        }
+        if (!m_ok) continue;
+        int b_id[2] = {-1, -1};
+        if (sscanf((char*)list_get(phi->labels, 0), "block%d", &b_id[0]) != 1) continue;
+        if (sscanf((char*)list_get(phi->labels, 1), "block%d", &b_id[1]) != 1) continue;
+        Block *B[2];
+        B[0] = find_block_by_id(f, b_id[0]);
+        B[1] = find_block_by_id(f, b_id[1]);
+        if (!B[0] || !B[1] || B[0] == B[1]) continue;
+        Instr *tj[2];
+        bool ok = true;
+        for (int k = 0; k < 2; k++) {
+            tj[k] = last_non_nop_instr(B[k]);
+            if (!tj[k] || tj[k]->op != IROP_JMP || !tj[k]->labels || tj[k]->labels->len < 1) { ok = false; break; }
+            int tid = -1;
+            if (sscanf((char*)list_get(tj[k]->labels, 0), "block%d", &tid) != 1 || tid != (int)M->id) { ok = false; break; }
+            if (!B[k]->preds || B[k]->preds->len != 1) { ok = false; break; }
+            int64_t cv = 0;
+            if (!get_const_value(f, get_arg(phi, k), &cv)) { ok = false; break; }
+        }
+        if (!ok) continue;
+        if ((Block*)list_get(B[0]->preds, 0) != (Block*)list_get(B[1]->preds, 0)) continue;
+        Block *P = (Block*)list_get(B[0]->preds, 0);
+        Instr *pt = last_non_nop_instr(P);
+        if (!pt || pt->op != IROP_BR || !pt->labels || pt->labels->len < 2) continue;
+        int pt0 = -1, pt1 = -1;
+        if (sscanf((char*)list_get(pt->labels, 0), "block%d", &pt0) != 1) continue;
+        if (sscanf((char*)list_get(pt->labels, 1), "block%d", &pt1) != 1) continue;
+        if (!((pt0 == b_id[0] && pt1 == b_id[1]) || (pt0 == b_id[1] && pt1 == b_id[0]))) continue;
+        for (int k = 0; k < 2; k++) {
+            ValueName *pa = pass_alloc(sizeof(ValueName));
+            *pa = get_arg(phi, k);
+            tj[k]->op = IROP_RET;
+            if (tj[k]->labels) list_clear_shallow(tj[k]->labels);
+            tj[k]->labels = make_list();
+            tj[k]->args = make_list();
+            list_push(tj[k]->args, pa);
+        }
+        list_clear_shallow(M->instrs); M->instrs = make_list();
+        list_clear_shallow(M->phis);   M->phis = make_list();
+        changed = true;
+        if (s) s->fold++;
+    }
+    return changed;
+}
+
 static bool pass_skipped(const char *name) {
     const char *skip = getenv("C51CC_SKIP_PASS");
     return skip && *skip && strstr(name, skip) != NULL;
@@ -4756,6 +4987,8 @@ void ssa_optimize_func(Func *f, int level) {
         RUN_PASS(pass_br_same_target);
         RUN_PASS(pass_jump_threading);
         RUN_PASS(pass_phi_const_true_fold);
+        RUN_PASS(pass_bool_phi_branch_fold);
+        RUN_PASS(pass_phi_ret_fold);
         RUN_PASS(pass_jmp_only_elim);
         RUN_PASS(pass_entry_jmp_inline);
         RUN_PASS(pass_entry_jmp_ret_fold);

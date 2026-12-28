@@ -1649,6 +1649,77 @@ static int sym_size_of(C251GenContext *ctx, const char *sym) {
 
 /* CMP lhs,rhs：lhs 必须物化在寄存器（比较方向不可交换）；rhs 可为寄存器/常量/槽/imm-label
  * 32 位: lhs/rhs → DR, CMP DRk,DRk (BF)。 */
+static Instr *isel_find_def_any(ISelContext *isel, ValueName v) {
+    if (!isel || v <= 0 || !isel->ctx || !isel->ctx->current_func) return NULL;
+    Func *fn = isel->ctx->current_func;
+    if (!fn->blocks) return NULL;
+    for (Iter bit = list_iter(fn->blocks); !iter_end(bit);) {
+        Block *b = iter_next(&bit);
+        if (!b || !b->instrs) continue;
+        for (Iter it = list_iter(b->instrs); !iter_end(it);) {
+            Instr *i = iter_next(&it);
+            if (i && i->dest == v) return i;
+        }
+    }
+    return NULL;
+}
+
+/* 8 位 LOAD 值可仅保留低字节 (不发射 MOVZ/MOVS 扩展):
+ * 所有 uses 都是与常量 (8 位可表示范围) 的 EQ/NE 比较, 且都在 def 同块。
+ * 对应比较在 emit_cmp 中用 8 位 CMP Rm,#imm8 (3B); 相等判断只依赖 Z 标志。 */
+static bool u8_load_held8(ISelContext *isel, ValueName v, bool *sign_out) {
+    if (v <= 0 || !isel || !isel->ctx || !isel->ctx->current_func) return false;
+    C251GenContext *ctx = isel->ctx;
+    Instr *def = isel_find_def_any(isel, v);
+    if (!def || def->op != IROP_LOAD) return false;
+    int msz = 2; bool msign = true;
+    if (def->mem_type) {
+        msz = (def->mem_type->size <= 1) ? 1 : 2;
+        msign = !get_attr(def->mem_type->attr).ctype_unsigned;
+    }
+    if (msz > 1) return false;
+    /* 找 def 所在块 */
+    Func *fn = ctx->current_func;
+    Block *defb = NULL;
+    for (Iter bit = list_iter(fn->blocks); !iter_end(bit) && !defb;) {
+        Block *b = iter_next(&bit);
+        if (!b || !b->instrs) continue;
+        for (Iter it = list_iter(b->instrs); !iter_end(it);) {
+            Instr *i = iter_next(&it);
+            if (i == def) { defb = b; break; }
+        }
+    }
+    if (!defb) return false;
+    int uses = 0;
+    for (Iter bit = list_iter(fn->blocks); !iter_end(bit);) {
+        Block *b = iter_next(&bit);
+        if (!b) continue;
+        List *lists[2] = { b->phis, b->instrs };
+        for (int li = 0; li < 2; li++) {
+            if (!lists[li]) continue;
+            for (Iter it = list_iter(lists[li]); !iter_end(it);) {
+                Instr *u = iter_next(&it);
+                if (!u || u == def || !u->args) continue;
+                for (int k = 0; k < u->args->len; k++) {
+                    if (*(ValueName*)list_get(u->args, k) != v) continue;
+                    uses++;
+                    if (b != defb) return false;
+                    if (k != 0 || (u->op != IROP_EQ && u->op != IROP_NE)) return false;
+                    int64_t cv = 0; bool have = false;
+                    ValueName s2 = src2_of(u);
+                    if (s2 >= 0 && isel_ssa_const_value(isel, s2, &cv)) have = true;
+                    if (!have && has_imm_label(u)) { cv = u->imm.ival; have = true; }
+                    if (!have) return false;
+                    if (msign) { if (cv < -128 || cv > 127) return false; }
+                    else { if (cv < 0 || cv > 255) return false; }
+                }
+            }
+        }
+    }
+    if (sign_out) *sign_out = msign;
+    return uses > 0;
+}
+
 static void emit_cmp(ISelContext* isel, Instr* ins, ValueName s1, ValueName s2, int avoid_wr) {
     C251GenContext *ctx = isel->ctx;
     bool is32 = value_is_32(ctx, s1) || value_is_32(ctx, s2);
@@ -1684,6 +1755,25 @@ static void emit_cmp(ISelContext* isel, Instr* ins, ValueName s1, ValueName s2, 
         snprintf(d2, sizeof(d2), "DR%d", k2);
         isel_emit(isel, "CMP", d1, d2);
         return;
+    }
+    /* 8 位 LOAD 值 (未做 MOVZ/MOVS 扩展) 的相等比较: CMP Rm,#imm8 (3B) */
+    if ((ins->op == IROP_EQ || ins->op == IROP_NE) && s1 >= 0 && u8_load_held8(isel, s1, NULL)) {
+        int64_t cv = 0; bool have = false;
+        if (s2 >= 0 && isel_ssa_const_value(isel, s2, &cv)) have = true;
+        if (!have && has_imm_label(ins)) { cv = ins->imm.ival; have = true; }
+        if (have) {
+            int r1b = isel_value_reg(ctx, s1);
+            if (r1b < 0) {
+                int t = isel_temp_wr(isel, avoid_wr, -1);
+                if (load_value_to_wr(isel, s1, t) == 0) r1b = t;
+            }
+            if (r1b >= 0) {
+                char rlb[16]; snprintf(rlb, sizeof(rlb), "R%d", r1b + 1);
+                char imm[32]; snprintf(imm, sizeof(imm), "#%lld", cv & 0xFF);
+                isel_emit(isel, "CMP", rlb, imm);
+                return;
+            }
+        }
     }
     int r1 = isel_value_reg(ctx, s1);
     if (r1 < 0) {
@@ -3119,10 +3209,12 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                     isel_emit(isel, "MOV", rbuf, "A");
                     isel_emit(isel, "MOVZ", wbuf, rbuf);
                 } else if (msz <= 1) {
-                    if (!msign)
-                        isel_emit(isel, "MOVZ", wbuf, rbuf);
-                    else
-                        isel_emit(isel, "MOVS", wbuf, rbuf);
+                    if (!u8_load_held8(isel, ins->dest, NULL)) {
+                        if (!msign)
+                            isel_emit(isel, "MOVZ", wbuf, rbuf);
+                        else
+                            isel_emit(isel, "MOVS", wbuf, rbuf);
+                    }
                 }
                 if (wr < 0) {
                     char *sp = alloc_spill_w(isel, ins->dest);
@@ -3208,10 +3300,12 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 char wbuf[16]; wr_name(wbuf, sizeof(wbuf), lo);
                 char rbuf[16]; snprintf(rbuf, sizeof(rbuf), "R%d", lo + 1);
                 isel_emit(isel, "MOV", rbuf, sym);
-                if (!msign)
-                    isel_emit(isel, "MOVZ", wbuf, rbuf);
-                else
-                    isel_emit(isel, "MOVS", wbuf, rbuf);
+                if (!u8_load_held8(isel, ins->dest, NULL)) {
+                    if (!msign)
+                        isel_emit(isel, "MOVZ", wbuf, rbuf);
+                    else
+                        isel_emit(isel, "MOVS", wbuf, rbuf);
+                }
                 if (wr < 0) {
                     char *sp = alloc_spill_w(isel, ins->dest);
                     isel_emit(isel, "MOV", sp, wbuf);
@@ -3247,10 +3341,12 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 char ind[32]; snprintf(ind, sizeof(ind), "@DR%d", k);
                 if (msz <= 1) {
                     isel_emit(isel, "MOV", rbuf, ind);   /* 8 位 far 读 */
-                    if (!msign)
-                        isel_emit(isel, "MOVZ", wbuf, rbuf);
-                    else
-                        isel_emit(isel, "MOVS", wbuf, rbuf);
+                    if (!u8_load_held8(isel, ins->dest, NULL)) {
+                        if (!msign)
+                            isel_emit(isel, "MOVZ", wbuf, rbuf);
+                        else
+                            isel_emit(isel, "MOVS", wbuf, rbuf);
+                    }
                 } else {
                     isel_emit(isel, "MOV", wbuf, ind);   /* 16 位 far 读 */
                 }
@@ -3293,10 +3389,12 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 char wbuf[16]; wr_name(wbuf, sizeof(wbuf), lo);
                 char rbuf[16]; snprintf(rbuf, sizeof(rbuf), "R%d", lo + 1);
                 isel_emit(isel, "MOV", rbuf, ind);   /* 8 位读 (绝对/间接) */
-                if (!msign)
-                    isel_emit(isel, "MOVZ", wbuf, rbuf);
-                else
-                    isel_emit(isel, "MOVS", wbuf, rbuf);
+                if (!u8_load_held8(isel, ins->dest, NULL)) {
+                    if (!msign)
+                        isel_emit(isel, "MOVZ", wbuf, rbuf);
+                    else
+                        isel_emit(isel, "MOVS", wbuf, rbuf);
+                }
                 if (wr < 0) {
                     char *sp = alloc_spill_w(isel, ins->dest);
                     isel_emit(isel, "MOV", sp, wbuf);
@@ -3549,11 +3647,9 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             int r = isel_value_reg(ctx, val);
             if (r >= 0) {
                 if (dsz <= 1) {
-                    int t = isel_temp_wr(isel, r, addr_wr);
-                    char tlo[16]; snprintf(tlo, sizeof(tlo), "R%d", t + 1);
+                    /* 8 位值在 WR 低字节 R(r+1) → 直接 MOV ind,Rm (免中转 temp) */
                     char rlo[16]; snprintf(rlo, sizeof(rlo), "R%d", r + 1);
-                    isel_emit(isel, "MOV", tlo, rlo);
-                    isel_emit(isel, "MOV", ind, tlo);   /* 8 位间接写 */
+                    isel_emit(isel, "MOV", ind, rlo);
                 } else {
                     char rbuf[16]; wr_name(rbuf, sizeof(rbuf), r);
                     isel_emit(isel, "MOV", ind, rbuf);  /* 16 位间接写 */
