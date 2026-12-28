@@ -72,7 +72,7 @@ make stc32g    # STC32G LED 流水灯验收(检查 P7 8 值循环 fe→fd→fb�
 
 ### 关键设计约定
 
-- **Source Mode 指令集**;WRj 字寄存器**大端**(Rj=高字节),DRk 双字**小端**(Rk=低字节)。
+- **Source Mode 指令集**;WRj 字寄存器**大端**(Rj=高字节),DRk 双字**大端**(Rk=高字节, 与 WRj 一致; 例外 DR60=SPX 是 16 位小端)。
 - 内存空间:CODE / IRAM / SFR / XRAM,通过 `mcs251_ld/st_*` 访问;`@Ri` 按 R0/R1
   的值间接访问内部 RAM。
 - 中断向量:INT0=0x0003, T0=0x000B, INT1=0x0013, T1=0x001B, SIO=0x0023。

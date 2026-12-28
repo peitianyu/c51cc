@@ -522,10 +522,11 @@ static void regop2_generic(MCS251 *c, int op, uint8_t b1)
 }
 
 /* reg,op2 dispatch: op0 low nibble C/D/E/F, op from high nibble.
- * Source-mode register file (R0-R15): byte ops use the raw 4-bit field,
- * word ops mask &7 (WR0-WR14), dword ops mask &3 (DR0-DR12).
- * 0x7E (MOV reg,op2) is the exception: its field indexes the full
- * 64-byte register file so DR56/DR60 (DPTR/SPX aliases) stay reachable. */
+ * Source-mode register file (R0-R15):
+ *   lo=C byte  Rm:        4 位字段 = r (0..15)
+ *   lo=D word  WRj:       4 位字段 = j/2 (WR0..WR30)
+ *   lo=F dword DRk,DRk:   4 位字段 = k/4 (DR0..DR60)
+ * 0x7E (MOV reg,op2) 的字段索引完整 64 字节寄存器文件, DR56/DR60 (DPTR/SPX) 可达。 */
 static void decode_regop2(MCS251 *c, uint8_t op0)
 {
     uint8_t b1 = fetch8(c);
@@ -599,7 +600,7 @@ static void inc_dec_short(MCS251 *c, int dec)
         uint32_t t = mcs251_ld_drk32(c, idx * 4);
         uint32_t res = dec ? (t - shortv) : (t + shortv);
         mcs251_st_drk32(c, idx * 4, res);
-        mcs251_logicw_flags(c, res, 2);
+        mcs251_logicw_flags(c, res, 4);   /* dword: N=bit31, Z=全 32 位 (设计标志语义) */
     }
 }
 
@@ -670,7 +671,7 @@ static void regop2_shift(MCS251 *c, uint8_t op0, int which)
         else if (which == 1) { r = a >> 1; co = a & 1; }
         else { r = (uint32_t)((int32_t)a >> 1); co = a & 1; }
         mcs251_st_drk32(c, k, r);
-        mcs251_shiftw_flags(c, r, co, 2);
+        mcs251_shiftw_flags(c, r, co, 4);   /* dword: N=bit31, Z=全 32 位 */
     }
 }
 
