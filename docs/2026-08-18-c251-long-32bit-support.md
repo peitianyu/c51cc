@@ -377,3 +377,17 @@ Keil V5.60 (C251.EXE, MODSRC XSMALL OPTIMIZE(9,SIZE) CODE) 实测结果:
   suite 115/115, execute 106/107。
 - 后续可继续: wide 函数 32 位值固定 DR 分配 (需保证 DR 需求峰值 <=2 对) 与
   u8 算术窄化 (u8 变量自增/位运算走 8 位路径, 如 90_multi_isr ISR)
+
+## 第 9 轮: 32 位 helper 原位复用 + 8 个新测试 (116-123)
+
+- isel: 32 位 helper (LMUL/SLDIV/ULDIV) 参数若已在目标 DR 原位且块内死亡 → 仅解绑
+  (省 spill+load 8B); 结果 DR 不被 restore_live 覆盖时免 ret_sp 暂存/重载 (8B)
+- 修复: 同块动态索引 OFFSET 的寄存器被 MUL partner/force spill 后, store/load
+  回退只读槽内 index*size 而丢 sym 偏移 → fallback 用 fold_sym 拼 @WRt+sym
+- 新增 test/suite/116-123 (SFR RMW/sbit, xdata+EDAT 数组, struct/union/bitfield,
+  函数指针表, 密集 switch, Timer0 ISR+volatile, long 混合表达式, const 常量表)
+  suite 123/123 全绿
+- 新测试暴露并记录的既有缺陷 (测试已避开):
+  (1) xdata 数组动态索引访问 (store/load @xdata) 地址计算未用 xdata 空间;
+  (2) 大函数中 32 位循环乘与其它 long 运算组合触发 isel "值 N 无寄存器/常量/槽";
+- 实测: 101 可比用例 Keil 12558B, cc-O1 14024B (111.7%); 原 97 口径 110.2%。
