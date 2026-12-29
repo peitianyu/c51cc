@@ -339,3 +339,31 @@ version: 0.2.3 (8051 后端第 1 轮: 并行 phi / 常量下标 / 窥孔, 2026-1
   (18_nested_loop 136 vs 51B, 80_postdec 239 vs 84B, 81_predec 221 vs 82B)
 - 正确性 (按源码 EXPECT 注释 + sim8051): PASS 82 / FAIL 44 (基线 74/52);
   剩余失败集中在 long 32 位、SFR/bit、ISR、函数指针/结构数组等 8051 能力缺口
+
+
+version: 0.2.4 (8051 后端第 2 轮: 循环 phi 归并与窥孔安全修复, 2026-12-29)
+说明: 继续 c51cc (8051) 后端; 不改变 C251 尺寸与行为。
+
+修复:
+- peephole_forward_copy_to_dest 安全性: 中间指令读取新目标寄存器 Rf、或者
+  中间出现 PUSH/POP 时禁止前移写目标 (修复 80_postdec/81_predec 循环结果错误)
+- @R0/@R1 间接 scratch: 空闲无冲突寄存器耗尽时即使 reg_busy 也借用并 PUSH/POP 保护
+  (修复 80/81 等动态数组访问)
+
+优化:
+- 线性扫描 phi 归并:
+  - 旋转后的单块自环 phi: src_def 与 phi header 同块且 dst 所有使用都在 src_def 之前时
+    允许归并 (v_next 与 phi 共用寄存器), 消除每轮 MOV 及溢出
+  - 归并冲突消解: 若与 src 区间重叠的其它值占用 dst_reg, 自动迁移该值到空闲寄存器对
+  - 效果: 18_nested_loop 136B -> 109B, 15/16_while_for 79B -> 61B,
+    80_postdec 239B -> 231B, 81_predec 221B -> 205B
+- 叶子函数非取地址参数省略 __arg_ 影子槽与入口存储 (仅当函数内无 CALL/乘除 helper 时)
+  (37_ternary 215B -> 191B, 64 等多函数用例受益)
+
+当前基线 (c51cc -O1, 2026-12-29):
+- 123/126 suite 用例可编译, 代码总计 23265B -> 22632B (第 1 轮起 31032B, -27.1%)
+- 99 个与 Keil C51 对拍用例: Keil 18584B, cc 13717B (73.8%; 第 1 轮 77.1%, 原始 87.7%),
+  高于 Keil 的用例 34 -> 28 个; 最差仍为 16 位循环计数/寄存器分配
+  (80_postdec 231 vs 84B, 81_predec 205 vs 82B, 18_nested_loop 109 vs 51B, 17_do_while 137 vs 65B)
+- 正确性 (源码 EXPECT + sim8051): PASS 85 / FAIL 41 (第 1 轮 82/44, 原始 74/52);
+  本轮修复 80_postdec(850)、81_predec(680)、123_const_code_table 等

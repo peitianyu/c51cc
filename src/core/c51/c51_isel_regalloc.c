@@ -535,6 +535,106 @@ static const char* ensure_local_value_symbol(C51GenContext* genctx, const char* 
     return name;
 }
 
+static int instr_pos_in_block(Block* blk, Instr* target) {
+    if (!blk || !target) return -1;
+    int pos = 0;
+    if (blk->phis) {
+        for (Iter it = list_iter(blk->phis); !iter_end(it);) {
+            Instr* ins = iter_next(&it);
+            if (ins == target) return pos;
+            pos++;
+        }
+    }
+    if (blk->instrs) {
+        for (Iter it = list_iter(blk->instrs); !iter_end(it);) {
+            Instr* ins = iter_next(&it);
+            if (ins == target) return pos;
+            pos++;
+        }
+    }
+    return -1;
+}
+
+static bool instr_uses_value_any(Instr* ins, ValueName val) {
+    if (!ins || !ins->args || val <= 0) return false;
+    for (int i = 0; i < ins->args->len; i++) {
+        ValueName* p = (ValueName*)list_get(ins->args, i);
+        if (p && *p == val) return true;
+    }
+    return false;
+}
+
+/* 自环（旋转后单块循环）phi 归并安全检查:
+ * src_def 与 phi header 在同一块；要求该块内 dst_val 的所有使用都在 src_def 之前
+ * (或就是 src_def 自身读取)，且其它块/phi 不再引用 dst_val。 */
+static bool same_block_phi_coalesce_safe(Func* f, Block* blk, Instr* phi,
+                                         ValueName dst_val, Instr* src_def) {
+    if (!f || !blk || !phi || !src_def) return false;
+    int src_pos = instr_pos_in_block(blk, src_def);
+    if (src_pos < 0) return false;
+    for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+        Block* ub = iter_next(&bit);
+        if (!ub) continue;
+        if (ub->phis) {
+            for (Iter it = list_iter(ub->phis); !iter_end(it);) {
+                Instr* u = iter_next(&it);
+                if (!u || u == phi) continue;
+                if (instr_uses_value_any(u, dst_val)) return false;
+            }
+        }
+        if (ub->instrs) {
+            for (Iter it = list_iter(ub->instrs); !iter_end(it);) {
+                Instr* u = iter_next(&it);
+                if (!u || !instr_uses_value_any(u, dst_val)) continue;
+                if (ub != blk) return false;
+                int upos = instr_pos_in_block(blk, u);
+                if (upos < 0) return false;
+                if (upos > src_pos) return false;
+                if (upos == src_pos && u != src_def) return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* phi 归并冲突消解: 若与 src 区间重叠的 other 正在使用 dst_reg,
+ * 尝试把 other 迁移到一个空闲寄存器对, 而不是放弃归并。 */
+static bool relocate_interval_for_coalesce(LinearScanContext* lsc, C51GenContext* genctx,
+                                           int other_idx, int src_iv, int dst_iv,
+                                           int dst_reg, int dst_size) {
+    if (!lsc || !lsc->intervals || !genctx) return false;
+    LiveInterval* o = &lsc->intervals[other_idx];
+    if (o->is_param) return false;
+    if (o->size <= 0 || o->size > 8) return false;
+    bool busy[8] = {false};
+    for (int j = 0; j < dst_size && dst_reg + j < 8; j++) busy[dst_reg + j] = true;
+    for (int j = 0; j < lsc->interval_count; j++) {
+        if (j == other_idx || j == src_iv || j == dst_iv) continue;
+        LiveInterval* other = &lsc->intervals[j];
+        if (other->val <= 0) continue;
+        if (other->reg < 0 || other->reg == SPILL_REG || other->reg == ACC_REG) continue;
+        if (other->end <= o->start || other->start >= o->end) continue;
+        for (int ri = 0; ri < other->size && other->reg + ri < 8; ri++)
+            busy[other->reg + ri] = true;
+    }
+    for (int r = k_temp_reg_min; r + o->size - 1 <= k_temp_reg_max; r++) {
+        bool ok = true;
+        for (int ri = 0; ri < o->size; ri++) {
+            if (r + ri < 0 || r + ri >= 8 || busy[r + ri]) { ok = false; break; }
+        }
+        if (!ok) continue;
+        o->reg = r;
+        if (genctx->value_to_reg) {
+            char* k = int_to_key(o->val);
+            int* rp = malloc(sizeof(int));
+            *rp = r;
+            dict_put(genctx->value_to_reg, k, rp);
+        }
+        return true;
+    }
+    return false;
+}
+
 /* 执行线性扫描寄存器分配 */
 void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
     if (!lsc || !genctx) return;
@@ -888,6 +988,15 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
                                     if (src_is_backedge_update) break;
                                 }
                             }
+                            if (!src_is_backedge_update && src_def) {
+                                /* 旋转后的单块自环: src_def 与 phi header 同块 */
+                                int same_pos = instr_pos_in_block(blk, src_def);
+                                if (same_pos >= 0 &&
+                                    same_block_phi_coalesce_safe(coalesce_func, blk, phi,
+                                                                 dst_val, src_def)) {
+                                    src_is_backedge_update = true;
+                                }
+                            }
                             if (!src_is_backedge_update) {
                                 conflict = true;
                             }
@@ -912,7 +1021,10 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
                         if (!other_uses_dst_reg) continue;
                         /* Overlap check: [src_start, src_end] vs [other_start, other_end] */
                         if (other->end >= src_start && other->start <= src_end) {
-                            conflict = true;
+                            if (!relocate_interval_for_coalesce(lsc, genctx, ci, src_iv, dst_iv,
+                                                               dst_reg, dst_size)) {
+                                conflict = true;
+                            }
                         }
                     }
 
@@ -1292,6 +1404,21 @@ void alloc_param_regs(ISelContext* isel, Func* f) {
      * 这样分配时会保证 "第一�?2 字节参数" 始终使用 R6:R7（若可用）�?
      */
     int size1_idx = 0, size2_idx = 0, size3_idx = 0, size4_idx = 0;
+    /* 无函数调用的叶子函数: 参数不需要跨调用保存, 非取地址参数可省略 __arg_ 影子槽与入口存储 */
+    bool func_has_call = false;
+    if (f->blocks) {
+        for (Iter bbit = list_iter(f->blocks); !iter_end(bbit) && !func_has_call;) {
+            Block* blk = iter_next(&bbit);
+            if (!blk || !blk->instrs) continue;
+            for (Iter iit = list_iter(blk->instrs); !iter_end(iit);) {
+                Instr* ii = iter_next(&iit);
+                if (ii && (ii->op == IROP_CALL || ii->op == IROP_MUL ||
+                           ii->op == IROP_DIV || ii->op == IROP_MOD)) {
+                    func_has_call = true; break; /* 可能 LCALL ?C? 库例程 */
+                }
+            }
+        }
+    }
     Iter pit = list_iter(f->params);
     Iter tit = list_iter(f->param_types);
 
@@ -1399,14 +1526,16 @@ void alloc_param_regs(ISelContext* isel, Func* f) {
                     }
                 } else {
                     C51GenContext* gen = isel->ctx;
-                    char buf[128];
-                    snprintf(buf, sizeof(buf), "__arg_%s_%d", f->name, param_pos);
-                    ensure_param_shadow_slot(gen, f, param_ins, param_pos, size, false);
-                    if (size == 1) {
-                        emit_store_symbol_byte(isel, buf, 0, isel_reg_name(expected_regs[0]), NULL);
-                    } else {
-                        emit_store_symbol_byte(isel, buf, 0, isel_reg_name(expected_regs[1]), NULL);
-                        emit_store_symbol_byte(isel, buf, 1, isel_reg_name(expected_regs[0]), NULL);
+                    if (func_has_call) {
+                        char buf[128];
+                        snprintf(buf, sizeof(buf), "__arg_%s_%d", f->name, param_pos);
+                        ensure_param_shadow_slot(gen, f, param_ins, param_pos, size, false);
+                        if (size == 1) {
+                            emit_store_symbol_byte(isel, buf, 0, isel_reg_name(expected_regs[0]), NULL);
+                        } else {
+                            emit_store_symbol_byte(isel, buf, 0, isel_reg_name(expected_regs[1]), NULL);
+                            emit_store_symbol_byte(isel, buf, 1, isel_reg_name(expected_regs[0]), NULL);
+                        }
                     }
 
                     /* No address taken: keep parameter in registers */

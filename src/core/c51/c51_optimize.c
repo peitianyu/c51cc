@@ -1846,11 +1846,22 @@ static int peephole_forward_copy_to_dest(List* instrs, int start) {
                 for (int k = 1; k < offset; k++) {
                     AsmInstr* ins_k = (AsmInstr*)list_get(instrs, start + k);
                     if (!ins_k) continue;
-                    const char* dst_k = get_operand(ins_k, 0);
-                    if (dst_k && operands_equal(dst_k, dst_n)) {
+                    if (ins_k->op && (strcmp(ins_k->op, "PUSH") == 0 ||
+                                      strcmp(ins_k->op, "POP") == 0)) {
                         rf_written_between = true;
                         break;
                     }
+                    /* 提前写 Rf 会破坏中间指令对 Rf 的旧值读取/写入 */
+                    if (ins_k->args) {
+                        for (int a = 0; a < ins_k->args->len; a++) {
+                            const char* arg = get_operand(ins_k, a);
+                            if (arg && operands_equal(arg, dst_n)) {
+                                rf_written_between = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (rf_written_between) break;
                 }
                 if (rf_written_between) break;
                 /* 执行替换：将 ins1 的 dst 改为 Rf，删除 terminal copy */

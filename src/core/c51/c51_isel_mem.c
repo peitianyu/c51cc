@@ -134,7 +134,7 @@ static int alloc_indirect_scratch_reg(ISelContext* isel, const char** out_restor
         return reg;
     }
     for (int reg = 0; reg <= 1; reg++) {
-        if (isel->reg_busy[reg]) continue;
+        /* 即使 reg_busy 也允许借用: PUSH/POP 保护后归还 (80/81 等) */
         isel->reg_busy[reg] = true;
         if (out_restore) {
             *out_restore = (reg == 0) ? "0" : "1";
