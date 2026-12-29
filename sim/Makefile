@@ -7,6 +7,8 @@
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -Wextra -std=c99
 PYTHON  ?= python3
+C251CC  ?= $(abspath ../.tmp/build/c251cc)
+C51CC   ?= $(abspath ../.tmp/build/c51cc)
 BIN     := c51sim
 BIN_DBG := c51sim_o0
 UNAME_S := $(shell uname -s)
@@ -25,7 +27,8 @@ else
 endif
 
 INCLUDES := -Iinclude -Isrc/core -Isrc/arch/mcs251 -Isrc/arch/8051 \
-	-Isrc/devices -Isrc/soc/stc32g -Isrc/soc/plain8051
+	-Isrc/arch/riscv -Isrc/devices -Isrc/soc/stc32g -Isrc/soc/plain8051 \
+	-Isrc/soc/riscv_virt
 
 CORE_SRCS := \
 	src/core/sim.c \
@@ -41,7 +44,9 @@ ARCH_SRCS := \
 	src/arch/mcs251/alu.c \
 	src/arch/mcs251/cpu.c \
 	src/arch/8051/8051_arch.c \
-	src/arch/8051/8051.c
+	src/arch/8051/8051.c \
+	src/arch/riscv/riscv_arch.c \
+	src/arch/riscv/riscv.c
 
 DEVICE_SRCS := \
 	src/devices/timer8051.c
@@ -49,7 +54,8 @@ DEVICE_SRCS := \
 SOC_SRCS := \
 	src/soc/stc32g/soc.c \
 	src/soc/stc32g/stc32g_machine.c \
-	src/soc/plain8051/plain8051_machine.c
+	src/soc/plain8051/plain8051_machine.c \
+	src/soc/riscv_virt/riscv_virt_machine.c
 
 ALL_LIB_SRCS := $(CORE_SRCS) $(ARCH_SRCS) $(DEVICE_SRCS) $(SOC_SRCS)
 
@@ -88,22 +94,27 @@ mcs251: $(BIN)
 	cp $(BIN) $(BIN).mcs251.tmp && mv $(BIN).mcs251.tmp mcs251
 
 # 用新二进制跑现有 251 回归（functional + c251_sim + execute）
+# 注意: 测试脚本按仓库根目录相对路径工作, 因此先 cd .. 再运行。
 test-251: $(BIN)
-	MCS251=$(abspath $(BIN)) $(PYTHON) ../sim251/tests/functional.py
-	MCS251=$(abspath $(BIN)) $(PYTHON) ../scripts/c251/c251_sim.py
-	MCS251=$(abspath $(BIN)) $(PYTHON) ../scripts/c251/execute_runner.py
+	cd .. && MCS251=$(abspath $(BIN)) $(PYTHON) sim251/tests/functional.py
+	cd .. && MCS251=$(abspath $(BIN)) C251CC=$(C251CC) $(PYTHON) scripts/c251/c251_sim.py
+	cd .. && MCS251=$(abspath $(BIN)) C251CC=$(C251CC) $(PYTHON) scripts/c251/execute_runner.py
 
 # 8051 差分测试：C 内核 vs 旧 scripts/sim8051.py（suite + execute）
 test-8051: $(BIN)
-	$(PYTHON) tests/diff_8051.py
-	$(PYTHON) tests/diff_8051.py ../test/execute/*.c
+	cd .. && C51CC=$(C51CC) $(PYTHON) sim/tests/diff_8051.py
+	cd .. && C51CC=$(C51CC) $(PYTHON) sim/tests/diff_8051.py test/execute/*.c
 
 # IR/SSA 层测试：mcs251 目标 suite/execute + IR vs 机器仿真 oracle
 test-ir: $(BIN) $(LIB)
-	$(PYTHON) ir/irsim.py --target mcs251 --suite
-	$(PYTHON) ir/irsim.py --target mcs251 --execute
-	$(PYTHON) tests/diff_ir.py --target mcs251
+	cd .. && C251CC=$(C251CC) $(PYTHON) sim/ir/irsim.py --target mcs251 --suite
+	cd .. && C251CC=$(C251CC) $(PYTHON) sim/ir/irsim.py --target mcs251 --execute
+	cd .. && C251CC=$(C251CC) $(PYTHON) sim/tests/diff_ir.py --target mcs251
 
-.PHONY: all clean debug test-251 test-8051 test-ir mcs251
+# RISC-V 最小后端接口验证 (RV32I + riscv_virt 机器)
+test-riscv: $(BIN)
+	cd .. && $(PYTHON) sim/tests/test_riscv.py
+
+.PHONY: all clean debug test-251 test-8051 test-ir test-riscv mcs251
 clean:
 	rm -rf $(OBJDIR) $(BIN) $(BIN_DBG) $(LIB) mcs251

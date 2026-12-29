@@ -8,18 +8,22 @@
 
 extern const SimArchDesc sim_arch_mcs251;
 extern const SimArchDesc sim_arch_8051;
+extern const SimArchDesc sim_arch_riscv;
 extern const SimMachineDesc sim_machine_stc32g;
 extern const SimMachineDesc sim_machine_plain8051;
+extern const SimMachineDesc sim_machine_riscv_virt;
 
 static const SimArchDesc *const arch_table[] = {
     &sim_arch_mcs251,
     &sim_arch_8051,
+    &sim_arch_riscv,
     NULL,
 };
 
 static const SimMachineDesc *const machine_table[] = {
     &sim_machine_stc32g,
     &sim_machine_plain8051,
+    &sim_machine_riscv_virt,
     NULL,
 };
 

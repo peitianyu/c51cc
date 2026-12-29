@@ -197,8 +197,8 @@ int main(int argc, char **argv)
                 arch_name, machine_name ? machine_name : "(default)");
         return 2;
     }
-    if (strcmp(sim_arch_name(sim), "8051") == 0) {
-        /* 8051 profile: 通用路径 (load/run/dump/ram/retval) */
+    if (strcmp(sim_arch_name(sim), "mcs251") != 0) {
+        /* 8051 / riscv 等通用路径 (load/run/dump/ram/retval) */
         if (bios && sim_load_firmware(sim, bios) != 0) {
             fprintf(stderr, "c51sim: cannot load firmware %s\n", bios);
             sim_free(sim);

@@ -31,8 +31,13 @@
   （8051 T0/T1 通用设备，已接入 `plain8051` 机器与 `arch/8051`）；8051 差分
   133/133、execute 104/104 与 251 回归全部保持不变。STC32G 外设仍在
   `soc/stc32g/soc.c`，后续继续拆为通用设备。
+- **Phase 6（最小验证）**：新增 `sim/arch/riscv`（RV32I 基础整数指令：LUI/AUIPC/
+  JAL/JALR/BRANCH/LOAD/STORE/OP-IMM/OP/FENCE/ECALL/EBREAK；小端取指/访存、32 位
+  通用寄存器、无标志分支）+ `sim/soc/riscv_virt`（RAM @ 0x10000000，64KB，经
+  `SimBus` Region 注册）；`tests/test_riscv.py` 5 项接口验证全部通过
+  （ALU/循环/内存/函数调用/有符号无符号分支）。未实现 C 扩展/CSR/trap/MMU/ELF。
 - 后续：STC32G 外设拆分为 `sim/devices/`、完整 C API/CLI 兼容层（Phase 4 剩余）、
-  未来 `arch/riscv`（Phase 6）。
+  RISC-V 扩展（C 扩展/CSR/trap/MMU/ELF/设备）。
 
 ## 构建
 
@@ -43,6 +48,7 @@ make debug      # -> ./c51sim_o0
 make test-251   # 用 ./c51sim 跑现有 251 functional + suite + execute
 make test-8051  # C 8051 后端 vs 旧 scripts/sim8051.py 全状态差分
 make test-ir    # IR/SSA 仿真 (mcs251) + IR vs 机器仿真 oracle
+make test-riscv # RV32I 最小后端接口验证
 ```
 
 ## 目录
