@@ -2851,22 +2851,11 @@ static int alloc_far_dr(ISelContext* isel, int avoid_wr) {
         if (isel->reg_val[b/2] < 0 && isel->reg_val[a/2] >= 0
             && !value_still_used(isel, isel->reg_val[a/2], isel->block_instr_pos)) return a;
     }
-    /* 强制溢出: 选第一对 (a,b), spill 其中活值 */
+    /* 强制溢出: 选第一对 (a,b), 按值宽度整体溢出 (32 位对写 slot/slot+2) */
     for (int c = 0; c < 2; c++) {
         int a = pairs[c][0], b = pairs[c][1];
         if (a == avoid_wr || b == avoid_wr) continue;
-        for (int i = 0; i < 2; i++) {
-            int w = (i == 0) ? a : b;
-            ValueName rv = isel->reg_val[w/2];
-            if (rv >= 0) {
-                char *sp = alloc_spill_w(isel, rv);
-                char wbuf[16]; wr_name(wbuf, sizeof(wbuf), w);
-                isel_emit(isel, "MOV", sp, wbuf);
-                char *k2 = c251_key(rv);
-                dict_remove(isel->ctx->value_to_reg, k2); free(k2);
-                isel->reg_val[w/2] = -1;
-            }
-        }
+        dr_pair_force(isel, a);
         return a;
     }
     return 4;
@@ -2897,9 +2886,20 @@ static int load_far_addr(ISelContext* isel, ValueName ptr, int avoid_wr) {
             isel_emit(isel, "MOV", whi, isp);   /* 空间字节 (0x00XX) → WRk → R(k+1) */
         }
     } else {
-        c251_error("c251 isel: far 非常量指针暂不支持 (v%d)\n", ptr);
-        isel_emit(isel, "MOV", wlo, "#0");
-        isel_emit(isel, "MOV", whi, "#0");
+        /* 非 常量 far 指针: 32 位值 (高字含空间字节) 直接装入 DRk */
+        if (value_is_32(isel->ctx, ptr)) {
+            if (load_value_to_dr(isel, ptr, k) != 0) {
+                c251_error("c251 isel: far 指针无法物化 (v%d)\n", ptr);
+                isel_emit(isel, "MOV", wlo, "#0");
+                isel_emit(isel, "XRL", whi, whi);
+            }
+        } else if (load_value_to_wr(isel, ptr, k + 2) == 0) {
+            isel_emit(isel, "XRL", whi, whi);
+        } else {
+            c251_error("c251 isel: far 指针无法物化 (v%d)\n", ptr);
+            isel_emit(isel, "MOV", wlo, "#0");
+            isel_emit(isel, "XRL", whi, whi);
+        }
     }
     /* DRk 占用 (WRk, WRk+2): 解除寄存器绑定, 防后续 load 读坏值 */
     for (int i = 0; i < 2; i++) {
@@ -5099,7 +5099,8 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             int *s = (int*)dict_get(ctx->sym_size, (char*)sym);
             if (s) sym_sz = *s;
         }
-        bool array_decay = dest_is_ptr && sym && sym_sz > 2;
+        bool dest_is_far_ptr = dest_is_ptr && get_attr(ins->type->attr).ctype_data == 7;
+        bool array_decay = dest_is_ptr && sym && sym_sz > 2 && !dest_is_far_ptr;
         /* M3: sfr 直接地址读 — MOV A,dir8 + 转移到目标 (0xE5 xx); sbit 提取位 */
         if (sym && ctx->sfr_addr) {
             int saddr = 0, sbit = -1;
@@ -6078,6 +6079,77 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
          * 元素 size 仅支持 1/2/4/8（2 的幂，SLL 实现）；其它报错提示。 */
         int size = (int)ins->imm.ival;
         if (size < 1) size = 1;
+        /* far 指针 (32 位 24-bit 地址) 偏移: DRk 32 位加减 (低字进位传播到空间字节) */
+        if (ins->type && ins->type->type == CTYPE_PTR &&
+            get_attr(ins->type->attr).ctype_data == 7) {
+            ValueName fbase = src1_of(ins);
+            int k = isel_alloc_dr_inplace(isel, ins->dest, fbase);
+            if (k < 0) k = isel_alloc_dr(isel, ins->dest);
+            if (k < 0) {
+                c251_error("c251 isel: DR 耗尽 (far OFFSET)");
+                break;
+            }
+            char dk[16]; snprintf(dk, sizeof(dk), "DR%d", k);
+            if (load_value_to_dr(isel, fbase, k) < 0) {
+                c251_error("c251 isel: far OFFSET base 无法物化 (v%d)\n", fbase);
+                break;
+            }
+            int64_t idxc = 0;
+            bool have_c = false;
+            if (ins->labels && list_len(ins->labels) >= 2) {
+                const char *tag = (const char*)list_get(ins->labels, 0);
+                if (tag && strcmp(tag, "imm") == 0) {
+                    const char *ims = (const char*)list_get(ins->labels, 1);
+                    idxc = ims ? strtol(ims, NULL, 10) : 0;
+                    have_c = true;
+                }
+            }
+            if (!have_c) {
+                ValueName idxv = src2_of(ins);
+                if (idxv > 0 && isel_ssa_const_value(isel, idxv, &idxc)) have_c = true;
+            }
+            if (have_c) {
+                long long off = (long long)idxc * size;
+                if (off == 1 || off == 2 || off == 4) {
+                    char im[16]; snprintf(im, sizeof(im), "#%lld", off);
+                    isel_emit(isel, "INC", dk, im);
+                } else if (off == -1 || off == -2 || off == -4) {
+                    char im[16]; snprintf(im, sizeof(im), "#%lld", -off);
+                    isel_emit(isel, "DEC", dk, im);
+                } else if (off > 0 && off <= 0xFFFF) {
+                    char im[24]; snprintf(im, sizeof(im), "#%lld", off);
+                    isel_emit(isel, "ADD", dk, im);
+                } else if (off < 0 && -off <= 0xFFFF) {
+                    char im[24]; snprintf(im, sizeof(im), "#%lld", -off);
+                    isel_emit(isel, "SUB", dk, im);
+                } else if (off != 0) {
+                    int kt = isel_temp_dr(isel, k);
+                    if (kt >= 0) {
+                        materialize_imm32_to_dr(isel, (long long)(int32_t)off, kt);
+                        emit_dr_op(isel, "ADD", k, kt);
+                    } else {
+                        c251_error("c251 isel: DR 耗尽 (far OFFSET imm)");
+                    }
+                }
+            } else {
+                ValueName idxv = src2_of(ins);
+                int kt = isel_temp_dr(isel, k);
+                if (kt >= 0 && idxv > 0 && load_value_to_dr(isel, idxv, kt) == 0) {
+                    int sz = size, shift = 0;
+                    while (sz > 1 && (sz & 1) == 0) { shift++; sz >>= 1; }
+                    if (sz == 1) {
+                        char dkt[16]; snprintf(dkt, sizeof(dkt), "DR%d", kt);
+                        for (int si = 0; si < shift; si++) isel_emit(isel, "SLL", dkt, NULL);
+                        emit_dr_op(isel, "ADD", k, kt);
+                    } else {
+                        c251_error("c251 isel: far OFFSET 非2幂元素大小 %d\n", size);
+                    }
+                } else {
+                    c251_error("c251 isel: far OFFSET index 无法物化 (v%d)\n", idxv);
+                }
+            }
+            break;
+        }
         /* @WRj+dis16 折叠前提: dest 只被 LOAD/STORE 当 ptr 消费 (否则地址不含偏移会错);
          * 且不跨块 (块内 use 才可扫描)。
          * 字节级 0x09/0x19 + 字级 0x49/0x59 (sim251 已实现) → size<=2 可折叠。 */

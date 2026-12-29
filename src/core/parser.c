@@ -574,8 +574,22 @@ static Ctype *make_ptr_type(Ctype *ctype)
     Ctype *r = malloc(sizeof(Ctype));
     r->type = CTYPE_PTR;
     r->ptr = ctype;
-    r->size = 2; 
+#ifdef C251CC_BUILD
+    /* C251 far 指针 (ctype_data==7): 内部用 4 字节 (24 位地址 + 高字节 0)
+     * 保存/传递; 指向 far 指针对象的指针本身仍是普通 2 字节 EDATA 指针。 */
+    CtypeAttr ca = get_attr(ctype ? ctype->attr : 0);
+    if (ctype && ctype->type == CTYPE_PTR && ca.ctype_data == 7) {
+        ca.ctype_data = 0;
+        r->attr = *(int *)&ca;
+        r->size = 2;
+    } else {
+        r->attr = ctype ? ctype->attr : 0;
+        r->size = (ca.ctype_data == 7) ? 4 : 2;
+    }
+#else
+    r->size = 2;
     r->attr = ctype->attr;
+#endif
     r->bit_offset = 0;
     r->bit_size = 0;
     list_push(ctypes, r);

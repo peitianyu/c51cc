@@ -612,3 +612,23 @@ version: 0.3.1 (结构体值语义 + c251 _at_ 绝对地址 + c51 无符号 16 �
   - C251 (c251cc) test/execute: 106/106 PASS
   - sim251 functional: 103 PASS / 0 FAIL
   - 8051 test/execute (除慢基线 0041/0042): 103 PASS (0025-string 通过)
+
+
+version: 0.3.2 (c251 far 非常量指针 + 新增 133_far_ptr 回归, 2026-12-29)
+特性/修复:
+  - c251 far 指针非 常量支持 (#16): far 指针内部用 4 字节 (24 位地址 + 高字节 0,
+    与 DR 布局一致); parser 在 C251CC_BUILD 下 far 指针 size=4, 指向 far 指针对象
+    的指针仍为普通 2 字节 EDATA 指针
+  - c251: far 指针赋值/传参/返回/算术/索引/比较全链路支持:
+    load_far_addr 非 常量指针经 load_value_to_dr 装入 DRk;
+    OFFSET far 指针走 32 位 DR 加减 (低字进位传播, 常量 INC/DEC/ADD/SUB + 动态 SLL+ADD);
+    LOAD 32 位符号路径区分 far 指针变量与数组退化 (array_decay 不再误判);
+    alloc_far_dr 强制溢出改用 dr_pair_force (32 位对写 slot/slot+2)
+  - 新增 test/suite/133_far_ptr.c
+
+当前基线 (2026-12-29):
+  - 8051 (c51cc) suite: 133/133
+  - C251 (c251cc) suite: 133 OK / 0 FAIL
+  - C251 (c251cc) test/execute: 106/106 PASS
+  - sim251 functional: 103 PASS / 0 FAIL
+  - 8051 test/execute (除慢基线 0041/0042): 103 PASS
