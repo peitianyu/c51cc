@@ -290,8 +290,9 @@ int c51_write_asm(FILE *fp, const ObjFile *obj)
     return 0;
 }
 
-/* 数据段注入: 每段一个 MOVC 复制循环 (最多 255 字节/段) */
-typedef struct { int dest; int src; int len; const unsigned char *bytes; } HexDataSeg;
+/* 数据段注入: IRAM 段一个 MOVC 复制循环 (最多 255 字节/段);
+ * XDATA 初始化符号使用 MOVC 源 + MOVX @R0 (P2 高字节) 目标复制循环。 */
+typedef struct { int dest; int src; int len; const unsigned char *bytes; int xdata; } HexDataSeg;
 
 /* 段内最小符号偏移 = 数据起点 (跳过 reserve 空洞/寄存器区) */
 static int data_seg_start(const ObjFile *obj, int sec_idx)
@@ -354,7 +355,7 @@ int c51_write_hex(FILE *fp, const ObjFile *obj)
     }
 
     /* ── 收集需初始化的数据段 (SEC_DATA / SEC_IDATA, 直接寻址/IRAM) ── */
-    HexDataSeg segs[64];
+    HexDataSeg segs[128];
     int nseg = 0;
     sec_idx = 0;
     for (Iter it = list_iter(obj->sections); !iter_end(it); sec_idx++) {
@@ -366,14 +367,42 @@ int c51_write_hex(FILE *fp, const ObjFile *obj)
         if (start < 0) start = 0;
         int len = sec->bytes_len - start;
         if (len <= 0 || len > 255) continue; /* 单段 >255B 暂不支持, 跳过 */
-        if (nseg >= 64) break;
+        if (nseg >= 128) break;
         segs[nseg].dest = start;
         segs[nseg].bytes = sec->bytes + start;
         segs[nseg].len = len;
+        segs[nseg].xdata = 0;
         nseg++;
     }
 
-    int copy_len = nseg ? (nseg * 14 + 3) : 0;
+    /* ── 收集 XDATA 显式初始化符号 (SYM_FLAG_INIT), 按 255 字节分块 ── */
+    sec_idx = 0;
+    for (Iter it = list_iter(obj->sections); !iter_end(it); sec_idx++) {
+        Section *sec = iter_next(&it);
+        if (!sec || sec->kind != SEC_XDATA || !sec->bytes || sec->bytes_len <= 0) continue;
+        for (Iter sit = list_iter(obj->symbols); !iter_end(sit);) {
+            Symbol *sym = iter_next(&sit);
+            if (!sym || sym->section != sec_idx || sym->kind != SYM_DATA) continue;
+            if (!(sym->flags & SYM_FLAG_INIT)) continue;
+            if (sym->size <= 0 || sym->value < 0 || sym->value + sym->size > sec->bytes_len) continue;
+            for (int off = 0; off < sym->size && nseg < 128; off += 255) {
+                int len = sym->size - off;
+                if (len > 255) len = 255;
+                segs[nseg].dest = sym->value + off;
+                segs[nseg].bytes = sec->bytes + sym->value + off;
+                segs[nseg].len = len;
+                segs[nseg].xdata = 1;
+                nseg++;
+            }
+        }
+    }
+
+    int copy_len = 0;
+    if (nseg > 0) {
+        for (int i = 0; i < nseg; i++)
+            copy_len += segs[i].xdata ? 26 : 14;
+        copy_len += 3;
+    }
     int copy_start = code_total;
     int data_base = copy_start + copy_len;
     int d_off = 0;
@@ -407,20 +436,45 @@ int c51_write_hex(FILE *fp, const ObjFile *obj)
     }
 
     /* ── 复制代码 + 数据 ── */
-    for (int i = 0; i < nseg; i++) {
-        unsigned char c[14];
-        c[0] = 0x78; c[1] = segs[i].dest & 0xFF;              /* MOV R0,#dest   */
-        c[2] = 0x90; c[3] = (segs[i].src >> 8) & 0xFF;
-        c[4] = segs[i].src & 0xFF;                            /* MOV DPTR,#src  */
-        c[5] = 0x79; c[6] = segs[i].len & 0xFF;               /* MOV R1,#len    */
-        c[7] = 0xE4; c[8] = 0x93; c[9] = 0xF6;                /* CLR A; MOVC A,@A+DPTR; MOV @R0,A */
-        c[10] = 0x08; c[11] = 0xA3;                           /* INC R0; INC DPTR */
-        c[12] = 0xD9; c[13] = (unsigned char)(-7);            /* DJNZ R1, loop  */
-        hex_emit_line(fp, (unsigned)(copy_start + i * 14), c, 14);
-    }
-    if (nseg > 0) {
-        unsigned char tail[3] = { 0x02, (main_addr >> 8) & 0xFF, main_addr & 0xFF };
-        hex_emit_line(fp, (unsigned)(copy_start + nseg * 14), tail, 3);
+    {
+        int cpos = copy_start;
+        for (int i = 0; i < nseg; i++) {
+            if (!segs[i].xdata) {
+                unsigned char c[14];
+                c[0] = 0x78; c[1] = segs[i].dest & 0xFF;              /* MOV R0,#dest   */
+                c[2] = 0x90; c[3] = (segs[i].src >> 8) & 0xFF;
+                c[4] = segs[i].src & 0xFF;                            /* MOV DPTR,#src  */
+                c[5] = 0x79; c[6] = segs[i].len & 0xFF;               /* MOV R1,#len    */
+                c[7] = 0xE4; c[8] = 0x93; c[9] = 0xF6;                /* CLR A; MOVC A,@A+DPTR; MOV @R0,A */
+                c[10] = 0x08; c[11] = 0xA3;                           /* INC R0; INC DPTR */
+                c[12] = 0xD9; c[13] = (unsigned char)(-7);            /* DJNZ R1, loop  */
+                hex_emit_line(fp, (unsigned)cpos, c, 14);
+                cpos += 14;
+            } else {
+                unsigned char c[26];
+                c[0] = 0xC0; c[1] = 0xA0;                             /* PUSH P2 */
+                c[2] = 0x78; c[3] = segs[i].dest & 0xFF;              /* MOV R0,#dest_lo */
+                c[4] = 0x75; c[5] = 0xA0; c[6] = (segs[i].dest >> 8) & 0xFF; /* MOV P2,#dest_hi */
+                c[7] = 0x90; c[8] = (segs[i].src >> 8) & 0xFF;
+                c[9] = segs[i].src & 0xFF;                            /* MOV DPTR,#src */
+                c[10] = 0x79; c[11] = segs[i].len & 0xFF;             /* MOV R1,#len */
+                c[12] = 0xE4;                                         /* loop: CLR A */
+                c[13] = 0x93;                                         /* MOVC A,@A+DPTR */
+                c[14] = 0xF2;                                         /* MOVX @R0,A */
+                c[15] = 0xA3;                                         /* INC DPTR */
+                c[16] = 0x08;                                         /* INC R0 */
+                c[17] = 0xB8; c[18] = 0x00; c[19] = 0x02;             /* CJNE R0,#0,+2 */
+                c[20] = 0x05; c[21] = 0xA0;                           /* INC P2 */
+                c[22] = 0xD9; c[23] = 0xF4;                           /* DJNZ R1, loop */
+                c[24] = 0xD0; c[25] = 0xA0;                           /* POP P2 */
+                hex_emit_line(fp, (unsigned)cpos, c, 26);
+                cpos += 26;
+            }
+        }
+        if (nseg > 0) {
+            unsigned char tail[3] = { 0x02, (main_addr >> 8) & 0xFF, main_addr & 0xFF };
+            hex_emit_line(fp, (unsigned)cpos, tail, 3);
+        }
     }
     for (int i = 0; i < nseg; i++)
         hex_emit_line(fp, (unsigned)segs[i].src, segs[i].bytes, segs[i].len);

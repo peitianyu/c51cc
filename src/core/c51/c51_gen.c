@@ -140,6 +140,42 @@ ObjFile *c51_gen(SSAUnit *unit) {
             c51_emit_asm_text(tsec, "_icall_tramp:\n    CLR A\n    JMP @A+DPTR\n");
         }
     }
+    if (ctx->needs_swcall) {
+        int ssec_idx = obj_add_section(ctx->obj, "?PR?", SEC_CODE, 0, 1);
+        Section* ssec = obj_get_section(ctx->obj, ssec_idx);
+        if (ssec) {
+            obj_add_symbol(ctx->obj, "swcall", SYM_FUNC, ssec_idx, 0, 0, SYM_FLAG_GLOBAL);
+            const char *swasm =
+                "_swcall:\n"
+                "    POP ACC\n"
+                "    POP B\n"
+                "    PUSH DPL\n"
+                "    PUSH DPH\n"
+                "    PUSH ACC\n"
+                "    PUSH B\n"
+                "    MOV A, __c51_swsp\n"
+                "    MOV B, A\n"
+                "    ADD A, B\n"
+                "    MOV DPL, A\n"
+                "    MOV A, #0FCH\n"
+                "    ADDC A, #0\n"
+                "    MOV DPH, A\n"
+                "    POP ACC\n"
+                "    MOVX @DPTR, A\n"
+                "    INC DPTR\n"
+                "    POP ACC\n"
+                "    MOVX @DPTR, A\n"
+                "    MOV A, __c51_swsp\n"
+                "    INC A\n"
+                "    MOV __c51_swsp, A\n"
+                "    POP DPH\n"
+                "    POP DPL\n"
+                "    CLR A\n"
+                "    JMP @A+DPTR\n";
+            c51_emit_asm_text(ssec, swasm);
+        }
+    }
+
     if (getenv("C51CC_REGDEBUG"))
         fprintf(stderr, "[c51_gen] C51CC_NO_OPT=%s\n", getenv("C51CC_NO_OPT") ? getenv("C51CC_NO_OPT") : "NULL");
     if (!getenv("C51CC_NO_OPT")) c51_optimize(ctx, ctx->obj);

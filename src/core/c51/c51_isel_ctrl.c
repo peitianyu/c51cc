@@ -442,9 +442,7 @@ void emit_phi_copies_for_edge(ISelContext* isel, int pred_id, int succ_id, Instr
         for (int i = 0; i < copy_count; i++) {
             if (!need_snap[i]) continue;
             if (copies[i].src_kind == 1 && copies[i].src_reg == ACC_REG) {
-                char tref[192];
-                phi_format_ref(tref, sizeof(tref), tmp_sym, snap_off[i]);
-                isel_emit(isel, "MOV", tref, "A", NULL);
+                emit_store_symbol_byte(isel, tmp_sym, snap_off[i], "A", NULL);
                 copies[i].src_kind = 2;
                 snprintf(copies[i].src_sym, sizeof(copies[i].src_sym), "%s", tmp_sym);
                 copies[i].src_off = snap_off[i];
@@ -456,13 +454,11 @@ void emit_phi_copies_for_edge(ISelContext* isel, int pred_id, int succ_id, Instr
         for (int i = 0; i < copy_count; i++) {
             if (!need_snap[i]) continue;
             if (copies[i].src_kind == 1 && copies[i].src_reg == ACC_REG) continue;
-            char tref[192];
-            phi_format_ref(tref, sizeof(tref), tmp_sym, snap_off[i]);
             if (copies[i].src_kind == 1) {
-                isel_emit(isel, "MOV", tref, copies[i].src_op, NULL);
+                emit_store_symbol_byte(isel, tmp_sym, snap_off[i], copies[i].src_op, NULL);
             } else if (copies[i].src_kind == 2) {
                 phi_emit_load_byte(isel, copies[i].src_sym, copies[i].src_off, "A", ins);
-                isel_emit(isel, "MOV", tref, "A", NULL);
+                emit_store_symbol_byte(isel, tmp_sym, snap_off[i], "A", NULL);
             }
             copies[i].src_kind = 2;
             snprintf(copies[i].src_sym, sizeof(copies[i].src_sym), "%s", tmp_sym);
@@ -1536,16 +1532,107 @@ static void emit_indirect_callee_to_dptr(ISelContext* isel, Instr* ins, ValueNam
     }
 }
 
+static Func* find_unit_func_name(SSAUnit* unit, const char* name) {
+    if (!unit || !unit->funcs || !name) return NULL;
+    for (Iter it = list_iter(unit->funcs); !iter_end(it);) {
+        Func* f = iter_next(&it);
+        if (f && f->name && strcmp(f->name, name) == 0) return f;
+    }
+    return NULL;
+}
+
+static bool func_reaches_name_vis(SSAUnit* unit, const char* from, const char* target,
+                                 const char* visited[], int vcount) {
+    if (!from || !target) return false;
+    if (strcmp(from, target) == 0) return true;
+    for (int i = 0; i < vcount; i++) {
+        if (visited[i] && strcmp(visited[i], from) == 0) return false;
+    }
+    if (vcount >= 32) return false;
+    visited[vcount++] = from;
+    Func* f = find_unit_func_name(unit, from);
+    if (!f) return false;
+    for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+        Block* blk = iter_next(&bit);
+        if (!blk || !blk->instrs) continue;
+        for (Iter iit = list_iter(blk->instrs); !iter_end(iit);) {
+            Instr* ins = iter_next(&iit);
+            if (!ins || ins->op != IROP_CALL || !ins->labels || ins->labels->len < 1) continue;
+            if (ins->labels->len > 1 &&
+                strcmp((const char*)list_get(ins->labels, 1), "indirect") == 0) continue;
+            const char* callee = (const char*)list_get(ins->labels, 0);
+            if (!callee) continue;
+            if (strcmp(callee, target) == 0) return true;
+            if (func_reaches_name_vis(unit, callee, target, visited, vcount)) return true;
+        }
+    }
+    return false;
+}
+
+static bool func_reaches_name(SSAUnit* unit, const char* from, const char* target, int depth) {
+    (void)depth;
+    const char* visited[32];
+    memset(visited, 0, sizeof(visited));
+    return func_reaches_name_vis(unit, from, target, visited, 0);
+}
+
+bool c51_call_edge_is_recursive(ISelContext* isel, Func* caller, const char* callee_name) {
+    if (!isel || !isel->ctx || !isel->ctx->unit || !caller || !caller->name || !callee_name)
+        return false;
+    if (strcmp(callee_name, caller->name) == 0) return true;
+    return func_reaches_name(isel->ctx->unit, callee_name, caller->name, 0);
+}
+
+bool c51_func_is_recursive(ISelContext* isel, Func* func) {
+    if (!isel || !isel->ctx || !func) return false;
+    for (Iter bit = list_iter(func->blocks); !iter_end(bit);) {
+        Block* blk = iter_next(&bit);
+        if (!blk || !blk->instrs) continue;
+        for (Iter iit = list_iter(blk->instrs); !iter_end(iit);) {
+            Instr* ins = iter_next(&iit);
+            if (!ins || ins->op != IROP_CALL || !ins->labels || ins->labels->len < 1) continue;
+            if (ins->labels->len > 1 &&
+                strcmp((const char*)list_get(ins->labels, 1), "indirect") == 0) continue;
+            const char* callee = (const char*)list_get(ins->labels, 0);
+            if (callee && c51_call_edge_is_recursive(isel, func, callee)) return true;
+        }
+    }
+    return false;
+}
+
+bool c51_name_is_recursive(ISelContext* isel, const char* fname) {
+    if (!isel || !isel->ctx || !isel->ctx->unit || !fname) return false;
+    Func* f = find_unit_func_name(isel->ctx->unit, fname);
+    if (!f) return false;
+    return c51_func_is_recursive(isel, f);
+}
+
+int c51_rec_slot_for_func(ISelContext* isel, Func* func) {
+    if (!isel || !isel->ctx || !isel->ctx->unit || !isel->ctx->unit->funcs || !func) return 0;
+    int slot = 0;
+    for (Iter it = list_iter(isel->ctx->unit->funcs); !iter_end(it);) {
+        Func* f = iter_next(&it);
+        if (!f) continue;
+        if (f == func) break;
+        if (c51_func_is_recursive(isel, f)) slot++;
+    }
+    return slot % 4;
+}
+
 static void rec_emit_addr(ISelContext* isel, const char* depth, int off) {
-    char offs[16];
-    snprintf(offs, sizeof(offs), "#%d", off);
-    isel_emit(isel, "MOV", "A", depth, NULL);
-    isel_emit(isel, "MOV", "B", "#32", NULL);
+    /* XRAM 递归保存区: 0x2000 + slot*0x4000 + depth*64 + off (4 槽, 每槽 256 层) */
+    int base = 0x2000 + (isel ? (isel->rec_slot & 0x03) * 0x4000 : 0);
+    int addv = base + off;
+    char loimm[16], hiimm[16];
+    snprintf(loimm, sizeof(loimm), "#%d", addv & 0xFF);
+    snprintf(hiimm, sizeof(hiimm), "#%d", (addv >> 8) & 0xFF);
+    emit_load_symbol_byte(isel, depth, 0, "A", NULL);
+    isel_emit(isel, "MOV", "B", "#64", NULL);
     isel_emit(isel, "MUL", "AB", NULL, NULL);
-    isel_emit(isel, "ADD", "A", offs, NULL);
+    isel_emit(isel, "ADD", "A", loimm, NULL);
     isel_emit(isel, "MOV", "DPL", "A", NULL);
     isel_emit(isel, "MOV", "A", "B", NULL);
-    isel_emit(isel, "ADDC", "A", "#32", NULL);
+    isel_emit(isel, "ADDC", "A", hiimm, NULL);
     isel_emit(isel, "MOV", "DPH", "A", NULL);
 }
 
@@ -1553,56 +1640,64 @@ static void rec_save_restore_locals(ISelContext* isel, bool save) {
     if (!isel || !isel->ctx || !isel->ctx->obj || !isel->rec_depth_sym) return;
     const char* depth = isel->rec_depth_sym;
     ObjFile* obj = isel->ctx->obj;
-    typedef struct { const char* name; int size; int sec; } RSym;
+    typedef struct { const char* name; int size; int off; int sec_kind; } RSym;
     RSym syms[64];
     int ns = 0, total = 0;
     int count = (int)obj->symbols->len;
-    for (int i = 0; i < count && ns < 64; i++) {
+    int start = isel->rec_sym_start;
+    if (start < 0) start = 0;
+    for (int i = start; i < count && ns < 64; i++) {
         Symbol* s = (Symbol*)list_get(obj->symbols, i);
         if (!s || !s->name || s->kind != SYM_DATA || s->section < 0) continue;
         if (!(s->flags & SYM_FLAG_LOCAL)) continue;
-        if (s->name[0] == '_' && s->name[1] == '_') {
-            if (strncmp(s->name, "__phi_", 6) == 0) continue;
-        } else continue;
+        if (strncmp(s->name, "__phi_", 6) == 0) continue;
+        if (strcmp(s->name, "__c51_lscr") == 0) continue;
+        if (strcmp(s->name, "__c51_swsp") == 0) continue;
         Section* sec = obj_get_section(obj, s->section);
-        if (!sec || (sec->kind != SEC_DATA && sec->kind != SEC_IDATA)) continue;
+        if (!sec || (sec->kind != SEC_DATA && sec->kind != SEC_IDATA &&
+                     sec->kind != SEC_XDATA)) continue;
         if (s->size <= 0) continue;
-        if (s->name[0] != '_') continue;
-        if (strncmp(s->name, "__arg_", 6) != 0 &&
-            strncmp(s->name, "__spill_", 8) != 0 &&
-            strncmp(s->name, "__param_", 8) != 0) continue;
+        if (total + s->size > 64) continue;
         syms[ns].name = s->name;
         syms[ns].size = s->size;
-        syms[ns].sec = s->section;
+        syms[ns].off = total;
+        syms[ns].sec_kind = (int)sec->kind;
         total += s->size;
         ns++;
     }
-    if (total > 32) total = 32;
     if (save) {
         int off = 0;
-        for (int k = 0; k < ns && off < total; k++) {
-            for (int b = 0; b < syms[k].size && off < total; b++, off++) {
-                char ref[256];
-                if (b == 0) snprintf(ref, sizeof(ref), "%s", syms[k].name);
-                else snprintf(ref, sizeof(ref), "(%s + %d)", syms[k].name, b);
-                rec_emit_addr(isel, depth, off);
-                isel_emit(isel, "MOV", "A", ref, NULL);
-                isel_emit(isel, "MOVX", "@DPTR", "A", NULL);
+        c51_long_ensure_scratch(isel);
+        char tmp_ref[64];
+        c51_long_scratch_ref(14, tmp_ref, sizeof(tmp_ref));
+        for (int k = 0; k < ns; k++) {
+            for (int b = 0; b < syms[k].size; b++, off++) {
+                if (syms[k].sec_kind == (int)SEC_XDATA) {
+                    emit_load_symbol_byte(isel, syms[k].name, b, "A", NULL);
+                    isel_emit(isel, "MOV", tmp_ref, "A", NULL);
+                    rec_emit_addr(isel, depth, off);
+                    isel_emit(isel, "MOV", "A", tmp_ref, NULL);
+                    isel_emit(isel, "MOVX", "@DPTR", "A", NULL);
+                } else {
+                    rec_emit_addr(isel, depth, off);
+                    emit_load_symbol_byte(isel, syms[k].name, b, "A", NULL);
+                    isel_emit(isel, "MOVX", "@DPTR", "A", NULL);
+                }
             }
         }
-        isel_emit(isel, "INC", depth, NULL, NULL);
+        emit_load_symbol_byte(isel, depth, 0, "A", NULL);
+        isel_emit(isel, "INC", "A", NULL, NULL);
+        emit_store_symbol_byte(isel, depth, 0, "A", NULL);
     } else {
-        isel_emit(isel, "DEC", depth, NULL, NULL);
+        emit_load_symbol_byte(isel, depth, 0, "A", NULL);
+        isel_emit(isel, "DEC", "A", NULL, NULL);
+        emit_store_symbol_byte(isel, depth, 0, "A", NULL);
         int off = total - 1;
-        for (int k = ns - 1; k >= 0 && off >= 0; k--) {
-            int sb = syms[k].size - 1;
-            for (int b = sb; b >= 0 && off >= 0; b--, off--) {
-                char ref[256];
-                if (b == 0) snprintf(ref, sizeof(ref), "%s", syms[k].name);
-                else snprintf(ref, sizeof(ref), "(%s + %d)", syms[k].name, b);
+        for (int k = ns - 1; k >= 0; k--) {
+            for (int b = syms[k].size - 1; b >= 0; b--, off--) {
                 rec_emit_addr(isel, depth, off);
                 isel_emit(isel, "MOVX", "A", "@DPTR", NULL);
-                isel_emit(isel, "MOV", ref, "A", NULL);
+                emit_store_symbol_byte(isel, syms[k].name, b, "A", NULL);
             }
         }
     }
@@ -1816,14 +1911,22 @@ void emit_call_instr(ISelContext* isel, Instr* ins, Instr* next) {
     if (indirect && callee_val > 0) {
         isel_emit(isel, "LCALL", "_icall_tramp", NULL, instr_to_ssa_str(ins));
     } else {
-        bool self_rec = isel->ctx && isel->ctx->current_func &&
-                        isel->ctx->current_func->name &&
-                        strcmp(fname, isel->ctx->current_func->name) == 0;
-        if (self_rec) rec_save_restore_locals(isel, true);
-        char callee[256];
-        snprintf(callee, sizeof(callee), "_%s", fname);
-        isel_emit(isel, "LCALL", callee, NULL, instr_to_ssa_str(ins));
-        if (self_rec) rec_save_restore_locals(isel, false);
+        bool rec_call = isel->ctx && isel->ctx->current_func &&
+                        c51_call_edge_is_recursive(isel, isel->ctx->current_func, fname);
+        bool sw_callee = c51_name_is_recursive(isel, fname);
+        if (rec_call) rec_save_restore_locals(isel, true);
+        if (sw_callee) {
+            if (isel->ctx) isel->ctx->needs_swcall = 1;
+            char dptr_op[256];
+            snprintf(dptr_op, sizeof(dptr_op), "#_%s", fname);
+            isel_emit(isel, "MOV", "DPTR", dptr_op, NULL);
+            isel_emit(isel, "LCALL", "_swcall", NULL, instr_to_ssa_str(ins));
+        } else {
+            char callee[256];
+            snprintf(callee, sizeof(callee), "_%s", fname);
+            isel_emit(isel, "LCALL", callee, NULL, instr_to_ssa_str(ins));
+        }
+        if (rec_call) rec_save_restore_locals(isel, false);
     }
 
     if (ins->dest > 0) {
@@ -1897,8 +2000,43 @@ void emit_call_instr(ISelContext* isel, Instr* ins, Instr* next) {
     }
 }
 
+static void emit_sw_return(ISelContext* isel, Instr* ins) {
+    char* ssa = instr_to_ssa_str(ins);
+    isel_emit(isel, "MOV", "A", "__c51_swsp", ssa);
+    if (ssa) free(ssa);
+    isel_emit(isel, "DEC", "A", NULL, NULL);
+    isel_emit(isel, "MOV", "__c51_swsp", "A", NULL);
+    isel_emit(isel, "MOV", "B", "A", NULL);
+    isel_emit(isel, "ADD", "A", "B", NULL);
+    isel_emit(isel, "MOV", "DPL", "A", NULL);
+    isel_emit(isel, "MOV", "A", "#0FCH", NULL);
+    isel_emit(isel, "ADDC", "A", "#0", NULL);
+    isel_emit(isel, "MOV", "DPH", "A", NULL);
+    isel_emit(isel, "MOVX", "A", "@DPTR", NULL);
+    isel_emit(isel, "MOV", "B", "A", NULL);
+    isel_emit(isel, "INC", "DPTR", NULL, NULL);
+    isel_emit(isel, "MOVX", "A", "@DPTR", NULL);
+    isel_emit(isel, "MOV", "DPH", "A", NULL);
+    isel_emit(isel, "MOV", "A", "B", NULL);
+    isel_emit(isel, "MOV", "DPL", "A", NULL);
+    isel_emit(isel, "CLR", "A", NULL, NULL);
+    isel_emit(isel, "JMP", "@A+DPTR", NULL, NULL);
+}
+
+static void emit_function_ret(ISelContext* isel, Instr* ins) {
+    if (isel && isel->ctx && isel->ctx->current_func &&
+        c51_func_is_recursive(isel, isel->ctx->current_func)) {
+        emit_sw_return(isel, ins);
+        return;
+    }
+    isel_emit(isel, "RET", NULL, NULL, instr_to_ssa_str(ins));
+}
+
 void emit_ret(ISelContext* isel, Instr* ins) {
     if (isel && isel->ctx && isel->ctx->current_func && isel->ctx->current_func->is_interrupt) {
+        Func* ifunc = isel->ctx->current_func;
+        int isr_flags = c51_isr_scratch_flags(isel, ifunc);
+        c51_isr_emit_scratch_save(isel, ifunc, isr_flags, false);
         for (int r = 7; r >= 0; r--) {
             char rbuf[8];
             snprintf(rbuf, sizeof(rbuf), "%d", r);
@@ -1934,7 +2072,11 @@ void emit_ret(ISelContext* isel, Instr* ins) {
                 isel_emit(isel, "MOV", isel_reg_name(4 + i), ib, NULL);
             }
         }
-        isel_emit(isel, "RET", NULL, NULL, ssa);
+        if (isel && isel->ctx && isel->ctx->current_func &&
+            c51_func_is_recursive(isel, isel->ctx->current_func))
+            emit_sw_return(isel, ins);
+        else
+            isel_emit(isel, "RET", NULL, NULL, ssa);
         if (ssa) free(ssa);
         return;
     }
@@ -1954,7 +2096,7 @@ void emit_ret(ISelContext* isel, Instr* ins) {
                 isel_emit(isel, "MOV", "A", ref, NULL);
                 isel_emit(isel, "MOV", isel_reg_name(4 + i), "A", NULL);
             }
-            isel_emit(isel, "RET", NULL, NULL, instr_to_ssa_str(ins));
+            emit_function_ret(isel, ins);
             return;
         }
         const char* ret_lo = isel_get_extended_lo_reg(isel, ret_val, ret_size);
@@ -1986,5 +2128,5 @@ void emit_ret(ISelContext* isel, Instr* ins) {
         }
     }
 
-    isel_emit(isel, "RET", NULL, NULL, instr_to_ssa_str(ins));
+    emit_function_ret(isel, ins);
 }

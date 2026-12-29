@@ -136,7 +136,7 @@ static bool linscan_reg_live_at(ISelContext* isel, int reg) {
     if (!isel || !isel->ctx) return false;
     C51GenContext* ctx = isel->ctx;
     if (ctx->linscan_iv_count <= 0) return false;
-    int idx = isel->global_instr_idx;
+    int idx = isel->global_instr_idx > 0 ? isel->global_instr_idx - 1 : 0;
     for (int k = 0; k < ctx->linscan_iv_count; k++) {
         int iv_reg = ctx->linscan_iv_reg[k];
         if (iv_reg < 0 || iv_reg == ACC_REG || iv_reg == SPILL_REG) continue;
@@ -183,9 +183,19 @@ static void free_indirect_scratch_reg(ISelContext* isel, int reg, const char* re
     free_temp_reg(isel, reg, 1);
 }
 
+static int mem_space_from_section_kind(SectionKind kind) {
+    switch (kind) {
+        case SEC_DATA:  return 1;
+        case SEC_IDATA: return 2;
+        case SEC_PDATA: return 3;
+        case SEC_XDATA: return 4;
+        case SEC_CODE:  return 6;
+        default:        return 0;
+    }
+}
+
 static int resolve_ptr_space(ISelContext* isel, ValueName ptr, Ctype* ptr_type) {
     int sp = get_mem_space(ptr_type);
-    if (sp != 0) return sp;
     if (!isel || !isel->ctx || !isel->ctx->current_func || ptr <= 0) return sp;
     ValueName v = ptr;
     for (int depth = 0; depth < 16; depth++) {
@@ -199,7 +209,27 @@ static int resolve_ptr_space(ISelContext* isel, ValueName ptr, Ctype* ptr_type) 
             ValueName lhs = *(ValueName*)list_get(def->args, 0);
             if (lhs > 0) { v = lhs; continue; }
         }
-        if (def->type) sp = get_mem_space(def->type);
+        if (def->op == IROP_ADDR) {
+            const char* sym = NULL;
+            if (def->labels && def->labels->len > 0) {
+                const char* lbl = (const char*)list_get(def->labels, 0);
+                if (lbl) sym = (lbl[0] == '@') ? lbl + 1 : lbl;
+            }
+            if (!sym && isel->ctx->value_to_addr) {
+                char* k = int_to_key(def->dest);
+                sym = (const char*)dict_get(isel->ctx->value_to_addr, k);
+                free(k);
+            }
+            if (sym) {
+                int s2 = mem_space_from_section_kind(get_symbol_section_kind(isel, sym));
+                if (s2 != 0) return s2;
+            }
+            break;
+        }
+        if (def->type) {
+            int s2 = get_mem_space(def->type);
+            if (s2 != 0) sp = s2;
+        }
         break;
     }
     return sp;
@@ -401,6 +431,21 @@ static bool emit_long_ptr_load(ISelContext* isel, Instr* ins, ValueName ptr,
     return true;
 }
 
+static void format_ptr_spill_operand_xdata(ISelContext* isel, const char* psym, int idx,
+                                            char* out, size_t out_size, Instr* ins) {
+    if (!isel || !psym || !out || out_size == 0) return;
+    if (get_symbol_section_kind(isel, psym) == SEC_XDATA) {
+        c51_long_ensure_scratch(isel);
+        emit_load_symbol_byte(isel, psym, idx, "A", ins);
+        char ref[64];
+        c51_long_scratch_ref(12 + idx, ref, sizeof(ref));
+        isel_emit(isel, "MOV", ref, "A", NULL);
+        snprintf(out, out_size, "%s", ref);
+        return;
+    }
+    c51_fmt_ref(out, out_size, psym, idx);
+}
+
 static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueName ptr) {
     Ctype* ptr_type = get_value_type(isel, ptr);
     if (!ptr_type || ptr_type->type != CTYPE_PTR) return false;
@@ -421,8 +466,8 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
         }
         if (!psym) psym = lookup_value_addr_symbol(isel, ptr);
         if (psym && ptr_abi_size <= 2) {
-            c51_fmt_ref(ptr_spill_lo, sizeof(ptr_spill_lo), psym, 0);
-            c51_fmt_ref(ptr_spill_hi, sizeof(ptr_spill_hi), psym, 1);
+            format_ptr_spill_operand_xdata(isel, psym, 0, ptr_spill_lo, sizeof(ptr_spill_lo), ins);
+            format_ptr_spill_operand_xdata(isel, psym, 1, ptr_spill_hi, sizeof(ptr_spill_hi), NULL);
             ptr_mem_lo = ptr_spill_lo;
             ptr_mem_hi = ptr_spill_hi;
             ptr_reg = -2;
@@ -678,8 +723,8 @@ static bool emit_store_to_pointer_value(ISelContext* isel, Instr* ins, ValueName
         }
         if (!psym) psym = lookup_value_addr_symbol(isel, ptr);
         if (psym && ptr_abi_size <= 2) {
-            c51_fmt_ref(ptr_spill_lo, sizeof(ptr_spill_lo), psym, 0);
-            c51_fmt_ref(ptr_spill_hi, sizeof(ptr_spill_hi), psym, 1);
+            format_ptr_spill_operand_xdata(isel, psym, 0, ptr_spill_lo, sizeof(ptr_spill_lo), ins);
+            format_ptr_spill_operand_xdata(isel, psym, 1, ptr_spill_hi, sizeof(ptr_spill_hi), NULL);
             ptr_mem_lo = ptr_spill_lo;
             ptr_mem_hi = ptr_spill_hi;
             ptr_reg = -2;
@@ -692,16 +737,11 @@ static bool emit_store_to_pointer_value(ISelContext* isel, Instr* ins, ValueName
     int ptr_space = resolve_ptr_space(isel, ptr, ptr_type);
 
     char vbytes[4][192];
-    bool long_val = (store_size > 2);
-    if (long_val) {
-        c51_long_ensure_scratch(isel);
-        c51_long_stage_value(isel, val, store_size, 0, ins);
-        for (int b = 0; b < store_size; b++)
-            c51_long_scratch_ref(b, vbytes[b], sizeof(vbytes[b]));
-    } else {
-        for (int b = 0; b < store_size; b++)
-            spilled_fallback_operand(isel, val, b, vbytes[b], sizeof(vbytes[b]));
-    }
+    /* 始终暂存值字节到固定暂存区, 兼容 XDATA 溢出值及指针 scratch 重叠 */
+    c51_long_ensure_scratch(isel);
+    c51_long_stage_value(isel, val, store_size, 0, ins);
+    for (int b = 0; b < store_size; b++)
+        c51_long_scratch_ref(b, vbytes[b], sizeof(vbytes[b]));
 
     int scratch_reg = -1;
     const char* scratch = NULL;
@@ -872,15 +912,33 @@ static bool emit_offset_spilled_fallback(ISelContext* isel, Instr* ins,
                                          int scale, const char* dst_sym) {
     if (!isel || !dst_sym) return false;
     if (scale <= 0) scale = 1;
-    char dst_lo[192], dst_hi[192];
-    c51_fmt_ref(dst_lo, sizeof(dst_lo), dst_sym, 0);
-    c51_fmt_ref(dst_hi, sizeof(dst_hi), dst_sym, 1);
+    c51_long_ensure_scratch(isel);
+    char r12[64], r13[64], r14[64], r15[64];
+    c51_long_scratch_ref(12, r12, sizeof(r12));
+    c51_long_scratch_ref(13, r13, sizeof(r13));
+    c51_long_scratch_ref(14, r14, sizeof(r14));
+    c51_long_scratch_ref(15, r15, sizeof(r15));
 
-    char base_lo[192], base_hi[192];
-    int base_reg = isel_get_value_reg(isel, base);
-    if (base_reg >= 0 && base_reg < 8) {
-        snprintf(base_lo, sizeof(base_lo), "%s", isel_reg_name(base_reg + 1));
-        snprintf(base_hi, sizeof(base_hi), "%s", isel_reg_name(base_reg));
+    /* 1. base 低/高字节 -> scratch12/13 (兼容寄存器/常量/XDATA 溢出/符号地址) */
+    int64_t bimm = 0;
+    bool bconst = try_get_value_const(isel, base, &bimm);
+    int base_reg = bconst ? -1 : isel_get_value_reg(isel, base);
+    if (bconst) {
+        char lo[16], hi[16];
+        snprintf(lo, sizeof(lo), "#%d", (int)(bimm & 0xFF));
+        snprintf(hi, sizeof(hi), "#%d", (int)((bimm >> 8) & 0xFF));
+        isel_emit(isel, "MOV", "A", lo, NULL);
+        isel_emit(isel, "MOV", r12, "A", NULL);
+        isel_emit(isel, "MOV", "A", hi, NULL);
+        isel_emit(isel, "MOV", r13, "A", NULL);
+    } else if (base_reg >= 0 && base_reg < 8) {
+        int bsize = get_value_size(isel, base);
+        int rlo = (bsize == 2) ? base_reg + 1 : base_reg;
+        int rhi = (bsize == 2) ? base_reg : (base_reg + 1 < 8 ? base_reg + 1 : base_reg);
+        isel_emit(isel, "MOV", "A", isel_reg_name(rlo), NULL);
+        isel_emit(isel, "MOV", r12, "A", NULL);
+        isel_emit(isel, "MOV", "A", isel_reg_name(rhi), NULL);
+        isel_emit(isel, "MOV", r13, "A", NULL);
     } else if (base_reg == SPILL_REG) {
         const char* bsym = NULL;
         if (isel->ctx && isel->ctx->value_to_spill) {
@@ -890,64 +948,64 @@ static bool emit_offset_spilled_fallback(ISelContext* isel, Instr* ins,
         }
         if (!bsym) bsym = lookup_value_addr_symbol(isel, base);
         if (!bsym) return false;
-        c51_fmt_ref(base_lo, sizeof(base_lo), bsym, 0);
-        c51_fmt_ref(base_hi, sizeof(base_hi), bsym, 1);
+        emit_load_symbol_byte(isel, bsym, 0, "A", NULL);
+        isel_emit(isel, "MOV", r12, "A", NULL);
+        emit_load_symbol_byte(isel, bsym, 1, "A", NULL);
+        isel_emit(isel, "MOV", r13, "A", NULL);
     } else {
         const char* bsym = lookup_value_addr_symbol(isel, base);
         if (!bsym) return false;
         char dptr[256];
         snprintf(dptr, sizeof(dptr), "#%s", bsym);
         isel_emit(isel, "MOV", "DPTR", dptr, NULL);
-        snprintf(base_lo, sizeof(base_lo), "DPL");
-        snprintf(base_hi, sizeof(base_hi), "DPH");
+        isel_emit(isel, "MOV", "A", "DPL", NULL);
+        isel_emit(isel, "MOV", r12, "A", NULL);
+        isel_emit(isel, "MOV", "A", "DPH", NULL);
+        isel_emit(isel, "MOV", r13, "A", NULL);
     }
 
-    if (idx_is_imm) {
-        int total = (int)(idx_imm * scale);
+    /* 2. 加上 idx * scale */
+    int64_t cidx = 0;
+    bool idx_const = idx_is_imm || try_get_value_const(isel, idx, &cidx);
+    if (idx_is_imm) cidx = idx_imm;
+    if (idx_const) {
+        int total = (int)(cidx * scale);
         int lo = total & 0xFF, hi = (total >> 8) & 0xFF;
-        char slo[16], shi[16];
-        snprintf(slo, sizeof(slo), "#%d", lo);
-        snprintf(shi, sizeof(shi), "#%d", hi);
-        isel_emit(isel, "MOV", "A", base_lo, NULL);
-        isel_emit(isel, "ADD", "A", slo, NULL);
-        isel_emit(isel, "MOV", dst_lo, "A", NULL);
-        isel_emit(isel, "MOV", "A", base_hi, NULL);
-        isel_emit(isel, "ADDC", "A", shi, NULL);
-        isel_emit(isel, "MOV", dst_hi, "A", NULL);
-        return true;
+        if (lo != 0) {
+            char slo[16];
+            snprintf(slo, sizeof(slo), "#%d", lo);
+            isel_emit(isel, "MOV", "A", r12, NULL);
+            isel_emit(isel, "ADD", "A", slo, NULL);
+            isel_emit(isel, "MOV", r12, "A", NULL);
+        }
+        if (hi != 0 || lo != 0) {
+            char shi[16];
+            snprintf(shi, sizeof(shi), "#%d", hi);
+            isel_emit(isel, "MOV", "A", r13, NULL);
+            if (lo != 0) isel_emit(isel, "ADDC", "A", shi, NULL);
+            else isel_emit(isel, "ADD", "A", shi, NULL);
+            isel_emit(isel, "MOV", r13, "A", NULL);
+        }
+    } else {
+        c51_long_read_byte_a(isel, idx, 0, 2, NULL);
+        isel_emit(isel, "MOV", r14, "A", NULL);
+        c51_long_read_byte_a(isel, idx, 1, 2, NULL);
+        isel_emit(isel, "MOV", r15, "A", NULL);
+        for (int k = 0; k < scale; k++) {
+            isel_emit(isel, "MOV", "A", r12, NULL);
+            isel_emit(isel, "ADD", "A", r14, NULL);
+            isel_emit(isel, "MOV", r12, "A", NULL);
+            isel_emit(isel, "MOV", "A", r13, NULL);
+            isel_emit(isel, "ADDC", "A", r15, NULL);
+            isel_emit(isel, "MOV", r13, "A", NULL);
+        }
     }
 
-    const char* tmp = isel_alloc_phi_temp_symbol(isel, 2);
-    if (!tmp) return false;
-    char tmp_lo[192], tmp_hi[192];
-    c51_fmt_ref(tmp_lo, sizeof(tmp_lo), tmp, 0);
-    c51_fmt_ref(tmp_hi, sizeof(tmp_hi), tmp, 1);
-    isel_emit(isel, "CLR", "A", NULL, NULL);
-    isel_emit(isel, "MOV", tmp_lo, "A", NULL);
-    isel_emit(isel, "MOV", tmp_hi, "A", NULL);
-
-    char ilo[192], ihi[192];
-    spilled_fallback_operand(isel, idx, 0, ilo, sizeof(ilo));
-    spilled_fallback_operand(isel, idx, 1, ihi, sizeof(ihi));
-    if (strcmp(ilo, "A") == 0 || strcmp(ihi, "A") == 0) {
-        free((void*)tmp);
-        return false;
-    }
-    for (int k = 0; k < scale; k++) {
-        isel_emit(isel, "MOV", "A", tmp_lo, NULL);
-        isel_emit(isel, "ADD", "A", ilo, NULL);
-        isel_emit(isel, "MOV", tmp_lo, "A", NULL);
-        isel_emit(isel, "MOV", "A", tmp_hi, NULL);
-        isel_emit(isel, "ADDC", "A", ihi, NULL);
-        isel_emit(isel, "MOV", tmp_hi, "A", NULL);
-    }
-    isel_emit(isel, "MOV", "A", base_lo, NULL);
-    isel_emit(isel, "ADD", "A", tmp_lo, NULL);
-    isel_emit(isel, "MOV", dst_lo, "A", NULL);
-    isel_emit(isel, "MOV", "A", base_hi, NULL);
-    isel_emit(isel, "ADDC", "A", tmp_hi, NULL);
-    isel_emit(isel, "MOV", dst_hi, "A", NULL);
-    free((void*)tmp);
+    /* 3. 写回 dst 溢出槽 (支持 XDATA) */
+    isel_emit(isel, "MOV", "A", r12, NULL);
+    emit_store_symbol_byte(isel, dst_sym, 0, "A", ins);
+    isel_emit(isel, "MOV", "A", r13, NULL);
+    emit_store_symbol_byte(isel, dst_sym, 1, "A", NULL);
     return true;
 }
 
@@ -1483,23 +1541,48 @@ void emit_addr(ISelContext* isel, Instr* ins) {
         const char* dsym = lookup_value_addr_symbol(isel, ins->dest);
         if (dsym) {
             SectionKind dsec = get_symbol_section_kind(isel, dsym);
-            if (dsec == SEC_IDATA || dsec == SEC_DATA) {
-                char ref0[192], ref1[192], ref2[192];
-                c51_fmt_ref(ref0, sizeof(ref0), dsym, 0);
-                c51_fmt_ref(ref1, sizeof(ref1), dsym, 1);
-                c51_fmt_ref(ref2, sizeof(ref2), dsym, 2);
+            if (dsec == SEC_IDATA || dsec == SEC_DATA || dsec == SEC_XDATA) {
                 char dptr_val[256];
                 snprintf(dptr_val, sizeof(dptr_val), "#%s", var_name);
                 isel_emit(isel, "MOV", "DPTR", dptr_val, NULL);
-                isel_emit(isel, "MOV", ref0, "DPL", NULL);
-                isel_emit(isel, "MOV", ref1, "DPH", NULL);
+                if (dsec == SEC_IDATA || dsec == SEC_DATA) {
+                    char ref0[192], ref1[192], ref2[192];
+                    c51_fmt_ref(ref0, sizeof(ref0), dsym, 0);
+                    c51_fmt_ref(ref1, sizeof(ref1), dsym, 1);
+                    c51_fmt_ref(ref2, sizeof(ref2), dsym, 2);
+                    isel_emit(isel, "MOV", ref0, "DPL", NULL);
+                    isel_emit(isel, "MOV", ref1, "DPH", NULL);
+                    if (ptr_size >= 3) {
+                        SectionKind tsec = get_symbol_section_kind(isel, var_name);
+                        const char* tag_imm = "#0";
+                        if (tsec == SEC_XDATA) tag_imm = "#1";
+                        else if (tsec == SEC_CODE) tag_imm = "#255";
+                        isel_emit(isel, "MOV", ref2, tag_imm, NULL);
+                    }
+                    return;
+                }
+                /* XDATA 溢出槽: 先把 DPL/DPH/tag 存入固定 scratch, 再经
+                 * emit_store_symbol_byte 写入 (写入会重载 DPTR)。 */
+                c51_long_ensure_scratch(isel);
+                char s0[64], s1[64], s2[64];
+                c51_long_scratch_ref(12, s0, sizeof(s0));
+                c51_long_scratch_ref(13, s1, sizeof(s1));
+                c51_long_scratch_ref(14, s2, sizeof(s2));
+                isel_emit(isel, "MOV", "A", "DPL", NULL);
+                isel_emit(isel, "MOV", s0, "A", NULL);
+                isel_emit(isel, "MOV", "A", "DPH", NULL);
+                isel_emit(isel, "MOV", s1, "A", NULL);
                 if (ptr_size >= 3) {
                     SectionKind tsec = get_symbol_section_kind(isel, var_name);
-                    const char* tag_imm = "#0";
-                    if (tsec == SEC_XDATA) tag_imm = "#1";
-                    else if (tsec == SEC_CODE) tag_imm = "#255";
-                    isel_emit(isel, "MOV", ref2, tag_imm, NULL);
+                    int tag = 0;
+                    if (tsec == SEC_XDATA) tag = 1;
+                    else if (tsec == SEC_CODE) tag = 255;
+                    emit_store_symbol_imm_byte(isel, dsym, 2, tag, NULL);
                 }
+                isel_emit(isel, "MOV", "A", s0, NULL);
+                emit_store_symbol_byte(isel, dsym, 0, "A", ins);
+                isel_emit(isel, "MOV", "A", s1, NULL);
+                emit_store_symbol_byte(isel, dsym, 1, "A", NULL);
                 return;
             }
         }

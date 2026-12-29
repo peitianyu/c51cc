@@ -246,6 +246,24 @@ static void timer_tick_once(MCS251 *c, int which)
 {
     if (!timer_running(c, which))
         return;
+    /* TMOD 模式 2 (T0/T1): 8 位自动重装 — TLx 计数, 溢出后从 THx 重装 */
+    if (which == 0 || which == 1) {
+        int tmod = c->sfr[0x89 - 0x80];
+        int mode = (which == 0) ? (tmod & 0x03) : ((tmod >> 4) & 0x03);
+        if (mode == 2) {
+            uint16_t cnt = timer_cnt_get(c, which);
+            uint8_t tl = (uint8_t)(cnt & 0xFF);
+            uint8_t th = (uint8_t)(cnt >> 8);
+            if (tl == 0xFF) {
+                timer_overflow(c, which);
+                tl = th;  /* 自动重装值 = THx */
+            } else {
+                tl++;
+            }
+            timer_cnt_set(c, which, (uint16_t)(((uint16_t)th << 8) | tl));
+            return;
+        }
+    }
     uint16_t cnt = timer_cnt_get(c, which);
     cnt++;
     if (cnt == 0) {
@@ -711,13 +729,16 @@ void mcs251_soc_cycle(MCS251 *c)
         }
     }
 
-    /* 定时器 (预分频折算: 每 timer_period 周期计一次) */
-    for (int t = 0; t < 5; t++) {
-        uint32_t period = timer_period(c, t);
-        c->t_sub[t]++;
-        if (c->t_sub[t] >= period) {
-            c->t_sub[t] = 0;
-            timer_tick_once(c, t);
+    /* 定时器 (预分频折算: 每 timer_period 周期计一次)。
+     * ISR 执行期间冻结计时 (与 sim8051 模型一致, 保证中断触发确定性)。 */
+    if (!c->in_isr) {
+        for (int t = 0; t < 5; t++) {
+            uint32_t period = timer_period(c, t);
+            c->t_sub[t]++;
+            if (c->t_sub[t] >= period) {
+                c->t_sub[t] = 0;
+                timer_tick_once(c, t);
+            }
         }
     }
 

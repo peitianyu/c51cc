@@ -64,6 +64,7 @@ typedef struct ISelContext {
     /* 递归函数参数/溢出槽保存 (重入): 符号范围 + XDATA 深度计数符号 */
     int rec_sym_start, rec_sym_end;
     const char* rec_depth_sym;
+    int rec_slot;
 } ISelContext;
 
 /* 指令选择主入口 */

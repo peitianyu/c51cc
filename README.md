@@ -17,6 +17,13 @@
   - 完整中断支持：按实际写入寄存器集合保存/恢复、向量表、ISR 标志保存
   - 存储模型：`data`/`idata`/`xdata`/`edata`/`far`，`sfr`/`sbit` 与普通 `bit` 全局变量
   - 丰富的编码器与窥孔优化：SFR 直接寻址 RMW、位操作链抑制、分支/尾合并、far 地址重载消除等
+- **8051 后端 (`c51cc`)**
+  - 完整 8051 代码生成: `data`/`idata`/`xdata`/`code` 存储模型, `sfr`/`sbit`/`bit`,
+    `interrupt N using M` ISR (寄存器组切换 + R0-R7/共享 scratch 保护), 函数指针/间接调用
+  - long (32 位) 全链路 (含 `?C?LMUL`/`?C?SLDIV`/`?C?ULDIV` 运行时 helper) 与 16/32 位
+    select、比较、移位、乘除取模
+  - 递归/互递归: 共享 `_swcall` 软件返回地址栈 + 按函数隔离的 XRAM 局部栈帧
+  - IRAM 溢出自动降级 XDATA (溢出槽/局部数组/参数/phi 临时) 与 XDATA 全局初值复制
 - **输出格式**：AST、SSA IR、汇编、Intel HEX；支持多文件编译与链接
 - **独立仿真器 `sim251`**：零依赖纯 C99 MCS-251 解释器，支持定时器/中断/UART/端口，用于回归测试（详见 [sim251/README.md](sim251/README.md)）
 
@@ -24,7 +31,7 @@
 
 | 项目 | 结果 |
 |------|------|
-| `test/suite` 回归 | **126 OK / 0 FAIL** |
+| `test/suite` 回归 | **131 OK / 0 FAIL** |
 | `test/execute` 功能测试 | **106 PASS / 1 FAIL**（仅既有 `0041-queen` 超时基线） |
 | 尺寸对比（103 个可与 Keil 比较的用例） | Keil 13072B → `c251cc -O1` **10178B (77.9%)**，**0 个超标** |
 | 最紧用例 | `112_long_stress` 619B vs Keil 617B |
@@ -47,7 +54,7 @@ src/
   minitest_end.c, core/minitest.h   内置单元测试框架
 sim251/                  独立 MCS-251 指令级仿真器（C99，零依赖）
 test/
-  suite/                 126 个 C 语言回归用例（返回值断言）
+  suite/                 131 个 C 语言回归用例（返回值断言）
   execute/               107 个 C 功能测试（main 返回 0 = 通过）
   ssa/                   多文件/SSA 专项测试
   stc32g/                STC32G 硬件相关测试

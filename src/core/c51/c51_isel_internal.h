@@ -107,6 +107,12 @@ void c51_long_emit_mul(ISelContext* isel, Instr* ins, Instr* next);
 void c51_long_emit_divmod(ISelContext* isel, Instr* ins, Instr* next, bool want_mod, bool is_unsigned);
 void c51_long_emit_cmp(ISelContext* isel, Instr* ins, Instr* next,
                        ValueName lhs, ValueName rhs, int kind, bool is_unsigned);
+int c51_isr_scratch_flags(ISelContext* isel, Func* func);
+void c51_isr_emit_scratch_save(ISelContext* isel, Func* func, int flags, bool save);
+bool c51_call_edge_is_recursive(ISelContext* isel, Func* caller, const char* callee_name);
+bool c51_func_is_recursive(ISelContext* isel, Func* func);
+bool c51_name_is_recursive(ISelContext* isel, const char* fname);
+int c51_rec_slot_for_func(ISelContext* isel, Func* func);
 
 enum {
     C51_LONG_OP_ADD = 0,

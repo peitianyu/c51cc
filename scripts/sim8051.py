@@ -52,6 +52,7 @@ class CPU8051:
 
         # Timer / interrupt model state (minimal 8051 Timer0/1)
         self.in_isr = False
+        self.irq_inhibit = False
         self.t0_sub = 0
         self.t1_sub = 0
 
@@ -76,15 +77,23 @@ class CPU8051:
             tl_addr, th_addr, tf_bit = 0x8B, 0x8D, 0x80
         tl = self.sfr[tl_addr - 0x80]
         th = self.sfr[th_addr - 0x80]
-        if mode == 3:
-            # 8-bit auto-reload (C51/8051 mode 2 value is 2; keep 3 unused)
-            pass
         if mode == 2:
             nv = (tl + 1) & 0xFF
             if tl == 0xFF:
                 self.sfr[0x88 - 0x80] |= tf_bit
                 nv = th
             self.sfr[tl_addr - 0x80] = nv
+        elif (mode & 3) == 0:
+            # mode 0: 13-bit (TL low 5 bits + TH 8 bits)
+            ntl = (tl & 0x1F) + 1
+            if ntl > 0x1F:
+                ntl = 0
+                nth = (th + 1) & 0xFF
+                if th == 0xFF:
+                    self.sfr[0x88 - 0x80] |= tf_bit
+                th = nth
+            self.sfr[th_addr - 0x80] = th & 0xFF
+            self.sfr[tl_addr - 0x80] = (tl & 0xE0) | (ntl & 0x1F)
         else:
             cnt = ((th << 8) | tl) + 1
             if cnt > 0xFFFF:
@@ -109,6 +118,9 @@ class CPU8051:
             self._timer_tick(1)
 
     def _check_interrupts(self):
+        if self.irq_inhibit:
+            self.irq_inhibit = False
+            return
         if self.in_isr or self.halted:
             return
         ie = self.sfr[0xA8 - 0x80]
@@ -209,6 +221,9 @@ class CPU8051:
 
     def _write_sfr(self, addr, v):
         self.sfr[addr - 0x80] = v & 0xFF
+        # 8051: 写 IE/IP 或 RETI 后禁止立即响应下一条中断
+        if addr == 0xA8 or addr == 0xB8:
+            self.irq_inhibit = True
         # Update P flag after writing ACC or PSW
         if addr == 0xE0 or addr == 0xD0:
             self._set_p()
@@ -439,6 +454,7 @@ class CPU8051:
         elif op == 0x32:  # RETI
             self.pc = self._pop16()
             self.in_isr = False
+            self.irq_inhibit = True
 
         elif op == 0x33:  # RLC A
             cy = self._get_cy()

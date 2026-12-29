@@ -90,7 +90,7 @@ int alloc_temp_reg(ISelContext* isel, ValueName val, int size) {
 
     /* 检查该寄存器是否被 linscan 持久分配的活跃区间占用。
      * 临时值绝不能覆盖跨指令/跨块仍活跃的值 (如循环中的 phi 源/结果)。 */
-    int cur_idx = isel->global_instr_idx;
+    int cur_idx = isel->global_instr_idx > 0 ? isel->global_instr_idx - 1 : 0;
     C51GenContext* ctx = isel->ctx;
 
     for (int pass = 0; pass < 2; pass++) {

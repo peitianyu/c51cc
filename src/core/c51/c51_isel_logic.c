@@ -4,6 +4,8 @@
 #include <string.h>
 #include "c51_isel_regalloc.h"
 
+static int g_s16_xslot = 0;
+
 /* Save an operand into the B register so that it can be used as a 'direct'
  * address operand in CJNE.  The 8051 CJNE instruction only supports:
  *   CJNE A, #imm, rel
@@ -82,7 +84,19 @@ static const char* get_s16cmp_lo_operand(ISelContext* isel, ValueName val) {
     int base_reg = isel_get_value_reg(isel, val);
     if (base_reg == SPILL_REG) {
         const char* sym = lookup_value_addr_symbol(isel, val);
-        if (sym) return sym;   /* direct IDATA address = lo byte */
+        if (sym) {
+            if (get_symbol_section_kind(isel, sym) == SEC_XDATA) {
+                static char xref[8][64];
+                int slot = g_s16_xslot++ & 7;
+                c51_long_ensure_scratch(isel);
+                emit_load_symbol_byte(isel, sym, 0, "A", NULL);
+                c51_long_scratch_ref(8 + slot, xref[slot], sizeof(xref[slot]));
+                isel_emit(isel, "MOV", xref[slot], "A", NULL);
+                return xref[slot];
+            } else {
+                return sym;   /* direct IDATA/DATA address = lo byte */
+            }
+        }
     }
     if (base_reg >= 0 && base_reg < 8) {
         if (actual_size <= 1) return isel_reg_name(base_reg);
@@ -110,13 +124,22 @@ static const char* get_s16cmp_hi_operand(ISelContext* isel, ValueName val) {
     if (base_reg == SPILL_REG) {
         const char* sym = lookup_value_addr_symbol(isel, val);
         if (sym) {
-            /* Return "(sym + 1)" – use a static rotating buffer */
-            static char hi_bufs[4][128];
-            static int hi_buf_idx = 0;
-            char* buf = hi_bufs[hi_buf_idx & 3];
-            hi_buf_idx++;
-            snprintf(buf, 128, "(%s + 1)", sym);
-            return buf;
+            if (get_symbol_section_kind(isel, sym) == SEC_XDATA) {
+                static char xref[8][64];
+                int slot = g_s16_xslot++ & 7;
+                c51_long_ensure_scratch(isel);
+                emit_load_symbol_byte(isel, sym, 1, "A", NULL);
+                c51_long_scratch_ref(8 + slot, xref[slot], sizeof(xref[slot]));
+                isel_emit(isel, "MOV", xref[slot], "A", NULL);
+                return xref[slot];
+            } else {
+                static char hi_bufs[4][128];
+                static int hi_buf_idx = 0;
+                char* buf = hi_bufs[hi_buf_idx & 3];
+                hi_buf_idx++;
+                snprintf(buf, 128, "(%s + 1)", sym);
+                return buf;
+            }
         }
     }
     if (base_reg >= 0 && base_reg < 8) return isel_reg_name(base_reg); /* hi */
@@ -361,6 +384,47 @@ void emit_bitwise(ISelContext* isel, Instr* ins, Instr* next, const char* op_mne
             src2_is_imm = true;
             /* swap: src1 becomes the register operand, src2 was already it */
             ValueName tmp_src = src1; src1 = src2; src2 = tmp_src;
+        }
+    }
+
+    /* 溢出目标: 直接用 A/B + 固定暂存区逐字节计算并写回符号，避免无空闲临时
+     * 寄存器时回退到 R0/R1 覆盖活跃值 (兼容 XDATA 溢出槽)。 */
+    if (size >= 1 && size <= 2 && isel_value_is_spilled(isel, ins->dest)) {
+        const char* dsym = lookup_value_addr_symbol(isel, ins->dest);
+        if (dsym) {
+            c51_long_ensure_scratch(isel);
+            for (int i = 0; i < size; i++) {
+                if (src2_is_imm) {
+                    int b = (int)((imm_val >> (8 * i)) & 0xFF);
+                    if (strcmp(op_mnem, "ANL") == 0 && b == 0xFF) {
+                        c51_long_read_byte_a(isel, src1, i, size, (i == 0) ? ins : NULL);
+                    } else if (strcmp(op_mnem, "ANL") == 0 && b == 0) {
+                        isel_emit(isel, "MOV", "A", "#0", NULL);
+                    } else if ((strcmp(op_mnem, "ORL") == 0 || strcmp(op_mnem, "XRL") == 0) && b == 0) {
+                        c51_long_read_byte_a(isel, src1, i, size, (i == 0) ? ins : NULL);
+                    } else {
+                        c51_long_read_byte_a(isel, src1, i, size, (i == 0) ? ins : NULL);
+                        char ib[16];
+                        snprintf(ib, sizeof(ib), "#%d", b);
+                        isel_emit(isel, op_mnem, "A", ib, NULL);
+                    }
+                } else {
+                    c51_long_read_byte_a(isel, src2, i, size, NULL);
+                    isel_emit(isel, "MOV", "B", "A", NULL);
+                    c51_long_read_byte_a(isel, src1, i, size, (i == 0) ? ins : NULL);
+                    isel_emit(isel, op_mnem, "A", "B", NULL);
+                }
+                char ref[64];
+                c51_long_scratch_ref(i, ref, sizeof(ref));
+                isel_emit(isel, "MOV", ref, "A", NULL);
+            }
+            for (int i = 0; i < size; i++) {
+                char ref[64];
+                c51_long_scratch_ref(i, ref, sizeof(ref));
+                isel_emit(isel, "MOV", "A", ref, NULL);
+                emit_store_symbol_byte(isel, dsym, i, "A", (i == 0) ? ins : NULL);
+            }
+            return;
         }
     }
 

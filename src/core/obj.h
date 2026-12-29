@@ -13,7 +13,8 @@ enum {
 	SYM_FLAG_GLOBAL = 1 << 0,
 	SYM_FLAG_EXTERN = 1 << 1,
 	SYM_FLAG_LOCAL  = 1 << 2,
-	SYM_FLAG_BIT    = 1 << 3
+	SYM_FLAG_BIT    = 1 << 3,
+	SYM_FLAG_INIT   = 1 << 4   /* 带显式初值的数据符号 (XDATA 初始化拷贝用) */
 };
 
 typedef struct {

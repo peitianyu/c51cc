@@ -169,6 +169,7 @@ void handle_normal_global_var(C51GenContext *ctx, GlobalVar *g)
     int flags = SYM_FLAG_GLOBAL;
     if (g->is_static) flags = SYM_FLAG_LOCAL;
     if (g->type->type == CTYPE_BOOL || g->type->bit_size > 0) flags |= SYM_FLAG_BIT;
+    if (g->has_init) flags |= SYM_FLAG_INIT;
     add_data_symbol(ctx, g->name, sec_idx, offset, g->type->size, flags);
     
     if (g->has_init) {

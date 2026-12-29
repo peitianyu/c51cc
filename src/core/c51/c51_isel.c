@@ -996,6 +996,12 @@ void isel_function(C51GenContext* ctx, Func* func) {
     snprintf(label, sizeof(label), "_%s:", func->name);
     isel_emit(&isel, label, NULL, NULL, NULL);
 
+    refine_param_pointer_spaces(ctx, func);
+
+    isel.rec_sym_start = (int)ctx->obj->symbols->len;
+    alloc_param_regs(&isel, func);
+    seed_value_types_for_func(ctx, func);
+
     if (func->is_interrupt) {
         isel_emit(&isel, "PUSH", "PSW", NULL, NULL);
         isel_emit(&isel, "PUSH", "ACC", NULL, NULL);
@@ -1013,42 +1019,23 @@ void isel_function(C51GenContext* ctx, Func* func) {
             snprintf(rbuf, sizeof(rbuf), "%d", r);
             isel_emit(&isel, "PUSH", rbuf, NULL, NULL);
         }
+        int isr_flags = c51_isr_scratch_flags(&isel, func);
+        c51_isr_emit_scratch_save(&isel, func, isr_flags, true);
     }
-
-    refine_param_pointer_spaces(ctx, func);
-
-    alloc_param_regs(&isel, func);
-    seed_value_types_for_func(ctx, func);
 
     LinearScanContext* lsc = linscan_create();
     linscan_compute_intervals(lsc, func, ctx);
     linscan_allocate(lsc, ctx);
 
-    /* 递归函数重入支持: 记录本函数分配的局部符号区间, 检测直接自递归 */
-    isel.rec_sym_start = 0;
+    /* 递归函数重入支持: 记录本函数分配的局部符号区间 (含参数/溢出槽),
+     * 检测直接自递归或互递归环; 使用按函数隔离的 XRAM 栈帧保存局部状态。 */
     isel.rec_sym_end = (int)ctx->obj->symbols->len;
     isel.rec_depth_sym = NULL;
-    {
-        bool self_rec = false;
-        for (Iter bit = list_iter(func->blocks); !iter_end(bit) && !self_rec;) {
-            Block* blk = iter_next(&bit);
-            if (!blk || !blk->instrs) continue;
-            for (Iter iit = list_iter(blk->instrs); !iter_end(iit);) {
-                Instr* ii = iter_next(&iit);
-                if (ii && ii->op == IROP_CALL && ii->labels && ii->labels->len > 0) {
-                    const char* callee = (const char*)list_get(ii->labels, 0);
-                    bool ind = ii->labels->len > 1 &&
-                               strcmp((const char*)list_get(ii->labels, 1), "indirect") == 0;
-                    if (!ind && callee && func->name && strcmp(callee, func->name) == 0) {
-                        self_rec = true; break;
-                    }
-                }
-            }
-        }
-        if (self_rec) isel.rec_depth_sym = isel_alloc_phi_temp_symbol(&isel, 1);
+    isel.rec_slot = 0;
+    if (c51_func_is_recursive(&isel, func)) {
+        isel.rec_slot = c51_rec_slot_for_func(&isel, func);
+        isel.rec_depth_sym = isel_alloc_phi_temp_symbol(&isel, 1);
     }
-    /* 过滤掉函数符号之前的所有符号: rec_sym_start 定位到函数符号之后 */
-    isel.rec_sym_start = 0;
 
     for (Iter it = list_iter(func->blocks); !iter_end(it);) {
         Block* block = iter_next(&it);
