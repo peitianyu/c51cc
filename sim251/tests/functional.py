@@ -919,12 +919,59 @@ def sec_e():
 
 
 # ================================================================== #
+# F. 补充 8051 兼容指令 / 边界场景 (覆盖 MUL/DIV/DA/SWAP/XCH/CJNE/DJNZ/MOVC/位操作/寄存器组)
+# ================================================================== #
+def sec_f():
+    print('\n=== F. 补充场景 ===')
+    # F1: MUL AB (A*B -> B:A)
+    check('mul_ab', mov_a_imm(0x12) + sfr_imm(0xF0, 0x34) + b(0xA4), 10,
+          {'R11': 0xA8, 'R10': 0x03})
+    # F2: DIV AB (A/B -> A 商, B 余)
+    check('div_ab', mov_a_imm(100) + sfr_imm(0xF0, 10) + b(0x84), 10,
+          {'R11': 10, 'R10': 0})
+    # F3: DA A + SWAP A (BCD 调整与半字节交换)
+    check('da_swap', mov_a_imm(0x15) + b(0x24, 0x27) + b(0xD4) + b(0xC4), 10,
+          {'R11': 0x24})
+    # F4: CJNE A,#imm,rel 条件跳转 + CY 借位
+    prog = (mov_a_imm(0x01) + b(0xB4, 0x02, 0x03)
+            + mov_rn_imm(4, 0xEE) + mov_rn_imm(4, 0x11) + ret())
+    check('cjne_a_imm', prog, 20, {'R4': 0x11, 'PSW': 0x80})
+    # F5: DJNZ dir8,rel 循环 (2 次后退出)
+    prog = b(0x75, 0x30, 0x02) + b(0xD5, 0x30, 0xFD) + mov_rn_imm(4, 0x77) + ret()
+    check('djnz_dir_loop', prog, 30, {'IRAM:0x30': 0, 'R4': 0x77})
+    # F6: XCHD A,@Ri (仅低半字节交换)
+    prog = (mov_rn_imm(0, 0x40) + b(0x75, 0x40, 0xAB)
+            + mov_a_imm(0x12) + b(0xD6))
+    check('xchd_a_ri', prog, 15, {'R11': 0x1B, 'IRAM:0x40': 0xA2})
+    # F7: XCH A,dir8
+    prog = mov_a_imm(0x12) + b(0x75, 0x30, 0x34) + b(0xC5, 0x30)
+    check('xch_a_dir', prog, 10, {'R11': 0x34, 'IRAM:0x30': 0x12})
+    # F8: JBC bit,rel 跳转并清位
+    prog = (b(0x75, 0x20, 0x01) + b(0x10, 0x00, 0x03)
+            + mov_rn_imm(4, 0xEE) + mov_rn_imm(4, 0x11) + ret())
+    check('jbc_bit_branch', prog, 20, {'IRAM:0x20': 0, 'R4': 0x11})
+    # F9: CPL bit + MOV C,bit
+    prog = b(0x75, 0x20, 0x00) + b(0xB2, 0x00) + b(0xA2, 0x00)
+    check('bit_cpl_mov_c', prog, 10, {'PSW': 0x80})
+    # F10: MOVC A,@A+PC (表查表)
+    prog = mov_a_imm(0x01) + b(0x83) + ret() + b(0x55)
+    check('movc_a_pc', prog, 10, {'R11': 0x55})
+    # F11: MOVX @Ri 写读 XRAM
+    prog = (mov_rn_imm(0, 0x40) + mov_a_imm(0x77) + b(0xF2)
+            + mov_a_imm(0x00) + b(0xE2))
+    check('movx_ri', prog, 15, {'R11': 0x77, 'XRAM:0x0040': 0x77})
+    # F12: 寄存器组切换 (PSW.RS0=1 -> bank1 起始 0x08)
+    prog = sfr_imm(0xD0, 0x08) + mov_rn_imm(0, 0x5A)
+    check('reg_bank_switch', prog, 10, {'IRAM:0x0008': 0x5A, 'R0': 0x5A, 'PSW': 0x08})
+
+
+# ================================================================== #
 # 主入口
 # ================================================================== #
 def main():
     pfx = sys.argv[1] if len(sys.argv) > 1 else ''
-    for sec in (sec_a, sec_b, sec_c, sec_d, sec_e):
-        if pfx and pfx not in ('A', 'B', 'C', 'D', 'E'):
+    for sec in (sec_a, sec_b, sec_c, sec_d, sec_e, sec_f):
+        if pfx and pfx not in ('A', 'B', 'C', 'D', 'E', 'F'):
             pass
         sec()
         _flush_registry()          # 每段一次批量子进程 (--run-list)

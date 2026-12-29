@@ -367,3 +367,36 @@ version: 0.2.4 (8051 后端第 2 轮: 循环 phi 归并与窥孔安全修复, 20
   (80_postdec 231 vs 84B, 81_predec 205 vs 82B, 18_nested_loop 109 vs 51B, 17_do_while 137 vs 65B)
 - 正确性 (源码 EXPECT + sim8051): PASS 85 / FAIL 41 (第 1 轮 82/44, 原始 74/52);
   本轮修复 80_postdec(850)、81_predec(680)、123_const_code_table 等
+
+
+version: 0.2.5 (正确性加固: 8051 循环/溢出/本地数据布局 + sim251 路由与覆盖, 2026-12-29)
+说明: 本轮以正确性为优先 (C251 行为/尺寸保持不变; 8051 尺寸小幅上升换取正确性)。
+
+8051 (c51cc) 正确性修复:
+- 线性扫描活跃区间: 循环外定义但循环体内仍使用的值 (数组基址/参数等) 扩展到回边末尾,
+  防止循环体内临时值复用其寄存器导致下一轮读到被覆盖的旧值 (28/67 根因)
+- 溢出值代码生成兜底:
+  - 目标溢出槽且无空闲临时寄存器时, emit_offset 用 A + 临时 IDATA 槽完成 16 位偏移;
+  - 指针值溢出时按符号直接字节访问 (@R0/@R1 scratch 不可用时 PUSH/POP);
+  - 指针 LOAD 目标溢出时直接写溢出槽 (免 temp 覆盖活跃寄存器);
+  - emit_add 溢出目标直接写溢出槽 (与 emit_sub direct_spill_write 对齐, 修复 28/67 等 clobber);
+  - 指针空间推断沿 OFFSET/PARAM 链回溯 (int *arr 参数不再误用 MOVX xdata 访问本地 data 数组)
+- 本地 DATA/IDATA 对象分配保留 0x00-0x0F (寄存器组+栈) 区, 修复局部数组覆盖 R0-R7
+- peephole_forward_copy_to_dest 安全约束: 中间指令读写新目标寄存器或遇 PUSH/POP 时禁止前移
+- 结果: c51cc suite (EXPECT+sim8051) PASS 88 / FAIL 38 (上轮 85/41; 修复 28_array_ptr=50,
+  67_array_of_struct=60, 80_postdec=850, 81_predec=680 等); 剩余失败集中在 long 32 位、
+  SFR/bit 边界、ISR、函数指针/结构数组支持范围
+- 尺寸: 123 个可编译用例 23066B (较上轮 22632B +1.9%, 正确性修复代价); 99 个 Keil 对拍
+  14152B/18584B = 76.2%, 超 Keil 30 个
+
+sim251 正确性修复与覆盖:
+- 修复 @DRk far 访问 XFR 窗口路由: 低 16 位 >= 0xFA00 必须先走 xram8→xfr,
+  之前误判 < MCS251_IRAM_SIZE(0x10000) 全部落到 IRAM, 导致 RTC/PWMA/PWMB/DMA/I2C
+  XFR 外设寄存器 far 读写全部失效 (7 个 functional 用例恢复)
+- 修复 UART1 --input 注入门控: 轮询模式只需 SCON.REN=1, 不再强制 EA&ES
+  (uart_rx_inject 恢复)
+- dump [SFR] 的 SBUF (0x99/9B/AD/FE) 导出读视图 (RX 缓冲), 与真实 8051 读写分离一致
+- functional.py 新增 F 组 12 项场景: MUL AB / DIV AB / DA A+SWAP / CJNE A,#imm,rel /
+  DJNZ dir8 循环 / XCHD A,@Ri / XCH A,dir / JBC bit 分支 / CPL bit+MOV C /
+  MOVC A,@A+PC / MOVX @Ri / 寄存器组切换; 结果 103 PASS / 0 FAIL (原 83/8)
+- 回归: c251cc test/suite 126/0; test/execute 106 PASS / 1 FAIL (仅既有 0041-queen)

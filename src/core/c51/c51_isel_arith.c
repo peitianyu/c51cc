@@ -231,11 +231,19 @@ void emit_add(ISelContext* isel, Instr* ins, Instr* next) {
     bool spill_dest = isel_value_is_spilled(isel, ins->dest);
     int phys_dst_reg = dst_reg;
     bool temp_result = false;
-    if (spill_dest || phys_dst_reg < 0 || phys_dst_reg + size - 1 > 7) {
+    if (!spill_dest && (phys_dst_reg < 0 || phys_dst_reg + size - 1 > 7)) {
         phys_dst_reg = alloc_temp_reg(isel, ins->dest, size);
         temp_result = phys_dst_reg >= 0;
     }
-    if (phys_dst_reg < 0) phys_dst_reg = 0;
+    bool direct_spill_write = spill_dest;
+    const char* direct_spill_sym = direct_spill_write ? lookup_value_addr_symbol(isel, ins->dest) : NULL;
+    if (direct_spill_write && !direct_spill_sym) {
+        direct_spill_write = false;
+        phys_dst_reg = alloc_temp_reg(isel, ins->dest, size);
+        temp_result = phys_dst_reg >= 0;
+    }
+    if (direct_spill_write) phys_dst_reg = -1;
+    if (!direct_spill_write && phys_dst_reg < 0) phys_dst_reg = 0;
 
     /* If next instruction is RET, write result directly into return registers R7/R6
      * to avoid an extra MOV copy after the addition. */
@@ -262,7 +270,7 @@ void emit_add(ISelContext* isel, Instr* ins, Instr* next) {
     }
 
     const char* src1_lo = isel_get_lo_reg(isel, src1);
-    const char* dst_lo = isel_reg_name(phys_dst_reg + (size == 2 ? 1 : 0));
+    const char* dst_lo = direct_spill_write ? NULL : isel_reg_name(phys_dst_reg + (size == 2 ? 1 : 0));
     const char* src1_hi_preserved = NULL;
     const char* src2_hi_preserved = NULL;
     int src1_hi_tmp = -1;
@@ -376,10 +384,14 @@ void emit_add(ISelContext* isel, Instr* ins, Instr* next) {
         }
     }
 
-    emit_mov(isel, dst_lo, "A", NULL);
+    if (direct_spill_write) {
+        emit_store_symbol_byte(isel, direct_spill_sym, 0, "A", ins);
+    } else {
+        emit_mov(isel, dst_lo, "A", NULL);
+    }
 
     if (size == 2) {
-        const char* dst_hi = isel_reg_name(phys_dst_reg);
+        const char* dst_hi = direct_spill_write ? NULL : isel_reg_name(phys_dst_reg);
 
         if (src1_size == 2) {
             const char* src1_hi = src1_hi_preserved ? src1_hi_preserved : isel_get_hi_reg(isel, src1);
@@ -400,6 +412,11 @@ void emit_add(ISelContext* isel, Instr* ins, Instr* next) {
                         char ref[256];
                         snprintf(ref, sizeof(ref), "(%s + 1)", src2_sym);
                         isel_emit(isel, "ADDC", "A", ref, NULL);
+                    } else if (direct_spill_write) {
+                        isel_emit(isel, "PUSH", "ACC", NULL, NULL);
+                        emit_load_symbol_byte(isel, src2_sym, 1, "B", NULL);
+                        isel_emit(isel, "POP", "ACC", NULL, NULL);
+                        isel_emit(isel, "ADDC", "A", "B", NULL);
                     } else {
                         emit_mov(isel, dst_hi, "A", NULL);
                         emit_load_symbol_byte(isel, src2_sym, 1, "B", NULL);
@@ -415,10 +432,16 @@ void emit_add(ISelContext* isel, Instr* ins, Instr* next) {
             }
         }
 
-        emit_mov(isel, dst_hi, "A", NULL);
+        if (direct_spill_write) {
+            emit_store_symbol_byte(isel, direct_spill_sym, 1, "A", NULL);
+        } else {
+            emit_mov(isel, dst_hi, "A", NULL);
+        }
     }
 
-    store_spilled_dest_if_needed(isel, ins->dest, phys_dst_reg, size, ins);
+    if (!direct_spill_write) {
+        store_spilled_dest_if_needed(isel, ins->dest, phys_dst_reg, size, ins);
+    }
 
     if (src1_hi_tmp >= 0) free_temp_reg(isel, src1_hi_tmp, 1);
     if (src2_hi_tmp >= 0) free_temp_reg(isel, src2_hi_tmp, 1);
@@ -426,7 +449,13 @@ void emit_add(ISelContext* isel, Instr* ins, Instr* next) {
 
     if (next && next->op == IROP_RET) {
         int ret_size = next->type ? c51_abi_type_size(next->type) : 1;
-        if (!add_direct_to_ret) {
+        if (direct_spill_write) {
+            emit_load_symbol_byte(isel, direct_spill_sym, 0, "R7", ins);
+            if (ret_size == 2) {
+                if (size == 2) emit_load_symbol_byte(isel, direct_spill_sym, 1, "R6", NULL);
+                else emit_mov(isel, "R6", "#0", NULL);
+            }
+        } else if (!add_direct_to_ret) {
             /* Fallback: result is in dst_reg, emit copy if needed */
             const char* ret_lo = isel_reg_name(phys_dst_reg + (size == 2 ? 1 : 0));
             const char* ret_hi = isel_reg_name(phys_dst_reg);

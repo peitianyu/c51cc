@@ -268,8 +268,18 @@ static void write_dumpram(MCS251 *cpu, const char *dumpram)
         if (cpu->iram[a])
             fprintf(df, "%04X=%02X\n", a, cpu->iram[a]);
     fprintf(df, "[SFR]\n");
-    for (int i = 0; i < MCS251_SFR_SIZE; i++)
-        fprintf(df, "%02X=%02X\n", 0x80 + i, cpu->sfr[i]);
+    for (int i = 0; i < MCS251_SFR_SIZE; i++) {
+        uint8_t v = cpu->sfr[i];
+        /* SBUF read view is RX buffer; dump exposes read view */
+        switch (0x80 + i) {
+        case 0x99: v = cpu->uart_rx_sbuf[0]; break;
+        case 0x9B: v = cpu->uart_rx_sbuf[1]; break;
+        case 0xAD: v = cpu->uart_rx_sbuf[2]; break;
+        case 0xFE: v = cpu->uart_rx_sbuf[3]; break;
+        default: break;
+        }
+        fprintf(df, "%02X=%02X\n", 0x80 + i, v);
+    }
     fprintf(df, "[XFR]\n");
     for (int i = 0; i < MCS251_XFR_SIZE; i++)
         fprintf(df, "%04X=%02X\n", MCS251_XFR_LO + i, cpu->xfr[i]);

@@ -750,8 +750,9 @@ void mcs251_soc_cycle(MCS251 *c)
        1B 根因)。 */
     if (g_rx_buf && g_rx_i < g_rx_n) {
         uint8_t ie_ = c->sfr[0xA8 - 0x80];
-        uint8_t ie2_ = c->sfr[0xAF - 0x80];
-        int uart1_ready = (ie_ & IE_EA) && (ie_ & IE_ES);
+        /* 轮询接收只需 SCON.REN=1 (无需 EA/ES 中断使能); 中断方式兼容 EA&ES */
+        int uart1_ready = ((c->sfr[0x98 - 0x80] & 0x10) != 0)
+                          || ((ie_ & IE_EA) && (ie_ & IE_ES));
         if (uart1_ready && c->cycles >= g_rx_last_cy
             && (uint64_t)(c->cycles - g_rx_last_cy) >= 800) {
             g_rx_last_cy = c->cycles;

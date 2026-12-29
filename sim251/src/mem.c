@@ -359,7 +359,8 @@ uint8_t mcs251_ld_far8(MCS251 *c, uint32_t addr24)
        .edata 从 0x08 起) — 与 mcs251_ld_mem8 同路由. 否则 @DRk 读
        指针指向的 edata 全局 (p=g_arr, @DR4=8) 落到 xram 空区, 读到
        0 (suite 48 p[0]). 0xFA00-0xFFFF 窗口由 xram8 内部处理. */
-    if ((addr24 & 0xFFFF) < MCS251_IRAM_SIZE)
+    /* 0xFA00-0xFFFF 为 XFR 窗口 (高于普通 EDATA/IRAM 路由), 由 xram8 内部转 xfr */
+    if ((addr24 & 0xFFFF) < MCS251_XFR_LO)
         return mcs251_ld_iram8(c, addr24 & 0xFFFF);
     return mcs251_ld_xram8(c, addr24 & 0xFFFF);
 }
@@ -368,7 +369,7 @@ void mcs251_st_far8(MCS251 *c, uint32_t addr24, uint8_t v)
 {
     if ((addr24 & 0xFF0000) == 0xFF0000)
         return;                                /* code 只读, 忽略写 */
-    if ((addr24 & 0xFFFF) < MCS251_IRAM_SIZE)
+    if ((addr24 & 0xFFFF) < MCS251_XFR_LO)
         mcs251_st_iram8(c, addr24 & 0xFFFF, v);
     else
         mcs251_st_xram8(c, addr24 & 0xFFFF, v);

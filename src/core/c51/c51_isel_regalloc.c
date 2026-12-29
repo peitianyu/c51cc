@@ -404,6 +404,16 @@ void linscan_compute_intervals(LinearScanContext* lsc, Func* func, C51GenContext
                     }
                 }
             }
+
+            /* 扩展: 在循环外定义但循环体内（body）仍有使用的值 (如数组基址/实参)
+             * 也必须存活到回边末尾；否则其后在循环体中的临时/同址值会复用其寄存器，
+             * 下一轮迭代看到被覆盖的旧值 (28/67/60 等循环错误根因)。 */
+            for (int ii = 0; ii < lsc->interval_count; ii++) {
+                LiveInterval* iv = &lsc->intervals[ii];
+                if (iv->val <= 0) continue;
+                if (iv->start <= hdr_start && iv->end >= hdr_start && iv->end < backedge_end)
+                    iv->end = backedge_end;
+            }
         }
         free(block_start_idx_arr);
     }
