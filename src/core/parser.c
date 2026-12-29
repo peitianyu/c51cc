@@ -2127,7 +2127,12 @@ static Ctype *read_decl_spec(void)
         Token next = peek_token();
         if (is_ident(next, "long")) {
             read_token();  /* 消费第二个 long */
-            /* ctype 保持 ctype_long (32 位) */
+            /* ctype 保持 ctype_long (32 位): c251/c51 无 64 位, long long 按 32 位处理 */
+            static int longlong_warned = 0;
+            if (!longlong_warned) {
+                longlong_warned = 1;
+                fprintf(stderr, "warning: 'long long' treated as 32-bit 'long' (no 64-bit support)\n");
+            }
         }
     }
 

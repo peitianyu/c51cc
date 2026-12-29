@@ -632,3 +632,11 @@ version: 0.3.2 (c251 far 非常量指针 + 新增 133_far_ptr 回归, 2026-12-29
   - C251 (c251cc) test/execute: 106/106 PASS
   - sim251 functional: 103 PASS / 0 FAIL
   - 8051 test/execute (除慢基线 0041/0042): 103 PASS
+
+
+version: 0.3.3 (long long 按 32 位处理明确诊断 + 文档收尾, 2026-12-29)
+特性/修复:
+  - #11: 解析 long long 时输出一次性诊断 warning: 'long long' treated as 32-bit
+    'long' (no 64-bit support); 保持按 32 位编译以兼容 0083/0084 用例
+  - 剩余性能 #9 (0041-queen/0042-prime 慢基线) 已记录为已知基线;
+    c51 ?C?UIDIV 除数<=255 快路径与无符号 16 位 div/mod 修复已落地 (0.3.1)
