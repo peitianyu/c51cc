@@ -2,7 +2,7 @@
 
 `c51cc` 是一个用 C 语言编写的开源 **8051 / MCS-251 (Intel 251 Source Mode)** C 编译器，包含完整前端、SSA 中间表示与优化器、两个代码生成后端（`c51cc` 8051 后端、`c251cc` MCS-251 后端）、对象文件链接、Intel HEX 输出，以及配套的独立 MCS-251 指令级仿真器 `sim251`。
 
-项目以 **可执行语义正确性** 为最高优先级：`sim251` 的行为断言是唯一真值；Keil C251 (`OPTIMIZE(9,SIZE)`) 的代码尺寸仅用于优化对标。当前 `c251cc` 在 106 个可比用例上合计 **10794B vs Keil 13838B (78.0%)**，其中 2 个用例略超标（`130_xdata_spill_ops` / `60_bubble_sort`）。
+项目以 **可执行语义正确性** 为最高优先级：`sim251` 的行为断言是唯一真值；Keil C251 (`OPTIMIZE(9,SIZE)`) 的代码尺寸仅用于优化对标。Keil 工具链不可用时以自身基线对比：0.3.5 后 240 个 suite+execute 用例代码+数据字节合计 **24753B**（0.3.4 为 25977B，-1224B / -4.7%）；0.3.4 时在 106 个可比用例上合计 10794B vs Keil 13838B (78.0%)，其中 2 个用例略超标（`130_xdata_spill_ops` / `60_bubble_sort`，0.3.5 后 `60_bubble_sort` 175B→154B）。
 
 ## 特性
 
@@ -32,8 +32,8 @@
 | 项目 | 结果 |
 |------|------|
 | `test/suite` 回归 | **133 OK / 0 FAIL** |
-| `test/execute` 功能测试 | **106/106 PASS**（C251 侧，含系统库自动补链） |
-| 尺寸对比（106 个可与 Keil 比较的用例） | Keil 13838B → `c251cc -O1` **10794B (78.0%)**，2 个超标（+60 / +6B） |
+| `test/execute` 功能测试 | **106/106 PASS**（C251 侧，含系统库自动补链）；`--include-slow` 107/107 |
+| 尺寸（240 个 suite+execute 用例，代码+数据字节） | 0.3.4 25977B → 0.3.5 **24753B (-4.7%)**；Keil 106 用例对比（0.3.4 基线）10794B vs 13838B (78.0%) |
 | 8051 后端 | `test/suite` 133/133；`test/execute` 除慢基线 0041/0042 外 103 通过 |
 
 > 尺寸与测试数据基线见 [version.txt](version.txt)，各轮优化与设计记录见 [docs/2026-08-18-c251-long-32bit-support.md](docs/2026-08-18-c251-long-32bit-support.md)。
@@ -208,7 +208,7 @@ python scripts/regress8051.py                       # 8051 回归辅助
 
 ## 已知限制
 
-- `test/execute/0041-queen` 超出默认周期预算，为既有超时基线（与优化无关）
+- `test/execute/0041-queen`（C251）已修复并通过，但约需 1.04G cycles（~50s），默认从 execute runner 跳过，`--include-slow` 可跑（107/107）；c51 `0041-queen`/`0042-prime` 仍为慢基线
 - `c251cc` 的 32 位库例程为对象内本地定义（与 Keil `?C?` 同名），与 Keil C 库混链可能重复定义
 - 部分寄存器分配策略比 Keil 保守；普通 `bit` 全局变量超过 128 位会报错
 - 默认 sparse HEX 跳过向量表间隙（烧录真实硬件时使用 `C251_HEX_FILL_GAPS=1` 或 `C251_VECTOR_SAFE=1`）

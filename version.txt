@@ -648,3 +648,29 @@ version: 0.3.4 (c251 HEX EDATA 零段省略优化, 2026-12-29)
     跳过全零段; 130_xdata_spill_ops HEX 334B -> 252B, 60_bubble_sort 193B -> 175B
   - 说明: 代码段字节未变 (130 252B / 60 169B, 相对 0.2.9 基线各 +2B);
     Keil 工具链不可用, 未做 Keil code= 对比
+
+
+version: 0.3.5 (c251 0041-queen 正确性修复 + 尺寸/性能优化, 2026-12-29)
+修复 (c251):
+  - emit_compare_result: 溢出槽路径的 0/1 结果存储移到分支汇合标签之后,
+    两条路径都落槽 (原 0 值路径未写槽, 0041-queen 读到脏 0x94)
+  - 分支/边拷贝内借用临时寄存器的 PUSH/POP 必须在本路径闭合:
+    emit_phi_copies 结束时 POP; BR 物化条件后在 emit_branch_edges 前 POP
+    (原 POP 落在条件跳转之后 → chk 栈不平衡, RET 弹飞)
+  - save_spill_slots_stack: 只保存本函数且跨调用仍活跃的溢出槽
+    (原保存全程序 value_to_spill 所有槽, 递归调用每次压/弹数十个死槽)
+  - 调用实参预转存: 冲突检测排除自身 ABI 目标; pinned 值转存后同步 unpin
+    (原 pinned 值在后续块入口重绑到已被调用破坏的寄存器)
+优化 (c251):
+  - pinned WR 同时活跃数上限 = 池大小 - 3, 留 3 个暂存寄存器供块内表达式求值
+    (原 7 个 WR 全被跨块值钉死, 临时全走 PUSH/POP; 0041-queen chk)
+  - 16 位比较结果物化先 MOV wr,#0 再 CMP, peephole 折叠为 XRL wr,wr (4B→2B)
+  - peephole_arith_short: ANL/ORL/XRL dest,src 后的 CMP dest,#0→ORL dest,dest
+    与分支读取同一 Z 标志 → 直接删除
+  - 效果: 0041-queen (c251) 由错误返回 0x94/栈损坏变为正确返回 0,
+    cycles 约 1.04G (原 >3G 未完成), execute --include-slow 107/107;
+    240 个 suite+execute 用例代码+数据字节合计 25977 -> 24753 (-1224B, -4.7%),
+    0041-queen 1872 -> 855, 60_bubble_sort 175 -> 154, 0057-duff 363 -> 243;
+    0042-prime +28B (cycles 基本持平)
+  - 回归基线: c51 suite 133/0, c251 suite 133 OK/0 FAIL,
+    c251 execute 106/106 (--include-slow 107/107), sim251 functional 103 PASS/0 FAIL

@@ -55,6 +55,10 @@ typedef struct ISelContext {
     /* save_live_regs_stack 实际压栈的槽位掩码 (restore 对称 POP, 按活跃过滤) */
     unsigned live_save_mask;
 
+    /* 本函数分配过溢出槽的值列表 (ValueName 转 long): 调用点快照只保存
+     * 本函数且跨调用仍活跃的槽, 不再保存全程序所有函数的槽。 */
+    List* spill_vals;
+
     /* 临时寄存器 PUSH/POP 保护: 极端寄存器压力下借用 pinned/活值 WR,
      * 本 SSA 指令结束后 POP 恢复 (避免强制溢出改变绑定破坏已发射前驱/回边代码) */
     int temp_protect[8];

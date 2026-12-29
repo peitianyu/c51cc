@@ -1500,12 +1500,14 @@ static void peephole_arith_short(Section *sec) {
     int m = (int)list_len(sec->asminstrs);
     if (m < 1) return;
     AsmInstr **arr = malloc(sizeof(AsmInstr*) * m);
+    int *keep = calloc(m, sizeof(int));
     int cnt = 0;
     for (Iter it = list_iter(sec->asminstrs); !iter_end(it);) {
         AsmInstr *ai = iter_next(&it);
-        if (ai) arr[cnt++] = ai;
+        if (ai) { arr[cnt] = ai; keep[cnt] = 1; cnt++; }
     }
     for (int i = 0; i < cnt; i++) {
+        if (!keep[i]) continue;
         AsmInstr *ai = arr[i];
         if (!ai || !ai->op) continue;
         if (!strcmp(ai->op, "ADD") || !strcmp(ai->op, "SUB")) {
@@ -1533,6 +1535,7 @@ static void peephole_arith_short(Section *sec) {
             if (!end || *end != '\0' || v != 0) continue;
             const char *nextop = NULL;
             for (int j = i + 1; j < cnt; j++) {
+                if (!keep[j]) continue;
                 AsmInstr *nj = arr[j];
                 if (!nj || !nj->op) continue;
                 if (is_label_instr(nj)) continue;
@@ -1543,6 +1546,22 @@ static void peephole_arith_short(Section *sec) {
             if (!nextop) continue;
             if (strcmp(nextop, "JE") && strcmp(nextop, "JNE")
                 && strcmp(nextop, "JZ") && strcmp(nextop, "JNZ")) continue;
+            /* 前一条有效指令已按同一寄存器的结果写 Z/N (ANL/ORL/XRL dest,src):
+             * CMP dest,#0 → ORL dest,dest 与分支读取的 Z 完全等价 → 直接删除。 */
+            int del = 0;
+            for (int j = i - 1; j >= 0; j--) {
+                if (!keep[j]) continue;
+                AsmInstr *pj = arr[j];
+                if (!pj || !pj->op) continue;
+                if (!strcmp(pj->op, "MOV") || !strcmp(pj->op, "NOP")) continue;
+                if (!strcmp(pj->op, "ANL") || !strcmp(pj->op, "ORL")
+                    || !strcmp(pj->op, "XRL")) {
+                    const char *p1 = arg(pj, 0);
+                    if (p1 && !strcmp(p1, a1)) del = 1;
+                }
+                break;
+            }
+            if (del) { keep[i] = 0; continue; }
             free(ai->op);
             ai->op = strdup("ORL");
             if (ai->args && list_len(ai->args) >= 2) {
@@ -1552,7 +1571,20 @@ static void peephole_arith_short(Section *sec) {
             }
         }
     }
+    /* 删除被折叠的指令 */
+    List *nl = make_list();
+    for (int i = 0; i < cnt; i++) if (keep[i]) list_push(nl, arr[i]);
     free(arr);
+    free(keep);
+    /* 替换 sec->asminstrs 链表内容 (仅释放旧节点) */
+    {
+        ListNode *nd = sec->asminstrs->head;
+        while (nd) { ListNode *nx = nd->next; free(nd); nd = nx; }
+        sec->asminstrs->head = nl->head;
+        sec->asminstrs->tail = nl->tail;
+        sec->asminstrs->len = nl->len;
+        free(nl);
+    }
 }
 
 /* SFR 字节读-修改-写合并 (84_volatile_sfr_cmp 等):

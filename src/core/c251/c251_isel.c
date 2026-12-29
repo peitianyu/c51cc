@@ -189,8 +189,16 @@ static const int c251_dr_bases[C251_N_DR] = { 0, 4, 12 };
 
 /* 值宽度感知溢出槽: 32 位值必须 4 字节 (spill+2 写低字, 2 字节槽会越界) */
 static bool value_is_32(C251GenContext *ctx, ValueName v);
+static void isel_note_spill_val(ISelContext* isel, ValueName v) {
+    if (!isel || !isel->spill_vals || v < 0) return;
+    for (int i = 0; i < (int)list_len(isel->spill_vals); i++)
+        if ((ValueName)(long)list_get(isel->spill_vals, i) == v) return;
+    list_push(isel->spill_vals, (void*)(long)v);
+}
+
 static char* alloc_spill_w(ISelContext* isel, ValueName v) {
     C251GenContext *ctx = isel->ctx;
+    isel_note_spill_val(isel, v);
     return c251_alloc_spill_sz(ctx, v, value_is_32(ctx, v) ? 4 : 2);
 }
 
@@ -341,6 +349,18 @@ static int isel_temp_wr_avoid_list(ISelContext* isel, const int *avoid, int navo
         return w;
     }
     return 0; /* 理论不可达 */
+}
+
+/* 弹出 temp_protect[base..] 借用的寄存器 (逆序 POP 恢复原值)。
+ * 分支/边拷贝内部产生的保护必须在本路径内闭合, 否则 POP 会落到
+ * 条件跳转之后只覆盖一条路径 → 栈不平衡 (0041-queen chk 栈溢出根因)。 */
+static void isel_pop_temp_protect(ISelContext* isel, int base) {
+    for (int pi = isel->temp_protect_cnt - 1; pi >= base; pi--) {
+        char wb[8]; snprintf(wb, sizeof(wb), "WR%d", isel->temp_protect[pi]);
+        isel_emit(isel, "POP", wb, NULL);
+        isel->temp_busy[isel->temp_protect[pi] / 2] = 0;
+    }
+    if (isel->temp_protect_cnt > base) isel->temp_protect_cnt = base;
 }
 
 /* 选临时寄存器：避开 avoid1/avoid2（旧签名包装） */
@@ -2119,30 +2139,38 @@ static void restore_live_regs_stack(ISelContext* isel) {
 }
 
 /* 调用前 spill 槽压栈（递归安全：spill 槽是静态 EDATA 地址，内层调用覆盖槽值后
- * 外层必须经 POP 恢复）。快照式：save 时记录 value_to_spill 当前全部槽并逆序压栈。
+ * 外层必须经 POP 恢复）。只压本函数且跨调用仍活跃的槽 (spill_vals + liveness)。
  * 中转固定用 WR6：WR6 若是活值已由 save_live_regs_stack 压栈（restore_live 最后
  * POP 恢复），故 save/restore 期间破坏 WR6 无害。不用 isel_temp_wr——其强制溢出
  * 路径会把 reg_val 置 -1，导致 restore_live_regs_stack 跳过 POP 造成栈不平衡。
  * 调用点内部临时槽（如 ret_spill 在 LCALL 后才分配）不在快照中，天然不受影响。 */
 static List* save_spill_slots_stack(ISelContext* isel) {
     C251GenContext *ctx = isel->ctx;
-    if (!ctx->value_to_spill) return NULL;
-    List *slots = dict_values(ctx->value_to_spill);   /* char* 槽符号名（共享，不复制） */
-    for (int i = list_len(slots) - 1; i >= 0; i--) {
-        const char *sp = (const char*)list_get(slots, i);
+    if (!ctx->value_to_spill || !isel->spill_vals) return NULL;
+    /* 只保存本函数且跨调用仍活跃的槽: 槽符号按值编号全局唯一,
+     * 被调函数不会复用其它函数槽; 旧实现保存 value_to_spill 全量
+     * (含其它函数的槽), 递归调用每次压/弹数十个死槽 (0041-queen)。 */
+    List *slots = make_list();   /* char* 槽符号名（dict 借用，不复制） */
+    for (int i = 0; i < (int)list_len(isel->spill_vals); i++) {
+        ValueName v = (ValueName)(long)list_get(isel->spill_vals, i);
+        if (v < 0) continue;
+        if (!value_still_used(isel, v, isel->block_instr_pos + 1)) continue;
+        char *sp = c251_value_spill(ctx, v);
         if (!sp || !sp[0]) continue;
         isel_emit(isel, "MOV", "WR6", sp);
         isel_emit(isel, "PUSH", "WR6", NULL);
+        list_push(slots, sp);
     }
     return slots;
 }
 
-/* 调用后恢复：正序 POP（逆压栈序）回写快照中的槽。
+/* 调用后恢复：逆序 POP（与 save 压栈序严格对称）回写快照中的槽。
  * 中转固定用 WR6（破坏 WR6 无害，restore_live 最后 POP 恢复活值）。
- * 注意：slots 的元素是 dict_values 借用的 char* 指针，不可 free 元素本身。 */
+ * 注意：slots 的元素是 c251_value_spill 借用的 char* 指针，不可 free 元素本身。 */
 static void restore_spill_slots_stack(ISelContext* isel, List *slots) {
     if (!slots) return;
-    for (int i = 0; i < list_len(slots); i++) {
+    /* 逆序 POP 恢复 (与 save 压栈顺序严格对称) */
+    for (int i = (int)list_len(slots) - 1; i >= 0; i--) {
         const char *sp = (const char*)list_get(slots, i);
         if (!sp || !sp[0]) continue;
         isel_emit(isel, "POP", "WR6", NULL);
@@ -2171,6 +2199,7 @@ static void emit_phi_copies(ISelContext* isel, int succ_id) {
     C251GenContext *ctx = isel->ctx;
     Block *succ = find_block_by_id(isel, succ_id);
     if (!succ || !succ->phis) return;
+    int tp_base = isel->temp_protect_cnt;
     char pred_label[32];
     snprintf(pred_label, sizeof(pred_label), "block%d", isel->current_block_id);
 
@@ -2585,6 +2614,7 @@ static void emit_phi_copies(ISelContext* isel, int succ_id) {
             isel_emit(isel, "MOV", c->slot, tbuf);
         }
     }
+    isel_pop_temp_protect(isel, tp_base);
 }
 
 /* 生成内部标签名（无冒号）；发射时用 isel_emit_label */
@@ -3183,21 +3213,35 @@ static void emit_compare_result(ISelContext* isel, Instr* ins, const char* jcc) 
     C251GenContext *ctx = isel->ctx;
     ValueName s1 = src1_of(ins), s2 = src2_of(ins);
     int wr = isel_alloc_wr(isel, ins->dest);
-    emit_cmp(isel, ins, s1, s2, wr);
+    bool is32 = value_is_32(ctx, s1) || value_is_32(ctx, s2);
+    /* 16 位: 先置 0 再 CMP — MOV wr,#0 不再受"标志活"约束, peephole 可折叠为
+     * XRL wr,wr (4B→2B), CMP 随后重写标志。32 位比较可能把 wr 所在 DR 当临时,
+     * 保持原顺序 (CMP 后置 0)。 */
     char *lbl = isel_new_label(isel, "?C");
-    if (wr >= 0) {
+    if (wr >= 0 && !is32) {
+        char wbuf[16]; wr_name(wbuf, sizeof(wbuf), wr);
+        isel_emit(isel, "MOV", wbuf, "#0");
+        emit_cmp(isel, ins, s1, s2, wr);
+        isel_emit(isel, jcc, lbl, NULL);
+        isel_emit(isel, "MOV", wbuf, "#1");
+    } else if (wr >= 0) {
+        emit_cmp(isel, ins, s1, s2, wr);
         char wbuf[16]; wr_name(wbuf, sizeof(wbuf), wr);
         isel_emit(isel, "MOV", wbuf, "#0");
         isel_emit(isel, jcc, lbl, NULL);
         isel_emit(isel, "MOV", wbuf, "#1");
     } else {
+        emit_cmp(isel, ins, s1, s2, wr);
         int tmp = isel_temp_wr(isel, -1, -1);
         char tbuf[16]; wr_name(tbuf, sizeof(tbuf), tmp);
         isel_emit(isel, "MOV", tbuf, "#0");
         isel_emit(isel, jcc, lbl, NULL);
         isel_emit(isel, "MOV", tbuf, "#1");
         char *sp = alloc_spill_w(isel, ins->dest);
+        isel_emit_label(isel, lbl);
         isel_emit(isel, "MOV", sp, tbuf);
+        free(lbl);
+        return;
     }
     isel_emit_label(isel, lbl);
     free(lbl);
@@ -3815,6 +3859,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             /* 未 pinned 的 long 内存参数: 直接映射到参数区表达式 (首次使用时
              * 才 MOV DRk,dir16 装载), 免入口 MOV+溢出+重载 (Keil 同形)。 */
             dict_put(ctx->value_to_spill, c251_key(ins->dest), strdup(symexpr));
+            isel_note_spill_val(isel, ins->dest);
             break;
         }
         if (reg < 0) { c251_error("c251 isel: 参数 %d 寄存器不足 (M3 栈传参)\n", idx); break; }
@@ -4857,6 +4902,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             int nsrc = (asz2 >= 4) ? 4 : (asz2 <= 1 ? 1 : 2);
             int hit = 0;
             for (int j = 0; j < call_named && !hit; j++) {
+                if (j == i) continue;                 /* 自身目标不冲突 (装载前先读源) */
                 if (abi_regs[j] < 0) continue;        /* 内存参数不占寄存器 */
                 int asz3 = abi_sz[j];
                 int ntgt = (asz3 >= 4) ? 4 : (asz3 <= 1 ? 1 : 2);
@@ -4864,7 +4910,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                     for (int c = 0; c < ntgt; c++)
                         if (r + b == abi_regs[j] + c) { hit = 1; break; }
             }
-            if (!hit) continue;                       /* 源不在 ABI 目标集，直接装载安全 */
+            if (!hit) continue;                       /* 源不在其他实参 ABI 目标集，直接装载安全 */
             bool src_is_dr = (asz2 >= 4) && (r == 0 || r == 4 || r == 12);
             if (src_is_dr) {
                 char *sp = alloc_spill_w(isel, av);
@@ -4880,8 +4926,15 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 isel_emit(isel, "MOV", sp, rbuf);
                 isel->reg_val[r/2] = -1;
             }
+            /* 解除寄存器绑定；若为 pinned 值必须一并 unpin, 否则后续块入口
+             * 会按 pinned_wr 重新绑定到已被调用破坏的寄存器 (q6 pin=4 根因)。 */
             char *k = c251_key(av);
-            dict_remove(ctx->value_to_reg, k); free(k);
+            dict_remove(ctx->value_to_reg, k);
+            if (isel->pinned_wr) {
+                Pinned *pn = (Pinned*)dict_get(isel->pinned_wr, k);
+                if (pn) dict_remove(isel->pinned_wr, k);
+            }
+            free(k);
             /* 解除绑定后 load_* 自动走槽路径 */
         }
         bool r_u8 = ins->type && ins->type->size <= 1;
@@ -6624,6 +6677,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             break;
         }
         /* 物化条件 → CMP #0 → JNE 真; SJMP 假 */
+        int tp_base = isel->temp_protect_cnt;
         int r = isel_value_reg(ctx, cond);
         if (r < 0) {
             r = isel_temp_wr(isel, -1, -1);
@@ -6634,6 +6688,8 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
         }
         char rbuf[16]; wr_name(rbuf, sizeof(rbuf), r);
         isel_emit(isel, "CMP", rbuf, "#0");
+        /* 借用的条件临时寄存器在分支前恢复: 条件已进标志, 且两条边都要栈平衡 */
+        isel_pop_temp_protect(isel, tp_base);
         emit_branch_edges(isel, "JNE", tid, fid);
         break;
     }
@@ -7795,6 +7851,12 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
     const char *plim = getenv("C51CC_PIN_MAX");
     int pin_max = plim ? atoi(plim) : 24;
     if (has_wide_or_call) pin_max = 1;
+    /* 同时活跃的 pinned WR 上限: 至少留 3 个暂存 WR 供块内表达式求值,
+     * 否则 7 个 WR 全被跨块值钉死, 每个临时都要 PUSH/POP (0041-queen chk)。 */
+    const char *pres = getenv("C51CC_PIN_RESERVE");
+    int pin_reserve = pres ? atoi(pres) : 3;
+    int pin_active_cap = (pin_reserve < 0) ? npool : npool - pin_reserve;
+    if (pin_active_cap < 1) pin_active_cap = 1;
     const char *plim32 = getenv("C51CC_PIN_DR_MAX");
     int pin_max32 = plim32 ? atoi(plim32)
                            : (dr8_pin_ok ? 4 : (dr_pin2_ok ? 2 : 1));
@@ -7856,6 +7918,13 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
             bool dup = false;
             for (int q = 0; q < nord2; q++) if (order2[q] == k) dup = true;
             if (!dup) order2[nord2++] = k;
+        }
+        /* 活跃 pinned 数已达上限 → 放弃本候选 (留暂存寄存器) */
+        {
+            int active = 0;
+            for (int k = 0; k < npool; k++)
+                if (wr_end[k] >= cands[i].s) active++;
+            if (active >= pin_active_cap) continue;
         }
         for (int oi = 0; oi < nord2; oi++) {
             int k = order2[oi];
@@ -8078,6 +8147,7 @@ void isel_function(C251GenContext* ctx, Func* func) {
     for (int i = 0; i < 8; i++) isel.reg_val[i] = -1;
     isel.global_live = global_live;
     isel.block_map = make_dict(NULL);
+    isel.spill_vals = make_list();
     isel.pinned_wr = NULL;
     isel.cur_block_index = 0;
     isel.partner_free = 0;
@@ -8295,5 +8365,11 @@ void isel_function(C251GenContext* ctx, Func* func) {
 
     free(isel.dom_blk);
     dict_free(isel.block_map, NULL);
+    if (isel.spill_vals) {
+        /* 元素是 ValueName 整数编码, 只释放节点与外壳 */
+        ListNode *nd = isel.spill_vals->head;
+        while (nd) { ListNode *nx = nd->next; free(nd); nd = nx; }
+        free(isel.spill_vals);
+    }
     dict_free(global_live, free);
 }
