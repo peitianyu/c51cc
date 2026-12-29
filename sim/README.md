@@ -26,11 +26,12 @@
     8051 240 用例 **0 差异**（oracle 曾暴露 c51 指针参数/结构体指针两处 bug，
     已修复：`c51_isel_mem.c` 仅对 load_size>=3 做 scratch 目标迁移；
     `c51_optimize.c` 识别 `PUSH/POP 0..7` 为 R0..R7 别名，避免误删 `MOV R0,A`）。
-- **Phase 3（首版）**：`sim/src/devices/` 设备框架落地——core 机器设备表
-  (`sim_machine_add_device`/`find_device`/reset/tick 分派) + `devices/timer8051.c`
-  （8051 T0/T1 通用设备，已接入 `plain8051` 机器与 `arch/8051`）；8051 差分
-  133/133、execute 104/104 与 251 回归全部保持不变。STC32G 外设仍在
-  `soc/stc32g/soc.c`，后续继续拆为通用设备。
+- **Phase 3（进行中）**：`sim/src/devices/` 设备框架落地——core 机器设备表
+  (`sim_machine_add_device`/`find_device`/reset/tick 分派) +
+  `devices/timer8051.c`（8051 T0/T1，接入 `plain8051`/`arch/8051`）+
+  `devices/stc32g_timer.c`（STC32G T0-T4，状态从 MCS251 移入设备，接入
+  `stc32g` 机器）；8051 差分 133/133、execute 104/104 与 251 回归全部保持不变。
+  其余 STC32G 外设仍在 `soc/stc32g/soc.c`，后续继续拆为通用设备。
 - **Phase 6（最小验证）**：新增 `sim/arch/riscv`（RV32I 基础整数指令：LUI/AUIPC/
   JAL/JALR/BRANCH/LOAD/STORE/OP-IMM/OP/FENCE/ECALL/EBREAK；小端取指/访存、32 位
   通用寄存器、无标志分支）+ `sim/soc/riscv_virt`（RAM @ 0x10000000，64KB，经

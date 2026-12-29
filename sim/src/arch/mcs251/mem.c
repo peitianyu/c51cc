@@ -608,7 +608,9 @@ void mcs251_st_dptr(MCS251 *c, uint16_t v)
 
 void mcs251_reset(MCS251 *c)
 {
+    Sim *sim = c->sim;
     memset(c, 0, sizeof(*c));
+    c->sim = sim;
     c->pc = 0;
     c->cur_func = -1;   /* 尚未进入任何符号函数 */
     c->last_func_idx = -1;  /* func_of_pc 缓存冷启动 */
@@ -630,6 +632,7 @@ void mcs251_reset(MCS251 *c)
         mcs251_st_direct8(c, port, 0xFF);
     }
     /* XFR 复位值: RTC 使能后从 0 起; 其余外设寄存器 0。 */
+    mcs251_bind_devices(c);
 }
 
 void mcs251_reset_keep_io(MCS251 *c)
@@ -639,6 +642,7 @@ void mcs251_reset_keep_io(MCS251 *c)
     MCS251 saved = *c;
     memcpy(code, c->code, sizeof code);
     memset(c, 0, sizeof(*c));
+    c->sim = saved.sim;
     c->pc = 0;
     c->cur_func = -1;
     c->last_func_idx = -1;
@@ -668,4 +672,6 @@ void mcs251_reset_keep_io(MCS251 *c)
         uint8_t port = (uint8_t[]){0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xC8, 0xE8, 0xF8}[i];
         mcs251_st_direct8(c, port, 0xFF);
     }
+    mcs251_bind_devices(c);
+    mcs251_timers_reset(c);
 }

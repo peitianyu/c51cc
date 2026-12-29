@@ -209,8 +209,8 @@ static void mcs251_set_code_range(MCS251 *c, uint32_t lo, uint32_t hi)
 /* ------------------------------------------------------------------ */
 static int arch_init(SimCpu *cpu, Sim *sim)
 {
-    (void)cpu;
-    (void)sim;
+    MCS251 *c = (MCS251 *)cpu;
+    c->sim = sim;
     return 0;
 }
 

@@ -12,6 +12,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "mcs251.h"
+#include "stc32g_timer.h"
 
 /* --input 注入缓冲 (main.c) */
 uint8_t *g_rx_buf = NULL;
@@ -158,121 +159,35 @@ uint64_t g_rx_last_cy = 0;
 #define I2C_TX_CYCLES     800    /* I2C 主模式发送完成周期 */
 
 /* ------------------------------------------------------------------ */
-/* 定时器 T0-T4 (16 位计数 + 自动重装 + 预分频 + 1T/12T)               */
+/* 定时器设备绑定 (T0-T4 实现在 sim/src/devices/stc32g_timer.c)        */
 /* ------------------------------------------------------------------ */
+void mcs251_bind_devices(MCS251 *c)
+{
+    c->timer = NULL;
+    if (!c || !c->sim) return;
+    SimDevice *d = sim_find_device(c->sim, "stc32g_timer");
+    if (d && d->state) {
+        c->timer = (SimTimer32G *)d->state;
+        c->timer->sfr = c->sfr;
+        c->timer->xfr = c->xfr;
+        c->timer->irq_requested = &c->irq_requested;
+        c->timer->in_isr = &c->in_isr;
+    }
+}
 
-static uint16_t timer_cnt_get(MCS251 *c, int which);
+void mcs251_timers_reset(MCS251 *c)
+{
+    if (c && c->timer) sim_stc32g_timer_reset(c->timer);
+}
 
-/* 定时器 TLx/THx 写 → 更新重装影子 (mem.c 调用)。 */
 void mcs251_timer_reload_note(MCS251 *c, int which)
 {
-    c->t_reload[which] = timer_cnt_get(c, which);
-}
-
-static int timer_running(MCS251 *c, int which)
-{
-    switch (which) {
-    case 0: return (c->sfr[0x88 - 0x80] & TCON_TR0) ? 1 : 0;
-    case 1: return (c->sfr[0x88 - 0x80] & TCON_TR1) ? 1 : 0;
-    case 2: return (c->sfr[0x8E - 0x80] & AUXR_T2R) ? 1 : 0;
-    case 3: return (c->sfr[0xDD - 0x80] & T4T3M_T3R) ? 1 : 0;
-    case 4: return (c->sfr[0xDD - 0x80] & T4T3M_T4R) ? 1 : 0;
-    }
-    return 0;
-}
-
-/* 1T/12T 选择 + 预分频 (PS+1)。返回: 多少周期计一次。 */
-static uint32_t timer_period(MCS251 *c, int which)
-{
-    int twelve = 0, ps = 0;
-    switch (which) {
-    case 0: twelve = !(c->sfr[0x8E - 0x80] & AUXR_T0x12);
-            ps = c->xfr[XFR_TM0PS - MCS251_XFR_LO]; break;
-    case 1: twelve = !(c->sfr[0x8E - 0x80] & AUXR_T1x12);
-            ps = c->xfr[XFR_TM1PS - MCS251_XFR_LO]; break;
-    case 2: twelve = !(c->sfr[0x8E - 0x80] & AUXR_T2x12);
-            ps = c->xfr[XFR_TM2PS - MCS251_XFR_LO]; break;
-    case 3: twelve = !(c->sfr[0xDD - 0x80] & T4T3M_T3x12);
-            ps = c->xfr[XFR_TM3PS - MCS251_XFR_LO]; break;
-    case 4: twelve = !(c->sfr[0xDD - 0x80] & T4T3M_T4x12);
-            ps = c->xfr[XFR_TM4PS - MCS251_XFR_LO]; break;
-    }
-    return (uint32_t)(twelve ? 12 : 1) * (uint32_t)(ps + 1);
-}
-
-static uint16_t timer_cnt_get(MCS251 *c, int which)
-{
-    switch (which) {
-    case 0: return (uint16_t)((c->sfr[0x8C - 0x80] << 8) | c->sfr[0x8A - 0x80]);
-    case 1: return (uint16_t)((c->sfr[0x8D - 0x80] << 8) | c->sfr[0x8B - 0x80]);
-    case 2: return (uint16_t)((c->sfr[0xD6 - 0x80] << 8) | c->sfr[0xD7 - 0x80]);
-    case 3: return (uint16_t)((c->sfr[0xD4 - 0x80] << 8) | c->sfr[0xD5 - 0x80]);
-    case 4: return (uint16_t)((c->sfr[0xD2 - 0x80] << 8) | c->sfr[0xD3 - 0x80]);
-    }
-    return 0;
-}
-
-static void timer_cnt_set(MCS251 *c, int which, uint16_t v)
-{
-    switch (which) {
-    case 0: c->sfr[0x8C - 0x80] = v >> 8; c->sfr[0x8A - 0x80] = v & 0xFF; break;
-    case 1: c->sfr[0x8D - 0x80] = v >> 8; c->sfr[0x8B - 0x80] = v & 0xFF; break;
-    case 2: c->sfr[0xD6 - 0x80] = v >> 8; c->sfr[0xD7 - 0x80] = v & 0xFF; break;
-    case 3: c->sfr[0xD4 - 0x80] = v >> 8; c->sfr[0xD5 - 0x80] = v & 0xFF; break;
-    case 4: c->sfr[0xD2 - 0x80] = v >> 8; c->sfr[0xD3 - 0x80] = v & 0xFF; break;
-    }
+    if (c && c->timer) sim_stc32g_timer_reload_note(c->timer, which);
 }
 
 void mcs251_arm_timers(MCS251 *c)
 {
     (void)c;
-}
-
-/* 定时器溢出 → 置 TF + 中断请求; 16 位自动重装 (模式0/STC32G 默认)。 */
-static void timer_overflow(MCS251 *c, int which)
-{
-    switch (which) {
-    case 0: c->sfr[0x88 - 0x80] |= TCON_TF0; break;
-    case 1: c->sfr[0x88 - 0x80] |= TCON_TF1; break;
-    case 2: c->tf2 = 1; break;
-    case 3: c->tf3 = 1; break;
-    case 4: c->tf4 = 1; break;
-    }
-    c->irq_requested = 1;
-}
-
-/* 每机器周期调用一次 (1T)。12T 与预分频由调用方折算。 */
-static void timer_tick_once(MCS251 *c, int which)
-{
-    if (!timer_running(c, which))
-        return;
-    /* TMOD 模式 2 (T0/T1): 8 位自动重装 — TLx 计数, 溢出后从 THx 重装 */
-    if (which == 0 || which == 1) {
-        int tmod = c->sfr[0x89 - 0x80];
-        int mode = (which == 0) ? (tmod & 0x03) : ((tmod >> 4) & 0x03);
-        if (mode == 2) {
-            uint16_t cnt = timer_cnt_get(c, which);
-            uint8_t tl = (uint8_t)(cnt & 0xFF);
-            uint8_t th = (uint8_t)(cnt >> 8);
-            if (tl == 0xFF) {
-                timer_overflow(c, which);
-                tl = th;  /* 自动重装值 = THx */
-            } else {
-                tl++;
-            }
-            timer_cnt_set(c, which, (uint16_t)(((uint16_t)th << 8) | tl));
-            return;
-        }
-    }
-    uint16_t cnt = timer_cnt_get(c, which);
-    cnt++;
-    if (cnt == 0) {
-        /* 溢出: 自动重装回装载值 (模式0 = 16位自动重装)。 */
-        timer_overflow(c, which);
-        timer_cnt_set(c, which, c->t_reload[which]);
-    } else {
-        timer_cnt_set(c, which, cnt);
-    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -729,18 +644,9 @@ void mcs251_soc_cycle(MCS251 *c)
         }
     }
 
-    /* 定时器 (预分频折算: 每 timer_period 周期计一次)。
-     * ISR 执行期间冻结计时 (与 sim8051 模型一致, 保证中断触发确定性)。 */
-    if (!c->in_isr) {
-        for (int t = 0; t < 5; t++) {
-            uint32_t period = timer_period(c, t);
-            c->t_sub[t]++;
-            if (c->t_sub[t] >= period) {
-                c->t_sub[t] = 0;
-                timer_tick_once(c, t);
-            }
-        }
-    }
+    /* 定时器 T0-T4 (设备内部处理预分频/1T12T/in_isr 冻结) */
+    if (c->timer)
+        sim_stc32g_timer_tick(c->timer);
 
     /* UART TX: TI 延迟置位 (模拟串行发送耗时, 见 uart_tx_common) */
     for (int u = 0; u < 4; u++) {
@@ -845,12 +751,12 @@ int mcs251_irq_pending(MCS251 *c)
     if ((ie2 & IE2_ESPI) && (spstat & SPIF)) return 1;
     if ((intclko & INTCLKO_EX2) && (auxif & AUXINTIF_INT2IF)) return 1;
     if ((intclko & INTCLKO_EX3) && (auxif & AUXINTIF_INT3IF)) return 1;
-    if ((ie2 & IE2_ET2) && c->tf2) return 1;
+    if ((ie2 & IE2_ET2) && sim_stc32g_timer_tf(c->timer, 2)) return 1;
     if ((intclko & INTCLKO_EX4) && (auxif & AUXINTIF_INT4IF)) return 1;
     if ((ie2 & IE2_ES3) && (s3con & 0x03)) return 1;
     if ((ie2 & IE2_ES4) && (s4con & 0x03)) return 1;
-    if ((ie2 & IE2_ET3) && c->tf3) return 1;
-    if ((ie2 & IE2_ET4) && c->tf4) return 1;
+    if ((ie2 & IE2_ET3) && sim_stc32g_timer_tf(c->timer, 3)) return 1;
+    if ((ie2 & IE2_ET4) && sim_stc32g_timer_tf(c->timer, 4)) return 1;
     if ((cmpcr1 & (CMP_PIE | CMP_NIE)) && (cmpcr1 & CMP_CMPIF)) return 1;
     if ((c->xfr[XFR_I2CMSCR - MCS251_XFR_LO] & 0x80) && c->i2c_pend) return 1;
     if ((c->xfr[XFR_PWMA_IER - MCS251_XFR_LO] & 0x01) && (c->pwm_pend & 1)) return 1;
@@ -919,18 +825,18 @@ int mcs251_poll_interrupt(MCS251 *c)
         vec = VEC_INT2; c->sfr[0xEF - 0x80] = auxif & ~AUXINTIF_INT2IF;
     } else if ((intclko & INTCLKO_EX3) && (auxif & AUXINTIF_INT3IF)) {
         vec = VEC_INT3; c->sfr[0xEF - 0x80] = auxif & ~AUXINTIF_INT3IF;
-    } else if ((ie2 & IE2_ET2) && c->tf2) {
-        vec = VEC_T2;   c->tf2 = 0;
+    } else if ((ie2 & IE2_ET2) && sim_stc32g_timer_tf(c->timer, 2)) {
+        vec = VEC_T2;   sim_stc32g_timer_clear_tf(c->timer, 2);
     } else if ((intclko & INTCLKO_EX4) && (auxif & AUXINTIF_INT4IF)) {
         vec = VEC_INT4; c->sfr[0xEF - 0x80] = auxif & ~AUXINTIF_INT4IF;
     } else if ((ie2 & IE2_ES3) && (s3con & 0x03)) {
         vec = VEC_SIO3;  /* RI/TI 由 ISR 软件清 */
     } else if ((ie2 & IE2_ES4) && (s4con & 0x03)) {
         vec = VEC_SIO4;  /* RI/TI 由 ISR 软件清 */
-    } else if ((ie2 & IE2_ET3) && c->tf3) {
-        vec = VEC_T3;   c->tf3 = 0;
-    } else if ((ie2 & IE2_ET4) && c->tf4) {
-        vec = VEC_T4;   c->tf4 = 0;
+    } else if ((ie2 & IE2_ET3) && sim_stc32g_timer_tf(c->timer, 3)) {
+        vec = VEC_T3;   sim_stc32g_timer_clear_tf(c->timer, 3);
+    } else if ((ie2 & IE2_ET4) && sim_stc32g_timer_tf(c->timer, 4)) {
+        vec = VEC_T4;   sim_stc32g_timer_clear_tf(c->timer, 4);
     } else if ((cmpcr1 & (CMP_PIE | CMP_NIE)) && (cmpcr1 & CMP_CMPIF)) {
         vec = VEC_CMP;  c->sfr[0xE6 - 0x80] = cmpcr1 & ~CMP_CMPIF;
     } else if ((c->xfr[XFR_I2CMSCR - MCS251_XFR_LO] & 0x80) && c->i2c_pend) {

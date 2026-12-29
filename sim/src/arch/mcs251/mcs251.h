@@ -90,6 +90,8 @@ enum {
 /* ---------------------------------------------------------------- */
 /* CPU state                                                        */
 /* ---------------------------------------------------------------- */
+struct SimTimer32G;
+
 /* MCS-251 架构状态即公共内核的不透明 SimCpu；字段仅本架构后端可见。 */
 struct SimCpu {
     uint16_t pc;
@@ -116,13 +118,14 @@ struct SimCpu {
     uint8_t xfr[MCS251_XFR_SIZE];   /* STC32G XFR 窗口 (0xFA00-0xFFFF) */
     uint8_t eeprom[MCS251_EEPROM_SIZE]; /* IAP/ISP 数据区 */
 
+    /* 机器/设备绑定 (stc32g machine 注册的设备) */
+    Sim *sim;
+    struct SimTimer32G *timer;
+
     /* STC32G SoC 内部状态 (寄存器即状态, 这里只放周期驱动私有量)。 */
     uint32_t wdt_cnt;          /* WDT 倒计时 (WDT_CONTR.EN_WDT 使能时) */
     int      adc_conv_cy;      /* ADC 转换剩余周期; <0 = 空闲 */
     int      spi_cy;           /* SPI 传输剩余周期; <0 = 空闲 */
-    uint16_t t_reload[5];      /* T0-T4 自动重装影子值 */
-    uint32_t t_sub[5];         /* 定时器预分频子计数 */
-    uint8_t  tf2, tf3, tf4;    /* T2/T3/T4 溢出标志 (无 SFR, 内部) */
     uint8_t  i2c_pend;         /* I2C 中断挂起 */
     uint8_t  pwm_pend;         /* bit0=PWMA bit1=PWMB 更新中断挂起 */
     uint16_t pwm_cnt[2];       /* PWMA/PWMB 计数器 (CNTR) */
@@ -301,6 +304,8 @@ void  mcs251_adc_start(MCS251 *c);
 void  mcs251_spi_start(MCS251 *c);
 /* 定时器 TLx/THx 写 → 更新重装影子 */
 void  mcs251_timer_reload_note(MCS251 *c, int which);
+void  mcs251_bind_devices(MCS251 *c);
+void  mcs251_timers_reset(MCS251 *c);
 /* CMP/I2C 写寄存器副作用入口 (st_xfr8/soc.c 内部调用) */
 void  mcs251_cmp_enable(MCS251 *c);
 void  mcs251_i2c_start(MCS251 *c);

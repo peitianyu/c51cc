@@ -49,7 +49,8 @@ ARCH_SRCS := \
 	src/arch/riscv/riscv.c
 
 DEVICE_SRCS := \
-	src/devices/timer8051.c
+	src/devices/timer8051.c \
+	src/devices/stc32g_timer.c
 
 SOC_SRCS := \
 	src/soc/stc32g/soc.c \
