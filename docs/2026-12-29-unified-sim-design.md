@@ -35,8 +35,7 @@
   - IR suite（mcs251/8051）：85 OK / 0 FAIL（46 无 EXPECT + 2 硬件中断 SKIP）
   - IR execute：mcs251 106 OK / 0 FAIL（0041 慢基线 SKIP）；8051 104 OK
   - 跨层 oracle `sim/tests/diff_ir.py`：mcs251 240 用例 0 差异；8051 240 用例
-    2 处差异（`26_ptr_param`/`66_ptr_to_struct`，为 c51 后端既有 bug，IR 结果符合
-    C 语义）
+    0 差异（oracle 暴露的 `26_ptr_param`/`66_ptr_to_struct` c51 后端 bug 已修复）
 - [ ] Phase 6：未来 `sim/arch/riscv` 验证
 
 ## 1. 目标与非目标

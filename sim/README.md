@@ -23,8 +23,9 @@
   - IR execute：mcs251 106 OK / 0 FAIL（0041 慢基线 SKIP）；8051 104 OK
     （0039-sizeof/0106-bnot 为 c51 已知不适用项）
   - 跨层 oracle `sim/tests/diff_ir.py`：mcs251 240 用例 **0 差异**；
-    8051 240 用例仅 2 处差异（`26_ptr_param`、`66_ptr_to_struct`，暴露 c51
-    后端指针参数/结构体指针既有 bug，IR 结果与 C 语义一致）。
+    8051 240 用例 **0 差异**（oracle 曾暴露 c51 指针参数/结构体指针两处 bug，
+    已修复：`c51_isel_mem.c` 仅对 load_size>=3 做 scratch 目标迁移；
+    `c51_optimize.c` 识别 `PUSH/POP 0..7` 为 R0..R7 别名，避免误删 `MOV R0,A`）。
 - **Phase 3（首版）**：`sim/src/devices/` 设备框架落地——core 机器设备表
   (`sim_machine_add_device`/`find_device`/reset/tick 分派) + `devices/timer8051.c`
   （8051 T0/T1 通用设备，已接入 `plain8051` 机器与 `arch/8051`）；8051 差分

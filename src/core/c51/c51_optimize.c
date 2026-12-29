@@ -69,10 +69,22 @@ static bool reg_used_in_instr(AsmInstr* ins, const char* reg) {
     return false;
 }
 
-static bool operand_reads_reg(const char* arg, const char* reg) {
+/* 操作数是否引用寄存器 reg:
+ * 支持 "R0" 形式，以及 PUSH/POP/MOV direct 使用的 bank0 直接地址 "0".."7"
+ * (c51 发射 PUSH 0 / POP 0 保护 R0/R1; 优化器曾漏判 → 误删 MOV R0,A)。 */
+static bool operand_names_reg(const char* arg, const char* reg) {
     if (!arg || !reg) return false;
     if (operands_equal(arg, reg)) return true;
-    if (arg[0] == '@') return operands_equal(arg + 1, reg);
+    if (reg[0] == 'R' && reg[1] >= '0' && reg[1] <= '7' && reg[2] == '\0'
+        && arg[0] == reg[1] && arg[1] == '\0')
+        return true;
+    return false;
+}
+
+static bool operand_reads_reg(const char* arg, const char* reg) {
+    if (!arg || !reg) return false;
+    if (operand_names_reg(arg, reg)) return true;
+    if (arg[0] == '@') return operand_names_reg(arg + 1, reg);
     return false;
 }
 
@@ -1889,7 +1901,7 @@ static int peephole_forward_copy_to_dest(List* instrs, int start) {
             ListNode* node = ins_next->args ? ins_next->args->head : NULL;
             while (node) {
                 const char* arg = (const char*)node->elem;
-                if (arg && operands_equal(arg, dst1)) { rd_used = true; break; }
+                if (arg && operand_reads_reg(arg, dst1)) { rd_used = true; break; }
                 node = node->next;
             }
             if (rd_used) break; /* Rd 被非 MOV 指令使用，无法前向传播 */
@@ -1919,7 +1931,7 @@ static bool reg_read_before_write_or_end(List* instrs, int start, const char* re
         if (is_mov(ins)) {
             const char* dst = get_operand(ins, 0);
             if (is_indirect_operand(dst) && operand_reads_reg(dst, reg)) return true;
-            if (operands_equal(dst, reg)) return false;
+            if (operand_names_reg(dst, reg)) return false;
         }
         
         if (ins->args) {

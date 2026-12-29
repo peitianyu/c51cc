@@ -674,3 +674,22 @@ version: 0.3.5 (c251 0041-queen 正确性修复 + 尺寸/性能优化, 2026-12-2
     0042-prime +28B (cycles 基本持平)
   - 回归基线: c51 suite 133/0, c251 suite 133 OK/0 FAIL,
     c251 execute 106/106 (--include-slow 107/107), sim251 functional 103 PASS/0 FAIL
+
+
+version: 0.3.6 (c51 指针参数/结构体指针修复 + 统一仿真器 Phase 3/5 进展, 2026-12-29)
+修复 (c51):
+  - c51_isel_mem.c: 间接寻址 scratch (R0/R1) 目标迁移仅用于 load_size>=3;
+    16 位 load 目标在 R0/R1 时直接按序写回 (原临时寄存器迁移与 linscan 分配冲突,
+    导致 swap(*a,*b)/结构体指针读写丢失字节: 26_ptr_param 40->30, 66 164->100)
+  - c51_optimize.c: operand_names_reg 识别 PUSH/POP/MOV direct 的 bank0 地址
+    "0".."7" 为 R0..R7 别名 (原误判 PUSH 0 不读 R0 → 删除 MOV R0,A)
+  - 编译器 -ssa: sfr/sbit 输出 {0xADDR}/{0xADDR.bit}; load/store 输出 @mem=N
+    内存宽度; -ssa 打印后直接退出 (不再误报 undefined main)
+仿真器:
+  - sim/arch/8051 + plain8051 + libc51sim/ctypes 兼容层 (Phase 2/4, 差分 133/133、
+    execute 104/104; 原生 2M 步 0.039s vs Python 7.35s)
+  - sim/ir + TargetModel + 跨层 oracle (Phase 5): IR suite 85 OK/0 FAIL,
+    execute mcs251 106 OK/0 FAIL; oracle mcs251/8051 各 240 用例 0 差异
+  - sim/devices 设备框架 + timer8051 通用设备接入 plain8051 (Phase 3 首版)
+  - 回归: c51 suite 133/0, c251 suite 133 OK/0 FAIL, c251 execute 106/106,
+    sim251 functional 103 PASS/0 FAIL

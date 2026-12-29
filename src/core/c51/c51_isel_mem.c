@@ -888,7 +888,7 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
                                  ((ptr_space == 1 || ptr_space == 2 || ptr_space == 3) &&
                                   ptr_abi_size == 2));
         if (needs_ri_scratch && !dst_spill_sym && phys_dst_reg >= 0 &&
-            phys_dst_reg <= 1 && load_size > 0) {
+            phys_dst_reg <= 1 && load_size >= 3) {
             int alt_reg = alloc_temp_reg(isel, ins->dest, load_size);
             if (alt_reg >= 2) {
                 phys_dst_reg = alt_reg;
