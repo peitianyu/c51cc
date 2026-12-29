@@ -93,6 +93,12 @@ test-8051: $(BIN)
 	$(PYTHON) tests/diff_8051.py
 	$(PYTHON) tests/diff_8051.py ../test/execute/*.c
 
-.PHONY: all clean debug test-251 test-8051 mcs251
+# IR/SSA 层测试：mcs251 目标 suite/execute + IR vs 机器仿真 oracle
+test-ir: $(BIN) $(LIB)
+	$(PYTHON) ir/irsim.py --target mcs251 --suite
+	$(PYTHON) ir/irsim.py --target mcs251 --execute
+	$(PYTHON) tests/diff_ir.py --target mcs251
+
+.PHONY: all clean debug test-251 test-8051 test-ir mcs251
 clean:
 	rm -rf $(OBJDIR) $(BIN) $(BIN_DBG) $(LIB) mcs251

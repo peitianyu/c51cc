@@ -2729,6 +2729,7 @@ static const char* get_addrspace_str(Ctype *type) {
 static void print_addrspace_suffix(FILE *fp, Ctype *type) {
     const char *s = get_addrspace_str(type);
     if (s) fprintf(fp, " @%s", s);
+    if (type && type->size > 0) fprintf(fp, " @mem=%d", type->size);
 }
 
 static void print_arg(FILE *fp, ValueName val, List *consts) {
@@ -3200,6 +3201,20 @@ void ssa_print(FILE *fp, SSAUnit *unit) {
         for (Iter it = list_iter(unit->globals); !iter_end(it);) {
             GlobalVar *g = iter_next(&it);
             if (!g) continue;
+            /* sfr / sbit (8051 extension): address/bit in Ctype.bit_offset/bit_size. */
+            if (g->type && get_attr(g->type->attr).ctype_register) {
+                if (g->type->bit_size == -1 && g->type->bit_offset >= 0x80) {
+                    fprintf(fp, "  @%s sfr = {0x%X} ; char\n",
+                            g->name, g->type->bit_offset);
+                    continue;
+                }
+                if (g->type->bit_offset >= 0x80
+                    && g->type->bit_size >= 0 && g->type->bit_size <= 7) {
+                    fprintf(fp, "  @%s sbit = {0x%X.%d}\n",
+                            g->name, g->type->bit_offset, g->type->bit_size);
+                    continue;
+                }
+            }
             if (g->type && get_attr(g->type->attr).ctype_register  && g->has_init) {
                 int addr = (int)g->init_value;
                 if (g->type->type == CTYPE_BOOL) {

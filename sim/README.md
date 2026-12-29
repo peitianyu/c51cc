@@ -15,8 +15,18 @@
 - **Phase 4（8051 部分）已完成**：`libc51sim.so` + `scripts/sim8051_native.py`
   ctypes 兼容层；`scripts/sim8051.py` 保持原 API，自动优先原生后端
   （`SIM8051_BACKEND=python` 可回退）；2M 步耗时 0.039s vs 7.35s（~188x）。
+- **Phase 5（首版）已完成**：`sim/target/target.py` TargetModel（8051/mcs251/
+  riscv32/riscv64）+ `sim/ir/irsim.py`（由 simssa 演进，支持 `--target`、
+  `@xdata/@code`、`@mem=N` 内存宽度、SFR/sbit、端序/指针宽度参数化）；
+  `simssa/simssa.py` 保留为兼容入口。
+  - IR suite（mcs251/8051）：85 OK / 0 FAIL（46 无 EXPECT + 2 硬件中断 SKIP）
+  - IR execute：mcs251 106 OK / 0 FAIL（0041 慢基线 SKIP）；8051 104 OK
+    （0039-sizeof/0106-bnot 为 c51 已知不适用项）
+  - 跨层 oracle `sim/tests/diff_ir.py`：mcs251 240 用例 **0 差异**；
+    8051 240 用例仅 2 处差异（`26_ptr_param`、`66_ptr_to_struct`，暴露 c51
+    后端指针参数/结构体指针既有 bug，IR 结果与 C 语义一致）。
 - 后续：外设拆分 `sim/devices/`（Phase 3）、完整 C API/CLI 兼容层（Phase 4 剩余）、
-  `sim/ir` IR/SSA 仿真层 + TargetModel（Phase 5）、未来 `arch/riscv`（Phase 6）。
+  未来 `arch/riscv`（Phase 6）。
 
 ## 构建
 
@@ -26,6 +36,7 @@ make            # -> ./c51sim
 make debug      # -> ./c51sim_o0
 make test-251   # 用 ./c51sim 跑现有 251 functional + suite + execute
 make test-8051  # C 8051 后端 vs 旧 scripts/sim8051.py 全状态差分
+make test-ir    # IR/SSA 仿真 (mcs251) + IR vs 机器仿真 oracle
 ```
 
 ## 目录

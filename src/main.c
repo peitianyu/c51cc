@@ -414,6 +414,15 @@ int main(int argc, char **argv) {
         list_push(objs, o);
     }
 
+    if (opt_ssa) {
+        /* SSA dump 已完成: 不进入代码生成/链接阶段 (避免误报 undefined main) */
+        for (Iter it3 = list_iter(input_paths); !iter_end(it3);) free(iter_next(&it3));
+        free(input_paths);
+        free(objs);
+        pp_global_free();
+        return 0;
+    }
+
     /* 如果只有一个输入文件，直接使用 objs[0] ，否则链接所有 objs */
     ObjFile *out = NULL;
     if (list_len(objs) == 1) {

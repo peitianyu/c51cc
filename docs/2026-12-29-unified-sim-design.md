@@ -23,7 +23,16 @@
 - [x] Phase 4（8051 部分，2026-12-29）：`libc51sim.so` + `scripts/sim8051_native.py`
   ctypes 兼容层；`scripts/sim8051.py` 原 API 自动优先原生后端（可回退 python）；
   c51 suite 133/133；2M 步 0.039s vs 7.35s（~188x）。剩余：完整 C API/CLI 兼容层。
-- [ ] Phase 5：`sim/ir` IR/SSA 仿真层 + TargetModel
+- [x] Phase 5（首版，2026-12-29）：`sim/target/target.py` TargetModel（8051/mcs251/
+  riscv32/riscv64）+ `sim/ir/irsim.py`（由 simssa 演进：`--target`、`@xdata/@code`、
+  `@mem=N` 内存宽度、SFR/sbit、常量按操作数类型归一化、端序/指针宽度参数化）；
+  `simssa/simssa.py` 改为兼容入口。编译器 `-ssa` 输出补全 sfr/sbit 声明与
+  `@mem=N` 注解，`-ssa` 打印后直接退出（不再误报 undefined main）。
+  - IR suite（mcs251/8051）：85 OK / 0 FAIL（46 无 EXPECT + 2 硬件中断 SKIP）
+  - IR execute：mcs251 106 OK / 0 FAIL（0041 慢基线 SKIP）；8051 104 OK
+  - 跨层 oracle `sim/tests/diff_ir.py`：mcs251 240 用例 0 差异；8051 240 用例
+    2 处差异（`26_ptr_param`/`66_ptr_to_struct`，为 c51 后端既有 bug，IR 结果符合
+    C 语义）
 - [ ] Phase 6：未来 `sim/arch/riscv` 验证
 
 ## 1. 目标与非目标
