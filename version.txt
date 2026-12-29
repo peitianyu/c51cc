@@ -308,3 +308,34 @@ version: 0.2.2 (C251 代码尺寸全面低于 Keil + 正确性加固, 2026-12-29
   (最紧 112_long_stress 619 vs 617B)
 - test/suite: 126 OK / 0 FAIL; test/execute: 106 PASS / 1 FAIL (仅既有 0041-queen 超时基线)
 - STARTUP_INIT=1 suite 126/126; VECTOR_SAFE=1 ISR 用例通过; SFR_STRICT=port/1 SFR 用例通过
+
+
+version: 0.2.3 (8051 后端第 1 轮: 并行 phi / 常量下标 / 窥孔, 2026-12-29)
+说明: c51cc (8051) 后端正确性修复 + 尺寸优化第一轮; 不改变 C251 尺寸与行为。
+
+修复:
+- PHI 边拷贝改为并行语义: 冲突源先快照到临时 IDATA 槽, 再统一写目标
+  (修复 61_gcd_lcm a=t 交换; 循环变量/数组指针 phi 边覆盖)
+- 可重物质化 CONST (linscan reg=-4) 不再被动态分配塞进 R0 并写入 value_to_reg
+  (修复 79_while_nminus / 64_zero_init 等常量初值 phi)
+- @R0/@R1 间接寻址 scratch 避开 linscan 活跃区间; 双方均被占用时 PUSH/POP 保护
+  (修复 79/87/88/96 等循环与 idata/xdata 数组访问)
+- OFFSET 常量下标支持 SSA pass 内联 "imm" 标签 (offset_imm_const)
+  (修复 64_zero_init/79/28/67 等常量偏移寻址)
+- 套件修复: 61_gcd_lcm 返回 10, 79_while_nminus 返回 850, 64_zero_init 返回 0,
+  87_idata/88_xdata_arrays/96_idata_ptr 通过
+
+优化:
+- 启用 peephole_jump_to_next_label / jump_to_following_label_cluster /
+  fold_cond_jump (删除 fallthrough SJMP, Jcc+SJMP+label 反转折叠)
+- 新增 peephole_clr_a: MOV A,#0 -> CLR A (2B -> 1B, 不影响 PSW)
+- peephole_fold_mov_a_to_mem 扩展: MOV A,src; MOV Rn,A -> MOV Rn,src
+  (源为立即数或直接地址时; 保持 A 活性检查)
+
+当前基线 (c51cc -O1, 2026-12-29):
+- 123/126 个 suite 用例可编译, 代码总计 31032B -> 23265B (-25.0%)
+- 99 个可与 Keil C51 (OPTIMIZE(9,SIZE)) 对拍用例: Keil 18584B, cc 14335B (77.1%,
+  原 87.7%); 仍有 34 个用例高于 Keil, 主要差距在循环寄存器分配/溢出
+  (18_nested_loop 136 vs 51B, 80_postdec 239 vs 84B, 81_predec 221 vs 82B)
+- 正确性 (按源码 EXPECT 注释 + sim8051): PASS 82 / FAIL 44 (基线 74/52);
+  剩余失败集中在 long 32 位、SFR/bit、ISR、函数指针/结构数组等 8051 能力缺口

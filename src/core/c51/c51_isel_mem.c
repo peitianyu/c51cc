@@ -43,9 +43,8 @@ static bool resolve_offset_chain(ISelContext* isel, ValueName value, const char 
     }
     if (def->op == IROP_OFFSET && def->args && def->args->len >= 2) {
         ValueName base = *(ValueName*)list_get(def->args, 0);
-        ValueName idx = *(ValueName*)list_get(def->args, 1);
         int64_t idxv = 0;
-        if (!try_get_value_const(isel, idx, &idxv)) return false;
+        if (!offset_imm_const(isel, def, &idxv)) return false;
         int64_t scale = def->imm.ival ? def->imm.ival : 1;
         if (!resolve_offset_chain(isel, base, out_sym, out_off, depth + 1)) return false;
         *out_off += idxv * scale;
@@ -81,9 +80,8 @@ static bool addr_value_needs_materialization(ISelContext* isel, ValueName value)
                                && user->args->len >= 2) {
                         /* OFFSET(value, const, scale): foldable if OFFSET result itself
                            is only used by LOAD/STORE as pointer */
-                        ValueName offidx = *(ValueName*)list_get(user->args, 1);
                         int64_t dummy = 0;
-                        bool idx_const = try_get_value_const(isel, offidx, &dummy);
+                        bool idx_const = offset_imm_const(isel, user, &dummy);
                         if (idx_const && !addr_value_needs_materialization(isel, user->dest)) {
                             /* OFFSET result only used by load/store �?foldable */
                         } else {
@@ -108,15 +106,55 @@ static const char* preserve_offset_operand(ISelContext* isel, const char* src) {
     return src;
 }
 
-static int alloc_indirect_scratch_reg(ISelContext* isel) {
+static bool linscan_reg_live_at(ISelContext* isel, int reg) {
+    if (!isel || !isel->ctx) return false;
+    C51GenContext* ctx = isel->ctx;
+    if (ctx->linscan_iv_count <= 0) return false;
+    int idx = isel->global_instr_idx;
+    for (int k = 0; k < ctx->linscan_iv_count; k++) {
+        int iv_reg = ctx->linscan_iv_reg[k];
+        if (iv_reg < 0 || iv_reg == ACC_REG || iv_reg == SPILL_REG) continue;
+        if (reg < iv_reg || reg >= iv_reg + ctx->linscan_iv_size[k]) continue;
+        if (idx >= ctx->linscan_iv_start[k] && idx <= ctx->linscan_iv_end[k]) return true;
+    }
+    return false;
+}
+
+/* 分配 @R0/@R1 间接寻址 scratch 寄存器。
+ * 若 R0/R1 正被 linscan 活跃值占用, 选择一个非 busy 的并用 PUSH/POP 保护,
+ * 避免覆盖跨块/循环活跃值 (如 79/80/81 的循环变量)。 */
+static int alloc_indirect_scratch_reg(ISelContext* isel, const char** out_restore) {
+    if (out_restore) *out_restore = NULL;
     if (!isel) return -1;
     for (int reg = 0; reg <= 1; reg++) {
         if (isel->reg_busy[reg]) continue;
+        if (linscan_reg_live_at(isel, reg)) continue;
         isel->reg_busy[reg] = true;
         isel->reg_val[reg] = -1;
         return reg;
     }
+    for (int reg = 0; reg <= 1; reg++) {
+        if (isel->reg_busy[reg]) continue;
+        isel->reg_busy[reg] = true;
+        if (out_restore) {
+            *out_restore = (reg == 0) ? "0" : "1";
+            isel_emit(isel, "PUSH", *out_restore, NULL, NULL);
+        } else {
+            isel->reg_val[reg] = -1;
+        }
+        return reg;
+    }
     return -1;
+}
+
+static void free_indirect_scratch_reg(ISelContext* isel, int reg, const char* restore) {
+    if (!isel || reg < 0) return;
+    if (restore) {
+        isel_emit(isel, "POP", restore, NULL, NULL);
+        if (reg >= 0 && reg < 8) isel->reg_busy[reg] = false;
+        return;
+    }
+    free_temp_reg(isel, reg, 1);
 }
 
 static void emit_materialize_pointer_symbol(ISelContext* isel, const char* sym,
@@ -203,9 +241,10 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
     char* ssa = instr_to_ssa_str(ins);
     int scratch_reg = -1;
     const char* scratch = NULL;
+    const char* scratch_restore = NULL;
 
     if (ptr_abi_size == 1 || ptr_abi_size == 3 || ((ptr_space == 1 || ptr_space == 2 || ptr_space == 3) && ptr_abi_size == 2)) {
-        scratch_reg = alloc_indirect_scratch_reg(isel);
+        scratch_reg = alloc_indirect_scratch_reg(isel, &scratch_restore);
         scratch = (scratch_reg >= 0) ? isel_reg_name(scratch_reg) : "R0";
     }
 
@@ -236,7 +275,7 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
             emit_load_save_byte(isel, phys_dst_reg, load_size, true, NULL);
         }
         store_spilled_mem_result(isel, ins, phys_dst_reg, load_size);
-        if (scratch_reg >= 0) free_temp_reg(isel, scratch_reg, 1);
+        if (scratch_reg >= 0) free_indirect_scratch_reg(isel, scratch_reg, scratch_restore);
         free(ssa);
         return true;
     }
@@ -265,7 +304,7 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
                 emit_load_save_byte(isel, phys_dst_reg, load_size, true, NULL);
             }
             store_spilled_mem_result(isel, ins, phys_dst_reg, load_size);
-            if (scratch_reg >= 0) free_temp_reg(isel, scratch_reg, 1);
+            if (scratch_reg >= 0) free_indirect_scratch_reg(isel, scratch_reg, scratch_restore);
             free(ssa);
             return true;
         }
@@ -442,7 +481,7 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
         }
 
         store_spilled_mem_result(isel, ins, phys_dst_reg, load_size);
-        if (scratch_reg >= 0) free_temp_reg(isel, scratch_reg, 1);
+        if (scratch_reg >= 0) free_indirect_scratch_reg(isel, scratch_reg, scratch_restore);
         free(l_data);
         free(l_xdata);
         free(l_pdata);
@@ -452,7 +491,7 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
         return true;
     }
 
-    if (scratch_reg >= 0) free_temp_reg(isel, scratch_reg, 1);
+    if (scratch_reg >= 0) free_indirect_scratch_reg(isel, scratch_reg, scratch_restore);
 
     free(ssa);
     return false;
@@ -479,9 +518,10 @@ static bool emit_store_to_pointer_value(ISelContext* isel, Instr* ins, ValueName
     const char* val_hi = (store_size == 2) ? isel_get_extended_hi_reg(isel, val, store_size) : NULL;
     int scratch_reg = -1;
     const char* scratch = NULL;
+    const char* scratch_restore = NULL;
 
     if (ptr_abi_size == 1 || ptr_abi_size == 3 || ((ptr_space == 1 || ptr_space == 2 || ptr_space == 3) && ptr_abi_size == 2)) {
-        scratch_reg = alloc_indirect_scratch_reg(isel);
+        scratch_reg = alloc_indirect_scratch_reg(isel, &scratch_restore);
         scratch = (scratch_reg >= 0) ? isel_reg_name(scratch_reg) : "R0";
     }
 
@@ -503,7 +543,7 @@ static bool emit_store_to_pointer_value(ISelContext* isel, Instr* ins, ValueName
             else isel_emit(isel, "MOV", ref, "A", NULL);
         }
 
-        if (scratch_reg >= 0) free_temp_reg(isel, scratch_reg, 1);
+        if (scratch_reg >= 0) free_indirect_scratch_reg(isel, scratch_reg, scratch_restore);
         return true;
     }
 
@@ -528,7 +568,7 @@ static bool emit_store_to_pointer_value(ISelContext* isel, Instr* ins, ValueName
                 else isel_emit(isel, "MOV", ref, "A", NULL);
             }
 
-            if (scratch_reg >= 0) free_temp_reg(isel, scratch_reg, 1);
+            if (scratch_reg >= 0) free_indirect_scratch_reg(isel, scratch_reg, scratch_restore);
             return true;
         }
 
@@ -622,7 +662,7 @@ static bool emit_store_to_pointer_value(ISelContext* isel, Instr* ins, ValueName
 
         isel_emit(isel, lb_done, NULL, NULL, NULL);
 
-        if (scratch_reg >= 0) free_temp_reg(isel, scratch_reg, 1);
+        if (scratch_reg >= 0) free_indirect_scratch_reg(isel, scratch_reg, scratch_restore);
         free(l_data);
         free(l_xdata);
         free(l_pdata);
@@ -630,7 +670,7 @@ static bool emit_store_to_pointer_value(ISelContext* isel, Instr* ins, ValueName
         return true;
     }
 
-    if (scratch_reg >= 0) free_temp_reg(isel, scratch_reg, 1);
+    if (scratch_reg >= 0) free_indirect_scratch_reg(isel, scratch_reg, scratch_restore);
     return false;
 }
 
@@ -645,7 +685,7 @@ void emit_offset(ISelContext* isel, Instr* ins) {
        look-through logic, so the pointer value never needs to be in a register. */
     if (isel && isel->ctx && isel->ctx->current_func) {
         int64_t idx_imm = 0;
-        bool idx_is_imm_early = try_get_value_const(isel, idx, &idx_imm);
+        bool idx_is_imm_early = offset_imm_const(isel, ins, &idx_imm);
         if (idx_is_imm_early) {
             /* Resolve (sym, total_off) through nested OFFSET chains */
             const char *osym = NULL;
@@ -692,7 +732,8 @@ void emit_offset(ISelContext* isel, Instr* ins) {
 
     int scale = (int)(ins->imm.ival ? ins->imm.ival : 1);
     int64_t idx_imm = 0;
-    bool idx_is_imm = try_get_value_const(isel, idx, &idx_imm);
+    bool idx_is_imm = offset_imm_const(isel, ins, &idx_imm);
+    if (!idx_is_imm) idx_is_imm = try_get_value_const(isel, idx, &idx_imm);
     const char* idx_lo = NULL;
     const char* idx_hi = NULL;
     int scaled_reg = -1;
@@ -843,9 +884,8 @@ void emit_store(ISelContext* isel, Instr* ins) {
                 const char *sym = NULL;
                 int64_t chain_off = 0;
                 if (resolve_offset_chain(isel, ptr, &sym, &chain_off, 0)) {
-                    Instr *cdef = find_def_instr_in_func(isel->ctx->current_func,
-                                                         *(ValueName*)list_get(def->args, 1));
-                    if (cdef && cdef->op == IROP_CONST) {
+                    int64_t onidx = 0;
+                    if (offset_imm_const(isel, def, &onidx)) {
                         SectionKind sym_sec = get_symbol_section_kind(isel, sym);
                         if (sym_sec == SEC_DATA || sym_sec == SEC_IDATA || sym_sec == SEC_XDATA) {
                             int store_size = ins->mem_type ? c51_abi_type_size(ins->mem_type) : 1;
@@ -1116,9 +1156,8 @@ void emit_load(ISelContext* isel, Instr* ins) {
                                         }
                                         /* idx (arg 1) must be const */
                                         if (user->args->len < 2) { all_uses_foldable = false; break; }
-                                        ValueName offidx = *(ValueName*)list_get(user->args, 1);
                                         int64_t dummy = 0;
-                                        if (!try_get_value_const(isel, offidx, &dummy)) {
+                                        if (!offset_imm_const(isel, user, &dummy)) {
                                             all_uses_foldable = false; break;
                                         }
                                         /* OFFSET result only used by LOAD/STORE */
@@ -1221,7 +1260,6 @@ void emit_load(ISelContext* isel, Instr* ins) {
         Instr *def = find_def_instr_in_func(f, ptr);
         if (def && def->op == IROP_OFFSET && def->args && def->args->len >= 2) {
             ValueName base = *(ValueName*)list_get(def->args, 0);
-            ValueName offv = *(ValueName*)list_get(def->args, 1);
             /* Resolve base: ADDR(sym) or LOAD(ADDR(sym)) or direct lookup */
             const char *sym = NULL;
             Instr *bdef = find_def_instr_in_func(f, base);
@@ -1248,9 +1286,8 @@ void emit_load(ISelContext* isel, Instr* ins) {
                 }
             }
             if (sym) {
-                Instr *cdef = find_def_instr_in_func(f, offv);
-                if (cdef && cdef->op == IROP_CONST) {
-                    int64_t idx_imm = cdef->imm.ival;
+                int64_t idx_imm = 0;
+                if (offset_imm_const(isel, def, &idx_imm)) {
                     int scale_f = (int)(def->imm.ival ? def->imm.ival : 1);
                     int off = (int)(idx_imm * scale_f);
                     int size = ins->type ? c51_abi_type_size(ins->type) : 1;

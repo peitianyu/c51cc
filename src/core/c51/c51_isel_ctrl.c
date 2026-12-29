@@ -23,13 +23,6 @@ static bool reg_range_used_by_moves(RegMove* moves, int move_count, int reg) {
     return false;
 }
 
-static const char* phi_zero_extended_hi(ISelContext* isel, ValueName src)
-{
-    int src_size = get_value_size(isel, src);
-    if (src_size >= 2) return isel_get_hi_reg(isel, src);
-    return "#0";
-}
-
 static int rebind_phi_dest_reg(ISelContext* isel, ValueName val, int size, RegMove* moves, int move_count) {
     if (!isel || !isel->ctx || !isel->ctx->value_to_reg) return -1;
     for (int base = 7 - size + 1; base >= 0; base--) {
@@ -109,27 +102,174 @@ int try_bind_result_to_phi_target(ISelContext* isel, Instr* ins, Instr* next, in
     return -1;
 }
 
+static void phi_format_ref(char* out, size_t n, const char* sym, int off) {
+    if (!out || n == 0 || !sym) return;
+    if (off <= 0) snprintf(out, n, "%s", sym);
+    else snprintf(out, n, "(%s + %d)", sym, off);
+}
+
+typedef struct {
+    int src_kind;          /* 0=const/imm, 1=register, 2=memory symbol */
+    int src_reg;           /* 0..7 or ACC_REG */
+    char src_op[192];      /* operand or immediate; for mem: formatted ref */
+    char src_sym[128];     /* mem symbol */
+    int src_off;           /* mem byte offset */
+    char src_ref[192];     /* mem canonical ref for conflict detection */
+
+    int dst_kind;          /* 0=register, 1=memory symbol */
+    int dst_reg;           /* 0..7 or ACC_REG */
+    char dst_sym[128];
+    int dst_off;
+    char dst_ref[192];
+} PhiByteCopy;
+
+static void phi_resolve_src_byte(ISelContext* isel, ValueName src, int byte_idx,
+                                 int copy_size, int src_size, PhiByteCopy* c) {
+    memset(c, 0, sizeof(*c));
+    c->src_reg = -1;
+    int64_t imm = 0;
+    bool is_const = try_get_value_const(isel, src, &imm);
+    if (is_const && byte_idx == 1 && copy_size == 2) {
+        /* 16 位结果高字节: 来自常量的高字节 */
+        snprintf(c->src_op, sizeof(c->src_op), "#%d", (int)((imm >> 8) & 0xFF));
+        c->src_kind = 0;
+        return;
+    }
+    if (is_const) {
+        int shift = byte_idx * 8;
+        snprintf(c->src_op, sizeof(c->src_op), "#%d", (int)((imm >> shift) & 0xFF));
+        c->src_kind = 0;
+        return;
+    }
+    if (byte_idx == 1 && copy_size == 2 && src_size < 2) {
+        snprintf(c->src_op, sizeof(c->src_op), "#0");
+        c->src_kind = 0;
+        return;
+    }
+
+    int base_reg = isel_get_value_reg(isel, src);
+    if (base_reg >= 0 && base_reg < 8) {
+        int r = base_reg;
+        if (src_size == 2 && byte_idx == 0) r = base_reg + 1;
+        if (r < 0 || r >= 8) r = base_reg;
+        c->src_kind = 1;
+        c->src_reg = r;
+        snprintf(c->src_op, sizeof(c->src_op), "%s", isel_reg_name(r));
+        return;
+    }
+    if (base_reg == ACC_REG) {
+        c->src_kind = 1;
+        c->src_reg = ACC_REG;
+        snprintf(c->src_op, sizeof(c->src_op), "A");
+        return;
+    }
+
+    const char* sym = NULL;
+    if (isel->ctx && isel->ctx->value_to_spill) {
+        char* k = int_to_key(src);
+        sym = (const char*)dict_get(isel->ctx->value_to_spill, k);
+        free(k);
+    }
+    if (!sym) sym = lookup_value_addr_symbol(isel, src);
+    if (sym) {
+        c->src_kind = 2;
+        snprintf(c->src_sym, sizeof(c->src_sym), "%s", sym);
+        c->src_off = byte_idx;
+        phi_format_ref(c->src_ref, sizeof(c->src_ref), c->src_sym, c->src_off);
+        snprintf(c->src_op, sizeof(c->src_op), "%s", c->src_ref);
+        return;
+    }
+
+    /* 兜底: 让旧路径尝试 reload (此时尚未写任何目标，读先于写是安全的) */
+    const char* op = (byte_idx == 0) ? isel_get_lo_reg(isel, src)
+                                     : isel_get_hi_reg(isel, src);
+    if (op && op[0] == 'R' && op[1] >= '0' && op[1] <= '7' && op[2] == '\0') {
+        c->src_kind = 1;
+        c->src_reg = op[1] - '0';
+        snprintf(c->src_op, sizeof(c->src_op), "%s", op);
+    } else if (op && strcmp(op, "A") == 0) {
+        c->src_kind = 1;
+        c->src_reg = ACC_REG;
+        snprintf(c->src_op, sizeof(c->src_op), "A");
+    } else if (op && op[0] == '#') {
+        c->src_kind = 0;
+        snprintf(c->src_op, sizeof(c->src_op), "%s", op);
+    } else if (op && is_memory_operand_local(op)) {
+        /* 原始内存引用串: 没有符号名可分解，按 symbol 名直接处理 */
+        c->src_kind = 2;
+        snprintf(c->src_sym, sizeof(c->src_sym), "%s", op);
+        c->src_off = 0;
+        snprintf(c->src_ref, sizeof(c->src_ref), "%s", op);
+        snprintf(c->src_op, sizeof(c->src_op), "%s", op);
+    } else {
+        c->src_kind = 0;
+        snprintf(c->src_op, sizeof(c->src_op), "%s", op ? op : "#0");
+    }
+}
+
+static void phi_emit_load_byte(ISelContext* isel, const char* sym, int off,
+                               const char* dst, Instr* ins) {
+    if (!sym || !dst) return;
+    SectionKind sec = get_symbol_section_kind(isel, sym);
+    if (sec == SEC_IDATA || sec == SEC_DATA) {
+        char ref[256];
+        phi_format_ref(ref, sizeof(ref), sym, off);
+        isel_emit(isel, "MOV", dst, ref, NULL);
+        return;
+    }
+    emit_load_symbol_byte(isel, sym, off, dst, ins);
+}
+
+static void phi_emit_store_byte(ISelContext* isel, const char* sym, int off,
+                                const PhiByteCopy* c, Instr* ins) {
+    if (!sym) return;
+    SectionKind sec = get_symbol_section_kind(isel, sym);
+    char ref[256];
+    phi_format_ref(ref, sizeof(ref), sym, off);
+    if ((sec == SEC_IDATA || sec == SEC_DATA) && c->src_kind != 2) {
+        isel_emit(isel, "MOV", ref, c->src_op, NULL);
+        return;
+    }
+    if (sec == SEC_IDATA || sec == SEC_DATA) {
+        phi_emit_load_byte(isel, c->src_sym, c->src_off, "A", ins);
+        isel_emit(isel, "MOV", ref, "A", NULL);
+        return;
+    }
+    if (c->src_kind == 2) {
+        phi_emit_load_byte(isel, c->src_sym, c->src_off, "A", ins);
+        emit_store_symbol_byte(isel, sym, off, "A", ins);
+    } else {
+        emit_store_symbol_byte(isel, sym, off, c->src_op, ins);
+    }
+}
+
+static void phi_emit_load_to_reg(ISelContext* isel, const PhiByteCopy* c,
+                                 const char* dst_op, Instr* ins) {
+    if (c->src_kind == 2) {
+        phi_emit_load_byte(isel, c->src_sym, c->src_off, dst_op, ins);
+    } else {
+        emit_mov(isel, dst_op, c->src_op, ins);
+    }
+}
+
 void emit_phi_copies_for_edge(ISelContext* isel, int pred_id, int succ_id, Instr* ins) {
     if (!isel || !isel->ctx || !isel->ctx->current_func) return;
     Func* f = isel->ctx->current_func;
     Block* succ = find_block_by_id(f, succ_id);
     if (!succ || !succ->phis) return;
 
-
-    RegMove moves[64];
-    int move_count = 0;
-    char pred_label[32];
-    snprintf(pred_label, sizeof(pred_label), "block%d", pred_id);
-
-    char* mem_srcs[64];
-    int mem_src_cnt = 0;
-    const char* mem_dsts[64][8];
-    int mem_dst_cnt[64];
-
-    /* Track phi destinations whose reg_val must be updated after copies. */
     typedef struct { int base; ValueName val; int size; } PhiDst;
     PhiDst phi_dsts[64];
     int phi_dst_count = 0;
+
+    PhiByteCopy copies[128];
+    int copy_count = 0;
+    RegMove used_dst_moves[128];
+    int used_dst_count = 0;
+
+    char pred_label[32];
+    snprintf(pred_label, sizeof(pred_label), "block%d", pred_id);
+
     for (Iter it = list_iter(succ->phis); !iter_end(it);) {
         Instr* phi = iter_next(&it);
         if (!phi || phi->op != IROP_PHI || !phi->args || !phi->labels) continue;
@@ -139,9 +279,6 @@ void emit_phi_copies_for_edge(ISelContext* isel, int pred_id, int succ_id, Instr
             const char* lbl = (const char*)list_get(phi->labels, i);
             if (lbl && strcmp(lbl, pred_label) == 0) { idx = i; break; }
         }
-        /* SSA 优化 pass（pass_jump_threading/pass_merge_empty_block）可能将 pred_id 的
-         * PHI label 替换为 succ_id（块合并/threading 后出现自指 label）。
-         * 当 pred_label 找不到时，用 succ_id 作为 fallback 重新搜索。 */
         if (idx < 0) {
             char succ_label[32];
             snprintf(succ_label, sizeof(succ_label), "block%d", succ_id);
@@ -150,16 +287,13 @@ void emit_phi_copies_for_edge(ISelContext* isel, int pred_id, int succ_id, Instr
                 if (lbl && strcmp(lbl, succ_label) == 0) { idx = i; break; }
             }
         }
-        if (idx < 0 || idx >= phi->args->len) continue;
+        if (idx < 0 || idx >= phi->args->len) {
+            continue;
+        }
 
         ValueName src = *(ValueName*)list_get(phi->args, idx);
         ValueName dst = phi->dest;
 
-        /* try_bind_result_to_phi_target may have placed src and dst into
-         * the same physical register.  In that case isel_get_value_reg
-         * will NOT find src (reg_val[] holds dst), but the dict mapping
-         * is still correct.  Check the dict directly: if both values
-         * resolve to the same base register, no copy is needed. */
         if (isel->ctx && isel->ctx->value_to_reg) {
             char* src_k = int_to_key(src);
             char* dst_k = int_to_key(dst);
@@ -168,17 +302,15 @@ void emit_phi_copies_for_edge(ISelContext* isel, int pred_id, int succ_id, Instr
             free(src_k);
             free(dst_k);
             if (src_rp && dst_rp && *src_rp >= 0 && *dst_rp >= 0 && *src_rp == *dst_rp) {
-                /* Already coalesced — skip copy, but still update reg_val
-                 * so that subsequent lookups of dst find it in the register. */
                 int coal_base = *dst_rp;
                 int coal_size = phi->type ? c51_abi_type_size(phi->type) : get_value_size(isel, dst);
                 if (coal_size < 1) coal_size = 1;
-                for (int j = 0; j < coal_size && coal_base + j < 8; j++) {
+                for (int j = 0; j < coal_size && coal_base + j < 8; j++)
                     isel->reg_val[coal_base + j] = dst;
-                }
                 continue;
             }
         }
+        if (src == dst) continue;
 
         int size = phi->type ? c51_abi_type_size(phi->type) : get_value_size(isel, dst);
         int src_size = get_value_size(isel, src);
@@ -193,14 +325,13 @@ void emit_phi_copies_for_edge(ISelContext* isel, int pred_id, int succ_id, Instr
         if (copy_size < 1) copy_size = 1;
 
         int dst_base = isel_get_value_reg(isel, dst);
-
         if (dst_base >= 0 && dst_base + copy_size - 1 > 7) {
-            dst_base = rebind_phi_dest_reg(isel, dst, copy_size, moves, move_count);
+            dst_base = rebind_phi_dest_reg(isel, dst, copy_size, used_dst_moves, used_dst_count);
         }
 
+        const char* dst_sym = NULL;
         if (dst_base < 0) {
-            const char* dst_sym = lookup_value_addr_symbol(isel, dst);
-            /* SPILL 值存储在 value_to_spill 而非 value_to_addr，需要单独查找 */
+            dst_sym = lookup_value_addr_symbol(isel, dst);
             if (!dst_sym && isel->ctx && isel->ctx->value_to_spill) {
                 char* spill_key = int_to_key(dst);
                 dst_sym = (const char*)dict_get(isel->ctx->value_to_spill, spill_key);
@@ -210,125 +341,162 @@ void emit_phi_copies_for_edge(ISelContext* isel, int pred_id, int succ_id, Instr
                 int alloc_size = dst_size > 0 ? dst_size : copy_size;
                 dst_base = alloc_reg_for_value(isel, dst, alloc_size);
             }
+            if (dst_base < 0 && !dst_sym) continue;
+        }
 
-            if (dst_base < 0) {
-                if (!dst_sym) continue;
-
-                Instr* src_def = find_def_instr_in_func(f, src);
-                if (src_def && src_def->op == IROP_CONST) {
-                    int imm = (int)(src_def->imm.ival & 0xFFFF);
-                    emit_store_symbol_imm_byte(isel, dst_sym, 0, imm & 0xFF, ins);
-                    if (copy_size >= 2) emit_store_symbol_imm_byte(isel, dst_sym, 1, (imm >> 8) & 0xFF, NULL);
-                    continue;
-                }
-
-                emit_store_symbol_byte(isel, dst_sym, 0, isel_get_lo_reg(isel, src), ins);
-                if (copy_size >= 2) {
-                    emit_store_symbol_byte(isel, dst_sym, 1, phi_zero_extended_hi(isel, src), NULL);
-                }
-                continue;
+        if (dst_base >= 0) {
+            if (phi_dst_count < 64) {
+                phi_dsts[phi_dst_count++] = (PhiDst){ dst_base, dst, copy_size };
+            }
+            for (int b = 0; b < copy_size && b < 2; b++) {
+                int r = dst_base;
+                if (copy_size == 2 && b == 0) r = dst_base + 1;
+                if (r < 0 || r >= 8) r = dst_base;
+                used_dst_moves[used_dst_count++] = (RegMove){ .dst = r, .src = r };
             }
         }
 
-        /* Record phi destination for reg_val update after all copies. */
-        if (phi_dst_count < 64 && dst_base >= 0) {
-            phi_dsts[phi_dst_count++] = (PhiDst){ dst_base, dst, copy_size };
-        }
+        for (int b = 0; b < copy_size && b < 2; b++) {
+            if (copy_count >= 128) break;
+            PhiByteCopy* c = &copies[copy_count];
+            phi_resolve_src_byte(isel, src, b, copy_size, src_size, c);
 
-        Instr* src_def = find_def_instr_in_func(f, src);
-        if (src_def && src_def->op == IROP_CONST) {
-            int imm = (int)(src_def->imm.ival & 0xFFFF);
-            char imm_lo[32];
-            snprintf(imm_lo, sizeof(imm_lo), "#%d", imm & 0xFF);
-            emit_mov(isel, isel_reg_name(dst_base + (copy_size == 2 ? 1 : 0)), imm_lo, ins);
-            if (copy_size == 2) {
-                char imm_hi[32];
-                snprintf(imm_hi, sizeof(imm_hi), "#%d", (imm >> 8) & 0xFF);
-                emit_mov(isel, isel_reg_name(dst_base), imm_hi, NULL);
+            if (dst_base >= 0) {
+                int r = dst_base;
+                if (copy_size == 2 && b == 0) r = dst_base + 1;
+                if (r < 0 || r >= 8) r = dst_base;
+                c->dst_kind = 0;
+                c->dst_reg = r;
+                snprintf(c->dst_ref, sizeof(c->dst_ref), "R%d", r);
+            } else {
+                c->dst_kind = 1;
+                snprintf(c->dst_sym, sizeof(c->dst_sym), "%s", dst_sym);
+                c->dst_off = b;
+                phi_format_ref(c->dst_ref, sizeof(c->dst_ref), c->dst_sym, c->dst_off);
             }
+
+            /* 同位置拷贝直接丢弃 */
+            if (c->src_kind == 1 && c->dst_kind == 0 && c->src_reg == c->dst_reg) continue;
+            if (c->src_kind == 2 && c->dst_kind == 1 &&
+                strcmp(c->src_ref, c->dst_ref) == 0) continue;
+            copy_count++;
+        }
+    }
+
+    if (copy_count == 0) {
+        for (int i = 0; i < phi_dst_count; i++) {
+            int base = phi_dsts[i].base;
+            for (int j = 0; j < phi_dsts[i].size && base + j < 8; j++)
+                isel->reg_val[base + j] = phi_dsts[i].val;
+        }
+        return;
+    }
+
+    /* 检测需要快照的源 (并行语义: 任何源若被本次其它拷贝写覆盖, 必须先读出) */
+    bool need_snap[128] = {0};
+    bool any_snap = false;
+    for (int i = 0; i < copy_count; i++) {
+        if (copies[i].src_kind == 1 && copies[i].src_reg == ACC_REG) {
+            /* A 作为源: 其它拷贝可能通过 A 中转或写 A */
+            if (copy_count > 1) { need_snap[i] = true; any_snap = true; }
             continue;
         }
-
-        const char* dst_lo = isel_reg_name(dst_base + (copy_size == 2 ? 1 : 0));
-        const char* src_lo = isel_get_lo_reg(isel, src);
-
-        int src_lo_reg = reg_index_from_name(src_lo);
-        int dst_lo_reg = reg_index_from_name(dst_lo);
-
-        if (src_lo_reg >= 0 && dst_lo_reg >= 0) {
-            if (move_count < 64) moves[move_count++] = (RegMove){ .dst = dst_lo_reg, .src = src_lo_reg };
-        } else if (src_lo && strcmp(src_lo, dst_lo) != 0) {
-            if (is_memory_operand_local(src_lo)) {
-                int found = -1;
-                for (int m = 0; m < mem_src_cnt; m++) {
-                    if (strcmp(mem_srcs[m], src_lo) == 0) { found = m; break; }
+        if (copies[i].src_kind == 1 && copies[i].src_reg >= 0 && copies[i].src_reg < 8) {
+            for (int j = 0; j < copy_count; j++) {
+                if (j == i) continue;
+                if (copies[j].dst_kind == 0 && copies[j].dst_reg == copies[i].src_reg) {
+                    need_snap[i] = true; any_snap = true; break;
                 }
-                if (found < 0 && mem_src_cnt < 64) {
-                    mem_srcs[mem_src_cnt] = strdup(src_lo);
-                    mem_dst_cnt[mem_src_cnt] = 0;
-                    found = mem_src_cnt++;
-                }
-                if (found >= 0 && mem_dst_cnt[found] < 8) mem_dsts[found][mem_dst_cnt[found]++] = dst_lo;
-            } else {
-                emit_mov(isel, dst_lo, src_lo, ins);
             }
-        }
-
-        if (copy_size == 2) {
-            const char* dst_hi = isel_reg_name(dst_base);
-            const char* src_hi = isel_get_hi_reg(isel, src);
-            int src_hi_reg = reg_index_from_name(src_hi);
-            int dst_hi_reg = reg_index_from_name(dst_hi);
-
-            if (src_hi_reg >= 0 && dst_hi_reg >= 0) {
-                if (move_count < 64) moves[move_count++] = (RegMove){ .dst = dst_hi_reg, .src = src_hi_reg };
-            } else if (src_hi && strcmp(src_hi, dst_hi) != 0) {
-                if (is_memory_operand_local(src_hi)) {
-                    int found = -1;
-                    for (int m = 0; m < mem_src_cnt; m++) {
-                        if (strcmp(mem_srcs[m], src_hi) == 0) { found = m; break; }
-                    }
-                    if (found < 0 && mem_src_cnt < 64) {
-                        mem_srcs[mem_src_cnt] = strdup(src_hi);
-                        mem_dst_cnt[mem_src_cnt] = 0;
-                        found = mem_src_cnt++;
-                    }
-                    if (found >= 0 && mem_dst_cnt[found] < 8) mem_dsts[found][mem_dst_cnt[found]++] = dst_hi;
-                } else {
-                    emit_mov(isel, dst_hi, src_hi, ins);
+        } else if (copies[i].src_kind == 2) {
+            for (int j = 0; j < copy_count; j++) {
+                if (j == i) continue;
+                if (copies[j].dst_kind == 1 && strcmp(copies[j].dst_ref, copies[i].src_ref) == 0) {
+                    need_snap[i] = true; any_snap = true; break;
                 }
             }
         }
     }
 
-    if (move_count > 0) {
-        emit_parallel_reg_moves(isel, moves, move_count, ins);
-    }
-
-    for (int m = 0; m < mem_src_cnt; m++) {
-        if (!mem_srcs[m]) continue;
-        char* ssa = instr_to_ssa_str(ins);
-        isel_emit(isel, "MOV", "A", mem_srcs[m], ssa);
-        free(ssa);
-        for (int d = 0; d < mem_dst_cnt[m]; d++) {
-            const char* dst = mem_dsts[m][d];
-            if (dst && strcmp(dst, "A") != 0) emit_mov(isel, dst, "A", ins);
+    const char* tmp_sym = NULL;
+    int snap_off[128];
+    int snap_count = 0;
+    if (any_snap) {
+        for (int i = 0; i < copy_count; i++) if (need_snap[i]) snap_count++;
+        tmp_sym = isel_alloc_phi_temp_symbol(isel, snap_count);
+        if (!tmp_sym) {
+            /* 无法分配临时槽时退回逐条直接写 (尽力而为) */
+            for (int i = 0; i < copy_count; i++) need_snap[i] = false;
+            any_snap = false;
+        } else {
+            int off = 0;
+            for (int i = 0; i < copy_count; i++) snap_off[i] = need_snap[i] ? off++ : -1;
         }
-        free(mem_srcs[m]);
     }
 
-    /* After all phi copies are emitted, update reg_val[] so that
-     * subsequent instructions in the successor block (and other phi
-     * copy look-ups on the same edge) can locate the phi destination
-     * values via isel_get_value_reg(). */
+    if (any_snap) {
+        /* A 源快照最先执行 (后续内存读写会经由 A) */
+        for (int i = 0; i < copy_count; i++) {
+            if (!need_snap[i]) continue;
+            if (copies[i].src_kind == 1 && copies[i].src_reg == ACC_REG) {
+                char tref[192];
+                phi_format_ref(tref, sizeof(tref), tmp_sym, snap_off[i]);
+                isel_emit(isel, "MOV", tref, "A", NULL);
+                copies[i].src_kind = 2;
+                snprintf(copies[i].src_sym, sizeof(copies[i].src_sym), "%s", tmp_sym);
+                copies[i].src_off = snap_off[i];
+                phi_format_ref(copies[i].src_ref, sizeof(copies[i].src_ref),
+                               copies[i].src_sym, copies[i].src_off);
+                snprintf(copies[i].src_op, sizeof(copies[i].src_op), "%s", copies[i].src_ref);
+            }
+        }
+        for (int i = 0; i < copy_count; i++) {
+            if (!need_snap[i]) continue;
+            if (copies[i].src_kind == 1 && copies[i].src_reg == ACC_REG) continue;
+            char tref[192];
+            phi_format_ref(tref, sizeof(tref), tmp_sym, snap_off[i]);
+            if (copies[i].src_kind == 1) {
+                isel_emit(isel, "MOV", tref, copies[i].src_op, NULL);
+            } else if (copies[i].src_kind == 2) {
+                phi_emit_load_byte(isel, copies[i].src_sym, copies[i].src_off, "A", ins);
+                isel_emit(isel, "MOV", tref, "A", NULL);
+            }
+            copies[i].src_kind = 2;
+            snprintf(copies[i].src_sym, sizeof(copies[i].src_sym), "%s", tmp_sym);
+            copies[i].src_off = snap_off[i];
+            phi_format_ref(copies[i].src_ref, sizeof(copies[i].src_ref),
+                           copies[i].src_sym, copies[i].src_off);
+            snprintf(copies[i].src_op, sizeof(copies[i].src_op), "%s", copies[i].src_ref);
+        }
+    }
+
+    /* 写内存目标 (无寄存器覆盖风险; 源经 A 的指令之间互不依赖) */
+    for (int i = 0; i < copy_count; i++) {
+        if (copies[i].dst_kind != 1) continue;
+        phi_emit_store_byte(isel, copies[i].dst_sym, copies[i].dst_off, &copies[i], ins);
+    }
+
+    /* 写非 A 寄存器目标 */
+    for (int i = 0; i < copy_count; i++) {
+        if (copies[i].dst_kind != 0 || copies[i].dst_reg == ACC_REG) continue;
+        const char* dst_op = isel_reg_name(copies[i].dst_reg);
+        phi_emit_load_to_reg(isel, &copies[i], dst_op, ins);
+    }
+
+    /* 写 A 目标放最后 */
+    for (int i = 0; i < copy_count; i++) {
+        if (copies[i].dst_kind != 0 || copies[i].dst_reg != ACC_REG) continue;
+        phi_emit_load_to_reg(isel, &copies[i], "A", ins);
+    }
+
     for (int i = 0; i < phi_dst_count; i++) {
         int base = phi_dsts[i].base;
         ValueName val = phi_dsts[i].val;
         int sz = phi_dsts[i].size;
-        for (int j = 0; j < sz && base + j < 8; j++) {
+        for (int j = 0; j < sz && base + j < 8; j++)
             isel->reg_val[base + j] = val;
-        }
     }
+    if (tmp_sym) free((void*)tmp_sym);
 }
 
 void emit_jmp(ISelContext* isel, Instr* ins) {

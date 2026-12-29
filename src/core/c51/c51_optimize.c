@@ -448,10 +448,10 @@ static int peephole_fold_mov_a_to_mem(List* instrs, int start) {
     /* src1 must not be indirect (memory side effect) */
     if (is_indirect_operand(src1)) return 0;
 
-    /* dst2 must be a direct memory address (not register, not indirect) */
+    /* dst2: direct memory address or register Rn (not A, not indirect) */
     if (operands_equal(dst2, "A")) return 0;
-    if (dst2[0] == 'R' && dst2[1] >= '0' && dst2[1] <= '7' && dst2[2] == '\0') return 0;
-    if (is_indirect_operand(dst2)) return 0;
+    bool dst2_is_reg = (dst2[0] == 'R' && dst2[1] >= '0' && dst2[1] <= '7' && dst2[2] == '\0');
+    if (!dst2_is_reg && is_indirect_operand(dst2)) return 0;
 
     /* Check if src1 is an immediate - always safe to fold */
     bool src_is_imm = is_immediate_operand(src1);
@@ -463,6 +463,8 @@ static int peephole_fold_mov_a_to_mem(List* instrs, int start) {
     bool src_is_mem = !src_is_imm && !src_is_reg && !is_indirect_operand(src1);
 
     if (!src_is_imm && !src_is_reg && !src_is_mem) return 0;
+    /* MOV Rn, src1 仅支持立即数/直接地址; 寄存器源与间接源不展开 */
+    if (dst2_is_reg && !(src_is_imm || src_is_mem)) return 0;
 
     if (src_is_reg || src_is_mem) {
         /* Must verify A is not used after MOV dst2, A before being overwritten.
@@ -794,6 +796,30 @@ static int peephole_orl_with_zero_acc(List* instrs, int start) {
     free(ins2->op);
     ins2->op = strdup("MOV");
     remove_instr(instrs, start);
+    return 1;
+}
+
+/* 窥孔优化: MOV A, #0 -> CLR A (2B -> 1B, 不影响 PSW 标志) */
+static int peephole_clr_a(List* instrs, int start) {
+    AsmInstr* ins = (AsmInstr*)list_get(instrs, start);
+    if (!is_mov(ins)) return 0;
+    const char* dst = get_operand(ins, 0);
+    const char* src = get_operand(ins, 1);
+    if (!dst || !src) return 0;
+    if (!operands_equal(dst, "A") || strcmp(src, "#0") != 0) return 0;
+    free(ins->op);
+    ins->op = strdup("CLR");
+    free(ins->args->head->elem);
+    ins->args->head->elem = strdup("A");
+    /* 删除第二个立即数操作数 */
+    ListNode* second = ins->args->head->next;
+    if (second) {
+        ins->args->head->next = second->next;
+        if (second == ins->args->tail) ins->args->tail = ins->args->head;
+        free(second->elem);
+        free(second);
+        ins->args->len--;
+    }
     return 1;
 }
 
@@ -3231,6 +3257,8 @@ static void optimize_section(Section* sec) {
 
             RUN_PEEP(peephole_orl_with_zero_acc);
 
+            RUN_PEEP(peephole_clr_a);
+
             RUN_PEEP(peephole_drop_dead_mov_before_bit_branch);
 
             RUN_PEEP(peephole_dead_mov_a);
@@ -3276,6 +3304,12 @@ static void optimize_section(Section* sec) {
             RUN_PEEP(peephole_dead_after_jump);
 
             RUN_PEEP(peephole_self_mov);
+
+            RUN_PEEP(peephole_jump_to_next_label);
+
+            RUN_PEEP(peephole_jump_to_following_label_cluster);
+
+            RUN_PEEP(peephole_fold_cond_jump);
 
             /* Control-flow peepholes here are currently too aggressive and can
              * collapse live blocks (e.g. branch true-path arithmetic blocks in

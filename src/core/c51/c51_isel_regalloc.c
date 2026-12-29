@@ -1037,6 +1037,17 @@ int alloc_reg_for_value(ISelContext* isel, ValueName val, int size) {
     if (!isel || !isel->ctx) return -1;
     const int pressure_reg_max = 7;
 
+    /* -4 表示线性扫描判定为可重物质化 CONST: 不分配物理寄存器。
+     * isel_get_value_reg 不会返回 -4, 必须直接查字典, 否则动态分配会
+     * 把 CONST 临时放进 R0 并写入 value_to_reg, 后续 phi 边拷贝/合并
+     * 会误以为该常量一直驻留在 R0 (79/80/81 循环计数错误根因)。 */
+    if (isel->ctx->value_to_reg) {
+        char* rk = int_to_key(val);
+        int* rp = (int*)dict_get(isel->ctx->value_to_reg, rk);
+        free(rk);
+        if (rp && *rp == -4) return -1;
+    }
+
     /* 首先检查是否已经被线性扫描分配过 */
     int existing = isel_get_value_reg(isel, val);
     if (existing >= 0 && existing + size - 1 > k_temp_reg_max) {

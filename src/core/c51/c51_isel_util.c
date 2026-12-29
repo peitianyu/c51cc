@@ -444,6 +444,21 @@ void emit_store_symbol_imm_byte(ISelContext* isel, const char* sym, int offset, 
     emit_store_symbol_byte(isel, sym, offset, imm, ins);
 }
 
+/* 分配一个代码生成期临时 IDATA 符号 (用于并行 phi 拷贝快照) */
+const char* isel_alloc_phi_temp_symbol(ISelContext* isel, int size) {
+    if (!isel || !isel->ctx || !isel->ctx->obj || size <= 0) return NULL;
+    C51GenContext* g = isel->ctx;
+    char name[64];
+    snprintf(name, sizeof(name), "__phi_%d", g->next_spill_id++);
+    int sec_idx = obj_find_or_add_section(g->obj, "?ID?", SEC_IDATA, 1);
+    Section* sec = obj_get_section(g->obj, sec_idx);
+    if (!sec) return NULL;
+    int off = sec->size;
+    section_append_zeros(sec, size);
+    obj_add_symbol(g->obj, name, SYM_DATA, sec_idx, off, size, SYM_FLAG_LOCAL);
+    return strdup(name);
+}
+
 int isel_reload_spill(ISelContext* isel, ValueName val, int size, Instr* ins) {
     if (!isel || !isel->ctx) return -2;
     char* key = int_to_key(val);
@@ -1034,6 +1049,30 @@ void emit_mov(ISelContext* isel, const char* dst, const char* src, Instr* ins) {
     char* ssa = instr_to_ssa_str(ins);
     isel_emit(isel, "MOV", dst, src, ssa);
     free(ssa);
+}
+
+/* OFFSET 指令的常量下标: 支持两种 SSA pass 约定:
+ *  1) labels = ["imm", "<idx>"] + args[1]=0 (pass_offset_imm_inline / offset_fold)
+ *  2) args[1] 仍指向 CONST 值 (未内联) */
+bool offset_imm_const(ISelContext* isel, Instr* def, int64_t* out_val) {
+    if (!def || def->op != IROP_OFFSET) return false;
+    if (def->labels && def->labels->len >= 2) {
+        char* tag = (char*)list_get(def->labels, 0);
+        char* val = (char*)list_get(def->labels, 1);
+        if (tag && strcmp(tag, "imm") == 0 && val && val[0]) {
+            char* end = NULL;
+            long v = strtol(val, &end, 10);
+            if (end && end != val) {
+                if (out_val) *out_val = (int64_t)v;
+                return true;
+            }
+        }
+    }
+    if (def->args && def->args->len >= 2) {
+        ValueName idx = *(ValueName*)list_get(def->args, 1);
+        if (idx > 0 && try_get_value_const(isel, idx, out_val)) return true;
+    }
+    return false;
 }
 
 ValueName get_src1_value(Instr* ins) {

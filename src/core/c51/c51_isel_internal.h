@@ -71,6 +71,7 @@ bool find_const_in_block(Instr** instrs, int n, ValueName v, int64_t* out_val);
 bool ne_is_compare_zero(Instr** instrs, int n, Instr* ne, ValueName* out_other);
 Instr* find_def_instr_in_func(Func* f, ValueName v);
 bool try_get_value_const(ISelContext* isel, ValueName val, int64_t* out_val);
+bool offset_imm_const(ISelContext* isel, Instr* def, int64_t* out_val);
 bool is_const_zero_def(Func* f, ValueName v);
 bool ne_is_compare_zero_def(Func* f, Instr* ne, ValueName* out_other);
 
@@ -87,6 +88,7 @@ int alloc_dest_reg(ISelContext* isel, Instr* ins, Instr* next, int size, bool tr
 Block* find_block_by_id(Func* f, int id);
 int try_bind_result_to_phi_target(ISelContext* isel, Instr* ins, Instr* next, int size);
 void emit_phi_copies_for_edge(ISelContext* isel, int pred_id, int succ_id, Instr* ins);
+const char* isel_alloc_phi_temp_symbol(ISelContext* isel, int size);
 void precompute_sbit_br(ISelContext* isel, Instr** instrs, int n);
 void precompute_sbit_cpl(ISelContext* isel, Instr** instrs, int n);
 void precompute_br_simplify(ISelContext* isel, Instr** instrs, int n);
