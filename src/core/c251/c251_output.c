@@ -115,11 +115,22 @@ int c251_write_hex(FILE *fp, const ObjFile *obj) {
                 nz_lo += n;
             }
         }
-        int off = C251_EDATA_BASE;
-        while (off < sec->bytes_len) {
-            int n = sec->bytes_len - off; if (n > 16) n = 16;
-            hex_emit_line(fp, off, sec->bytes + off, n);
-            off += n;
+        /* 仅输出非零字节段 (RAM 复位默认零): 减少 HEX 体积, 跳过全零段 */
+        {
+            int off = C251_EDATA_BASE;
+            while (off < sec->bytes_len) {
+                while (off < sec->bytes_len && sec->bytes[off] == 0) off++;
+                if (off >= sec->bytes_len) break;
+                int run_end = off;
+                while (run_end < sec->bytes_len && sec->bytes[run_end] != 0) run_end++;
+                int pos = off;
+                while (pos < run_end) {
+                    int n = run_end - pos; if (n > 16) n = 16;
+                    hex_emit_line(fp, (unsigned)pos, sec->bytes + pos, n);
+                    pos += n;
+                }
+                off = run_end;
+            }
         }
     }
     /* 3) XDATA section: type-04 0x0100 (XRAM 路由), 数据地址从 0 起 (DPTR 偏移) */

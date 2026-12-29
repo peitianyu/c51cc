@@ -640,3 +640,11 @@ version: 0.3.3 (long long 按 32 位处理明确诊断 + 文档收尾, 2026-12-2
     'long' (no 64-bit support); 保持按 32 位编译以兼容 0083/0084 用例
   - 剩余性能 #9 (0041-queen/0042-prime 慢基线) 已记录为已知基线;
     c51 ?C?UIDIV 除数<=255 快路径与无符号 16 位 div/mod 修复已落地 (0.3.1)
+
+
+version: 0.3.4 (c251 HEX EDATA 零段省略优化, 2026-12-29)
+优化:
+  - c251_write_hex: EDATA 数据记录仅输出非零连续段 (RAM 复位默认零),
+    跳过全零段; 130_xdata_spill_ops HEX 334B -> 252B, 60_bubble_sort 193B -> 175B
+  - 说明: 代码段字节未变 (130 252B / 60 169B, 相对 0.2.9 基线各 +2B);
+    Keil 工具链不可用, 未做 Keil code= 对比
