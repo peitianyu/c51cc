@@ -99,6 +99,9 @@ typedef struct Func {
     int         bank_id;
     bool        is_variadic;
     bool        from_builtin_libc;
+    bool        returns_struct;      /* 结构体按值返回 (ABI 隐藏 sret 指针) */
+    Ctype      *struct_ret_type;
+    ValueName   sret_ptr;
 } Func;
 
 // 全局变量信息（用于C51代码生成）

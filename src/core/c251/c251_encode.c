@@ -451,6 +451,8 @@ static unsigned symbol_addr(EncodeState *st, const char *name) {
         }
     }
     Symbol *s = c251_find_symbol(st->obj, symname);
+    if (s && s->section < 0 && !(s->flags & SYM_FLAG_EXTERN))
+        return (unsigned)(s->value + addend);   /* _at_ 绝对地址符号 */
     if (!s || s->section < 0) {
         if (!g_partial_encode) c251_error("c251_encode: unknown symbol: %s\n", name);
         return 0;
@@ -2415,6 +2417,8 @@ static void peephole_mov_roundtrip(Section *sec) {
         if (!(a1[0] == 'R' && a1[1] >= '0' && a1[1] <= '9')) continue;
         int w = 0;
         if (parse_reg(a1, &w) < 0 || w) continue;
+        /* R6/R7 是 16 位返回值 WR6 的组成字节 (R7 高 / R6 低), 不可删 */
+        if (!strcmp(a1, "R6") || !strcmp(a1, "R7")) continue;
         keep[i] = 0;
     }
     List *nl = make_list();

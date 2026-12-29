@@ -169,6 +169,69 @@ static void c51_reject_float_types(SSAUnit *unit) {
     }
 }
 
+/* 预分配局部变量符号 (__loc_*): 在指针空间细化之前确定其实际存储段
+ * (DATA/IDATA 超 80B 自动转 XDATA), 使跨函数指针空间推断与实际分配一致。 */
+static int c51_pre_iram_bytes(C51GenContext *ctx)
+{
+    int total = 0;
+    if (!ctx || !ctx->obj) return 0;
+    for (Iter it = list_iter(ctx->obj->sections); !iter_end(it);) {
+        Section *s = iter_next(&it);
+        if (s && (s->kind == SEC_DATA || s->kind == SEC_IDATA)) {
+            int b = s->bytes_len > 0 ? s->bytes_len : s->size;
+            total += b;
+        }
+    }
+    return total;
+}
+
+static void c51_preallocate_locals(C51GenContext *ctx)
+{
+    if (!ctx || !ctx->unit || !ctx->obj || !ctx->unit->funcs) return;
+    for (Iter fit = list_iter(ctx->unit->funcs); !iter_end(fit);) {
+        Func *f = iter_next(&fit);
+        if (!f || !f->blocks) continue;
+        for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+            Block *blk = iter_next(&bit);
+            if (!blk || !blk->instrs) continue;
+            for (Iter iit = list_iter(blk->instrs); !iter_end(iit);) {
+                Instr *ins = iter_next(&iit);
+                if (!ins || ins->op != IROP_ADDR || !ins->labels || ins->labels->len == 0)
+                    continue;
+                const char *name = (const char*)list_get(ins->labels, 0);
+                if (!name || strncmp(name, "__loc_", 6) != 0) continue;
+                if (!ins->mem_type) continue;
+                CtypeAttr mattr = get_attr(ins->mem_type->attr);
+                if (mattr.ctype_register || mattr.ctype_extern) continue;
+                bool exists = false;
+                for (Iter sit = list_iter(ctx->obj->symbols); !iter_end(sit);) {
+                    Symbol *sym = iter_next(&sit);
+                    if (sym && sym->name && strcmp(sym->name, name) == 0) { exists = true; break; }
+                }
+                if (exists) continue;
+                int size = ins->mem_type->size > 0 ? ins->mem_type->size : 1;
+                SectionKind use_kind = SEC_DATA;
+                const char *sec_prefix = "?DT?";
+                if (mattr.ctype_data == CTYPE_DATA_IDATA) {
+                    use_kind = SEC_IDATA; sec_prefix = "?ID?";
+                } else if (mattr.ctype_data == CTYPE_DATA_XDATA) {
+                    use_kind = SEC_XDATA; sec_prefix = "?XD?";
+                }
+                if ((use_kind == SEC_DATA || use_kind == SEC_IDATA) &&
+                    c51_pre_iram_bytes(ctx) + size > 80) {
+                    use_kind = SEC_XDATA; sec_prefix = "?XD?";
+                }
+                int sec_idx = obj_find_or_add_section(ctx->obj, sec_prefix, use_kind, 1);
+                Section *sec = obj_get_section(ctx->obj, sec_idx);
+                if (!sec) continue;
+                int offset = sec->size;
+                section_append_zeros(sec, size);
+                obj_add_symbol(ctx->obj, name, SYM_DATA, sec_idx, offset, size, SYM_FLAG_LOCAL);
+            }
+        }
+    }
+}
+
 ObjFile *c51_gen(SSAUnit *unit) {
     if(!unit) return NULL;
     c51_reject_float_types(unit);
@@ -189,6 +252,7 @@ ObjFile *c51_gen(SSAUnit *unit) {
 
     process_top_level_asm(ctx, unit);
 
+    c51_preallocate_locals(ctx);
     c51_refine_pointer_spaces(ctx);
 
     for (Iter fit = list_iter(unit->funcs); !iter_end(fit);) {
@@ -642,6 +706,52 @@ static const char *k_scdiv_v2 =
  */
 static const char *k_uidiv =
     "?C?UIDIV:\n"
+    "MOV A, R4\n"
+    "JNZ Luid_full\n"
+    "MOV A, R5\n"
+    "JZ Luid_full\n"
+    "MOV A, R6\n"
+    "MOV B, R5\n"
+    "DIV AB\n"
+    "MOV R6, A\n"
+    "MOV R2, #0\n"
+    "MOV R3, B\n"
+    "MOV R0, #8\n"
+    "CLR C\n"
+    "Luid8_loop:\n"
+    "MOV A, R7\n"
+    "RLC A\n"
+    "MOV R7, A\n"
+    "MOV A, R3\n"
+    "RLC A\n"
+    "MOV R3, A\n"
+    "MOV A, R2\n"
+    "RLC A\n"
+    "MOV R2, A\n"
+    "MOV A, R2\n"
+    "JNZ Luid8_ge\n"
+    "MOV A, R3\n"
+    "CLR C\n"
+    "SUBB A, R5\n"
+    "JC Luid8_lt\n"
+    "Luid8_ge:\n"
+    "MOV A, R3\n"
+    "CLR C\n"
+    "SUBB A, R5\n"
+    "MOV R3, A\n"
+    "MOV A, R2\n"
+    "SUBB A, #0\n"
+    "MOV R2, A\n"
+    "MOV A, R7\n"
+    "ORL A, #1\n"
+    "MOV R7, A\n"
+    "Luid8_lt:\n"
+    "CLR C\n"
+    "DJNZ R0, Luid8_loop\n"
+    "MOV R4, R2\n"
+    "MOV R5, R3\n"
+    "RET\n"
+    "Luid_full:\n"
     "MOV R2, #0\n"
     "MOV R3, #0\n"
     "MOV R0, #16\n"

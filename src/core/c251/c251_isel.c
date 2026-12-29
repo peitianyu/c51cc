@@ -2720,6 +2720,7 @@ static bool ptr_type_is_xdata(const Ctype *t) {
 }
 static bool c251_sym_is_xdata(C251GenContext *ctx, const char *name) {
     if (!ctx || !ctx->obj || !name) return false;
+    if (ctx->abs_xdata && dict_get(ctx->abs_xdata, (char*)name)) return true;
     for (Iter it = list_iter(ctx->obj->symbols); !iter_end(it);) {
         Symbol *s = iter_next(&it);
         if (s && s->name && strcmp(s->name, name) == 0

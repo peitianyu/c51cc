@@ -51,6 +51,8 @@ static ValueName ssa_build_const(SSABuild *b, int64_t val);
 static ValueName ssa_build_const_t(SSABuild *b, int64_t val, Ctype *type);
 static ValueName ssa_build_offset(SSABuild *b, ValueName ptr, ValueName idx, int elem_size);
 static void ssa_build_store(SSABuild *b, ValueName ptr, ValueName val, Ctype *mem_type);
+static ValueName ssa_build_load(SSABuild *b, ValueName ptr, Ctype *type, Ctype *mem_type);
+static void emit_struct_copy(SSABuild *b, ValueName dst, ValueName src, int size);
 static void fill_struct_init_bytes(unsigned char *buf, Ctype *type, List *items, List *relocs);
 static ValueName gen_type_cast(SSABuild *b, ValueName val, Ctype *from, Ctype *to);
 static bool is_const(List *consts, ValueName val);
@@ -605,10 +607,31 @@ static void emit_array_init_runtime(SSABuild *b, ValueName base, Ctype *type, As
     }
 }
 
+/* 结构体按字节拷贝 (src/dst 均为指向结构体的指针值) */
+static void emit_struct_copy(SSABuild *b, ValueName dst, ValueName src, int size)
+{
+    if (!b || size <= 0) return;
+    static Ctype byte_type = {0, CTYPE_CHAR, 1, NULL};
+    for (int i = 0; i < size; i++) {
+        ValueName off = ssa_build_const(b, i);
+        ValueName sp = ssa_build_offset(b, src, off, 1);
+        ValueName v = ssa_build_load(b, sp, &byte_type, &byte_type);
+        ValueName dp = ssa_build_offset(b, dst, off, 1);
+        ssa_build_store(b, dp, v, &byte_type);
+    }
+}
+
 static void emit_struct_init_runtime(SSABuild *b, ValueName base, Ctype *type, Ast *init)
 {
     if (!b || !type || type->type != CTYPE_STRUCT || !init) return;
-    if (init->type != AST_STRUCT_INIT) return;
+    if (init->type != AST_STRUCT_INIT) {
+        /* 结构体整体初始化: struct S y = x; / struct S y = f(); */
+        if (init->ctype && init->ctype->type == CTYPE_STRUCT) {
+            ValueName src = gen_expr(b, init);
+            emit_struct_copy(b, base, src, type->size);
+        }
+        return;
+    }
     int idx = 0;
     for (Iter it = list_iter(type->fields->list); !iter_end(it); ++idx) {
         DictEntry *e = iter_next(&it);
@@ -687,20 +710,25 @@ static Func* ssa_build_function(SSABuild *b, const char *name, Ctype *ret) {
     return f;
 }
 
-static void ssa_build_param(SSABuild *b, const char *name, Ctype *type) {
-    if (!b->cur_func || !b->cur_block) return;
-    
+static ValueName ssa_build_param_raw(SSABuild *b, const char *name, Ctype *type, bool bind_var) {
+    if (!b->cur_func || !b->cur_block) return 0;
+
     list_push(b->cur_func->params, ssa_strdup(name));
     list_push(b->cur_func->param_types, type);
-    
+
     ValueName val = ssa_new_value(b);
-    ssa_build_write(b, name, val);
-    
+    if (bind_var) ssa_build_write(b, name, val);
+
     Instr *p = ssa_make_instr(b, IROP_PARAM);
     p->dest = val;
     p->type = type;
     ssa_add_label(p, name);
     ssa_emit(b, p);
+    return val;
+}
+
+static void ssa_build_param(SSABuild *b, const char *name, Ctype *type) {
+    (void)ssa_build_param_raw(b, name, type, true);
 }
 
 static ValueName ssa_build_const(SSABuild *b, int64_t val) {
@@ -995,6 +1023,16 @@ static const char* mangle_local_name(SSABuild *b, const char *var) {
     return ssa_strdup(buf);
 }
 
+/* 结构体值传递 ABI 用指针类型: 不带显式空间限定, 让指针空间推断按调用点确定 */
+static Ctype* make_struct_abi_ptr_type(Ctype *pointee) {
+    Ctype *pt = ssa_alloc(sizeof(Ctype));
+    pt->type = CTYPE_PTR;
+    pt->size = 2;
+    pt->ptr = pointee;
+    pt->attr = 0;
+    return pt;
+}
+
 static ValueName ssa_build_local_addr(SSABuild *b, const char *var, Ctype *mem_type) {
     Ctype *result_type = make_pointer_type_for_mem(mem_type);
     return ssa_build_addr_typed_label(b, var, result_type, mem_type, 1,
@@ -1249,7 +1287,7 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
         return ssa_build_addr_typed(b, ast->fname, ctype_func_ptr, ctype_func_ptr, 0);
         
     case AST_LVAR: {
-        if (ast->ctype && ast->ctype->type == CTYPE_ARRAY) {
+        if (ast->ctype && (ast->ctype->type == CTYPE_ARRAY || ast->ctype->type == CTYPE_STRUCT)) {
             return ssa_build_local_addr(b, ast->varname, ast->ctype);
         }
         /* 数组衰减: parser 将 `int *p = arr` 的节点降级为指针类型,
@@ -1280,8 +1318,8 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
          * 但全局声明仍是数组 — 按声明类型取地址 (48_ptr_arith 根因) */
         GlobalVar *gv = (b->unit && ast->varname)
                             ? ssa_find_global(b->unit, ast->varname) : NULL;
-        if (ast->ctype && ast->ctype->type == CTYPE_ARRAY ||
-            (gv && gv->type && gv->type->type == CTYPE_ARRAY)) {
+        if ((ast->ctype && (ast->ctype->type == CTYPE_ARRAY || ast->ctype->type == CTYPE_STRUCT)) ||
+            (gv && gv->type && (gv->type->type == CTYPE_ARRAY || gv->type->type == CTYPE_STRUCT))) {
             return ssa_build_addr(b, ast->varname, ast->ctype);
         }
         ValueName addr = ssa_build_addr(b, ast->varname, ast->ctype);
@@ -1320,10 +1358,20 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
     case AST_DEREF: {
         // *ptr
         ValueName ptr = gen_expr(b, ast->operand);
+        if (ast->ctype && ast->ctype->type == CTYPE_STRUCT) return ptr;
         return ssa_build_load(b, ptr, ast->ctype, ast->ctype);
     }
         
     case AST_FUNCALL: {
+        bool ret_struct = (ast->ctype && ast->ctype->type == CTYPE_STRUCT);
+        ValueName sret_tmp = 0;
+        if (ret_struct) {
+            /* 结构体按值返回: 调用方分配临时缓冲, 作为隐藏首参传入; 调用结果返回该指针 */
+            static int sret_tmp_seq = 0;
+            char tmpname[64];
+            snprintf(tmpname, sizeof(tmpname), "__sret_tmp_%d", sret_tmp_seq++);
+            sret_tmp = ssa_build_local_addr(b, tmpname, ast->ctype);
+        }
         List *args = make_list();
         if (ast->args) {
             for (Iter it = list_iter(ast->args); !iter_end(it);) {
@@ -1336,9 +1384,9 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
         }
         // 注意：args内存未释放，简化处理
         Instr *i = ssa_make_instr(b, IROP_CALL);
-        i->type = ast->ctype;
+        i->type = ret_struct ? make_struct_abi_ptr_type(ast->ctype) : ast->ctype;
         i->is_variadic = ast->is_variadic ? true : false;
-        i->fixed_params = ast->fixed_params;
+        i->fixed_params = ast->fixed_params + (ret_struct ? 1 : 0);
         if (ast->ctype && ast->ctype->type != CTYPE_VOID) {
             i->dest = ssa_new_value(b);
         } else {
@@ -1350,6 +1398,7 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
             ssa_add_label(i, "indirect");
             ssa_add_arg(i, callee);
         }
+        if (ret_struct) ssa_add_arg(i, sret_tmp);
         for (Iter it = list_iter(args); !iter_end(it);) {
             ValueName *p = iter_next(&it);
             ssa_add_arg(i, *p);
@@ -1553,6 +1602,14 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
     }
     
     case '=': {
+        if (ast->left && ast->right && ast->left->ctype &&
+            ast->left->ctype->type == CTYPE_STRUCT &&
+            ast->right->ctype && ast->right->ctype->type == CTYPE_STRUCT) {
+            ValueName dst = gen_expr(b, ast->left);
+            ValueName src = gen_expr(b, ast->right);
+            emit_struct_copy(b, dst, src, ast->left->ctype->size);
+            return dst;
+        }
         if (ast->left && ast->left->type == AST_LVAR) {
             ValueName val = gen_expr(b, ast->right);
             // 可能需要类型转换
@@ -2347,6 +2404,15 @@ static void gen_stmt(SSABuild *b, Ast *ast) {
     }
     
     case AST_RETURN: {
+        if (b->cur_func && b->cur_func->returns_struct) {
+            if (ast->retval && ast->retval->ctype && ast->retval->ctype->type == CTYPE_STRUCT) {
+                ValueName src = gen_expr(b, ast->retval);
+                emit_struct_copy(b, b->cur_func->sret_ptr, src,
+                                 b->cur_func->struct_ret_type ? b->cur_func->struct_ret_type->size : 0);
+            }
+            ssa_build_ret(b, b->cur_func->sret_ptr);
+            break;
+        }
         ValueName val = ast->retval ? gen_expr(b, ast->retval) : 0;
         /* 隐式类型转换：将返回值截断/扩展到函数返回类型 */
         if (val && ast->retval && b->cur_func && b->cur_func->ret_type) {
@@ -2394,6 +2460,14 @@ static void gen_func(SSABuild *b, Ast *ast) {
     Func *f = ssa_build_function(b, ast->fname, ret);
     f->is_variadic = ast->is_variadic ? true : false;
     current_label_blocks = make_dict(NULL);
+    if (ast->ctype && ast->ctype->type == CTYPE_STRUCT) {
+        /* 结构体按值返回: ABI 改为返回隐藏缓冲指针 (首参 __sret) */
+        f->returns_struct = true;
+        f->struct_ret_type = ast->ctype;
+        Ctype *sret_pt = make_struct_abi_ptr_type(ast->ctype);
+        f->ret_type = sret_pt;
+        f->sret_ptr = ssa_build_param_raw(b, "__sret", sret_pt, false);
+    }
     /* taken_addr 仅用于判断函数内局部变量是否被取地址; 按函数重置, 避免
      * 其他函数中同名全局变量的取地址记录误判本函数局部变量。 */
     b->taken_addr = make_dict(NULL);
@@ -2404,13 +2478,39 @@ static void gen_func(SSABuild *b, Ast *ast) {
     }
     
     if (ast->params) {
+        /* 先发射全部 IROP_PARAM (确保后续参数在 ABI 寄存器中的值在整个函数
+         * 入口段都被视为活跃), 再发射结构体按值参数拷贝。 */
+        struct { const char *name; Ctype *type; ValueName pv; } sp_copies[16];
+        int sp_copy_count = 0;
         for (Iter it = list_iter(ast->params); !iter_end(it);) {
             Ast *p = iter_next(&it);
+            const char *pname = NULL;
+            Ctype *ptype = NULL;
             if (p->type == AST_DECL && p->declvar) {
-                ssa_build_param(b, p->declvar->varname, p->declvar->ctype);
+                pname = p->declvar->varname;
+                ptype = p->declvar->ctype;
             } else if (p->type == AST_LVAR) {
-                ssa_build_param(b, p->varname, p->ctype);
+                pname = p->varname;
+                ptype = p->ctype;
             }
+            if (!pname) continue;
+            if (ptype && ptype->type == CTYPE_STRUCT) {
+                /* 结构体按值参数: ABI 传指针, 入口拷贝到局部副本 (by-value 语义) */
+                Ctype *pp = make_struct_abi_ptr_type(ptype);
+                ValueName pv = ssa_build_param_raw(b, pname, pp, false);
+                if (sp_copy_count < 16) {
+                    sp_copies[sp_copy_count].name = pname;
+                    sp_copies[sp_copy_count].type = ptype;
+                    sp_copies[sp_copy_count].pv = pv;
+                    sp_copy_count++;
+                }
+            } else {
+                ssa_build_param(b, pname, ptype);
+            }
+        }
+        for (int si = 0; si < sp_copy_count; si++) {
+            ValueName dst = ssa_build_local_addr(b, sp_copies[si].name, sp_copies[si].type);
+            emit_struct_copy(b, dst, sp_copies[si].pv, sp_copies[si].type->size);
         }
     }
 
@@ -2442,7 +2542,7 @@ static void gen_func(SSABuild *b, Ast *ast) {
             }
         }
         if ((has_preds || has_instrs) && !has_term) {
-            ssa_build_ret(b, 0);
+            ssa_build_ret(b, f->returns_struct ? f->sret_ptr : 0);
         }
     }
 }

@@ -587,3 +587,28 @@ C251 (c251cc) 修复:
   - C251 (c251cc) suite: 131 OK / 0 FAIL
   - C251 (c251cc) test/execute: 106/106 PASS
   - sim251 functional: 103 PASS / 0 FAIL
+
+
+version: 0.3.1 (结构体值语义 + c251 _at_ 绝对地址 + c51 无符号 16 位除模修复/加速, 2026-12-29)
+特性/修复:
+  - 结构体值语义 (#13): 赋值/初始化按字节拷贝; 按值传参改为隐藏指针 + 被调函数入口
+    拷贝到局部副本 (支持任意大小/嵌套结构体/调用方不被修改); 按值返回使用隐藏 sret
+    指针 (调用方分配临时缓冲), 支持 x = f()、f().a、g(f()) 等
+  - SSA 局部符号按函数修饰 __loc_<fn>_<var>; taken_addr 按函数重置
+  - c51: 指针空间细化前预分配 __loc_* 局部符号实际段 (DATA/IDATA 超 80B 自动 XDATA),
+    使跨函数指针推断与实际分配一致; 修复 XDATA 溢出指针参数装载为直接寻址的 bug
+    (call param setup 使用延后符号加载 RegMove); 修复 @R0/@R1 间接 scratch 覆盖目标寄存器
+    (loopret 等); 修复 16 位无符号 div/mod 误走有符号 helper (>=0x8000 结果错误)
+  - c51: ?C?UIDIV 增加除数 <=255 快路径 (DIV AB + 8 位 shift-subtract), 0042-prime
+    除模开销明显下降但仍为慢基线
+  - c251: _at_ 绝对地址全局变量支持 (EDATA 直接地址 / xdata 限定走 DPTR+MOVX 绝对地址);
+    c251_encode 接受 section<0 非 extern 绝对符号; 修复 MOV R7,A; RET peephole 误删
+    16 位返回值高字节 (xdata int load 返回 0x1200 而非 0x1234)
+  - 新增 test/suite/132_struct_value.c
+
+当前基线 (2026-12-29):
+  - 8051 (c51cc) suite: 132/132
+  - C251 (c251cc) suite: 132 OK / 0 FAIL
+  - C251 (c251cc) test/execute: 106/106 PASS
+  - sim251 functional: 103 PASS / 0 FAIL
+  - 8051 test/execute (除慢基线 0041/0042): 103 PASS (0025-string 通过)

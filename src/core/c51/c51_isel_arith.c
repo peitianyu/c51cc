@@ -1144,6 +1144,12 @@ void emit_div_mod(ISelContext* isel, Instr* ins, bool want_mod) {
     const char* dst_hi = isel_reg_name(dst_reg);
 
     bool is_unsigned = get_attr(ins->type->attr).ctype_unsigned;
+    {
+        Ctype* tn2 = get_value_type(isel, num);
+        Ctype* td2 = get_value_type(isel, den);
+        if (tn2 && tn2->type != CTYPE_PTR && get_attr(tn2->attr).ctype_unsigned) is_unsigned = true;
+        if (td2 && td2->type != CTYPE_PTR && get_attr(td2->attr).ctype_unsigned) is_unsigned = true;
+    }
 
     if (size == 1) {
         if (is_unsigned) {

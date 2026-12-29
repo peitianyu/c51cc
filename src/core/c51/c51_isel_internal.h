@@ -11,6 +11,7 @@
 #define SPILL_REG (-3)  /* 值已溢出到内存 */
 #define IMM_REG   (-4)  /* RegMove 立即数源 (值在 imm) */
 #define OPND_REG  (-5)  /* RegMove 操作数字符串源 (在 opnd) */
+#define XSYM_REG  (-6)  /* RegMove 符号字节加载源 (符号在 opnd, 字节偏移在 imm) */
 
 typedef struct BrBitInfo {
     char *bit;

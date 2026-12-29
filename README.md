@@ -31,10 +31,10 @@
 
 | 项目 | 结果 |
 |------|------|
-| `test/suite` 回归 | **131 OK / 0 FAIL** |
+| `test/suite` 回归 | **132 OK / 0 FAIL** |
 | `test/execute` 功能测试 | **106/106 PASS**（C251 侧，含系统库自动补链） |
 | 尺寸对比（106 个可与 Keil 比较的用例） | Keil 13838B → `c251cc -O1` **10794B (78.0%)**，2 个超标（+60 / +6B） |
-| 8051 后端 | `test/suite` 131/131；`test/execute` 104 通过 / 1 超时 / 2 缺 libc |
+| 8051 后端 | `test/suite` 132/132；`test/execute` 除慢基线 0041/0042 外 103 通过 |
 
 > 尺寸与测试数据基线见 [version.txt](version.txt)，各轮优化与设计记录见 [docs/2026-08-18-c251-long-32bit-support.md](docs/2026-08-18-c251-long-32bit-support.md)。
 
@@ -213,6 +213,6 @@ python scripts/regress8051.py                       # 8051 回归辅助
 - 部分寄存器分配策略比 Keil 保守；普通 `bit` 全局变量超过 128 位会报错
 - 默认 sparse HEX 跳过向量表间隙（烧录真实硬件时使用 `C251_HEX_FILL_GAPS=1` 或 `C251_VECTOR_SAFE=1`）
 - 内置标准头与按需 libc（`stdio.h`/`stdlib.h`/`string.h`/`stdarg.h`/`stdint.h`/`stddef.h`/`intrins.h`；`printf`/`sprintf` 需用户提供 `putchar`）；c51 指针为 2 字节，无法在运行时区分 DATA/CODE/XDATA，同一函数参数在程序内同时接收 DATA 与 CODE 指针时空间推断会回退 DATA
-- 不支持 float/double（明确报错）、结构体按值返回/赋值、`far` 非常量指针
+- 不支持 float/double（明确报错）、`far` 非常量指针（c251 far 指针需 24 位值表示）
 - `long long` 按 32 位 `long` 处理（C251 无 64 位）
 - c51cc 递归帧 64 字节/深度上限（槽位按递归函数数自适应，避免与软件返回栈重叠）

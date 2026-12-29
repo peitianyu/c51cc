@@ -1226,7 +1226,14 @@ static void setup_call_param_u8(ISelContext* isel, Instr* ins, const char* calle
     }
     const char* src_sym_u8 = lookup_value_addr_symbol(isel, v);
     if (src_sym_u8 && isel_get_value_reg(isel, v) == SPILL_REG) {
-        emit_load_symbol_byte(isel, src_sym_u8, 0, dst, ins);
+        if (*move_count < 64) {
+            RegMove mv; memset(&mv, 0, sizeof(mv));
+            mv.dst = targ; mv.src = XSYM_REG; mv.imm = 0;
+            snprintf(mv.opnd, sizeof(mv.opnd), "%s", src_sym_u8);
+            moves[(*move_count)++] = mv;
+        } else {
+            emit_load_symbol_byte(isel, src_sym_u8, 0, dst, ins);
+        }
         return;
     }
     const char* src_lo = isel_get_lo_reg(isel, v);
@@ -1235,8 +1242,17 @@ static void setup_call_param_u8(ISelContext* isel, Instr* ins, const char* calle
         int r = isel_reload_spill(isel, v, 1, ins);
         if (r >= 0) src_lo = isel_reg_name(r);
         else {
-            /* No temp reg – load via A directly */
-            if (src_sym_u8) { emit_load_symbol_byte(isel, src_sym_u8, 0, dst, ins); }
+            /* No temp reg – defer symbol load to after parallel reg moves */
+            if (src_sym_u8) {
+                if (*move_count < 64) {
+                    RegMove mv; memset(&mv, 0, sizeof(mv));
+                    mv.dst = targ; mv.src = XSYM_REG; mv.imm = 0;
+                    snprintf(mv.opnd, sizeof(mv.opnd), "%s", src_sym_u8);
+                    moves[(*move_count)++] = mv;
+                } else {
+                    emit_load_symbol_byte(isel, src_sym_u8, 0, dst, ins);
+                }
+            }
             return;
         }
     } else if (isel->ctx && isel->ctx->value_to_addr) {
@@ -1247,7 +1263,14 @@ static void setup_call_param_u8(ISelContext* isel, Instr* ins, const char* calle
             int r = isel_reload_spill(isel, v, 1, ins);
             if (r >= 0) src_lo = isel_reg_name(r);
             else {
-                emit_load_symbol_byte(isel, sym2, 0, dst, ins);
+                if (*move_count < 64) {
+                    RegMove mv; memset(&mv, 0, sizeof(mv));
+                    mv.dst = targ; mv.src = XSYM_REG; mv.imm = 0;
+                    snprintf(mv.opnd, sizeof(mv.opnd), "%s", sym2);
+                    moves[(*move_count)++] = mv;
+                } else {
+                    emit_load_symbol_byte(isel, sym2, 0, dst, ins);
+                }
                 return;
             }
         }
@@ -1325,14 +1348,26 @@ static void setup_call_param_u16(ISelContext* isel, Instr* ins, const char* call
         if (base_reg == SPILL_REG) {
             const char* sym = lookup_value_addr_symbol(isel, v);
             if (sym) {
-                static char hi_sym_buf[256];
-                char* ssa = instr_to_ssa_str(ins);
                 int vsize = get_value_size(isel, v);
-                if (vsize <= 1) snprintf(hi_sym_buf, sizeof(hi_sym_buf), "#0");
-                else snprintf(hi_sym_buf, sizeof(hi_sym_buf), "(%s + 1)", sym);
-                isel_emit(isel, "MOV", dst_hi, hi_sym_buf, ssa);
-                isel_emit(isel, "MOV", dst_lo, sym, NULL);
-                free(ssa);
+                if (*move_count + 2 <= 64) {
+                    RegMove mh; memset(&mh, 0, sizeof(mh));
+                    mh.dst = targ_hi;
+                    if (vsize <= 1) {
+                        mh.src = IMM_REG; mh.imm = 0;
+                    } else {
+                        mh.src = XSYM_REG; mh.imm = 1;
+                        snprintf(mh.opnd, sizeof(mh.opnd), "%s", sym);
+                    }
+                    moves[(*move_count)++] = mh;
+                    RegMove ml; memset(&ml, 0, sizeof(ml));
+                    ml.dst = targ_lo; ml.src = XSYM_REG; ml.imm = 0;
+                    snprintf(ml.opnd, sizeof(ml.opnd), "%s", sym);
+                    moves[(*move_count)++] = ml;
+                } else {
+                    if (vsize <= 1) emit_mov(isel, dst_hi, "#0", ins);
+                    else emit_load_symbol_byte(isel, sym, 1, dst_hi, ins);
+                    emit_load_symbol_byte(isel, sym, 0, dst_lo, NULL);
+                }
             } else {
                 /* sym lookup failed: load via A as fallback */
                 int r = isel_reload_spill(isel, v, 2, ins);
@@ -1372,12 +1407,26 @@ static void setup_call_param_u16(ISelContext* isel, Instr* ins, const char* call
                 free(spk);
             }
             if (sym) {
-                static char hi_sym_buf2[256];
-                char* ssa2 = instr_to_ssa_str(ins);
-                snprintf(hi_sym_buf2, sizeof(hi_sym_buf2), "(%s + 1)", sym);
-                isel_emit(isel, "MOV", dst_hi, hi_sym_buf2, ssa2);
-                isel_emit(isel, "MOV", dst_lo, sym, NULL);
-                free(ssa2);
+                int vsize2 = get_value_size(isel, v);
+                if (*move_count + 2 <= 64) {
+                    RegMove mh; memset(&mh, 0, sizeof(mh));
+                    mh.dst = targ_hi;
+                    if (vsize2 <= 1) {
+                        mh.src = IMM_REG; mh.imm = 0;
+                    } else {
+                        mh.src = XSYM_REG; mh.imm = 1;
+                        snprintf(mh.opnd, sizeof(mh.opnd), "%s", sym);
+                    }
+                    moves[(*move_count)++] = mh;
+                    RegMove ml; memset(&ml, 0, sizeof(ml));
+                    ml.dst = targ_lo; ml.src = XSYM_REG; ml.imm = 0;
+                    snprintf(ml.opnd, sizeof(ml.opnd), "%s", sym);
+                    moves[(*move_count)++] = ml;
+                } else {
+                    if (vsize2 <= 1) emit_mov(isel, dst_hi, "#0", ins);
+                    else emit_load_symbol_byte(isel, sym, 1, dst_hi, ins);
+                    emit_load_symbol_byte(isel, sym, 0, dst_lo, NULL);
+                }
             }
             return;
         }

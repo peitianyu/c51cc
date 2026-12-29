@@ -28,6 +28,7 @@ C251GenContext* c251_ctx_new(void) {
     ctx->value_to_spill = make_dict(NULL);
     ctx->sym_size = make_dict(NULL);
     ctx->sfr_addr = make_dict(NULL);
+    ctx->abs_xdata = make_dict(NULL);
     ctx->value_to_off = make_dict(NULL);
     ctx->next_spill_id = 0;
     ctx->temp_values = make_list();
@@ -43,6 +44,7 @@ void c251_ctx_free(C251GenContext* ctx) {
     if (ctx->value_to_off)  { dict_free(ctx->value_to_off, free); }
     if (ctx->value_to_spill){ dict_free(ctx->value_to_spill, free); }
     if (ctx->sym_size)      { dict_free(ctx->sym_size, free); }
+    if (ctx->abs_xdata)     { dict_free(ctx->abs_xdata, free); }
     if (ctx->temp_values)   { list_free(ctx->temp_values); }
     free(ctx);
 }
@@ -236,7 +238,17 @@ static void process_global_var(C251GenContext *ctx, GlobalVar *g) {
     }
     /* _at_ 绝对地址全局变量 (SSA INTTOPTR 初值): c251 暂不支持固定地址对象 */
     if (g->has_init && g->init_instr && g->init_instr->op == IROP_INTTOPTR) {
-        c251_error("c251: _at_ 绝对地址全局变量暂不支持 (%s)\n", g->name);
+        unsigned abs_addr = (unsigned)g->init_instr->imm.ival;
+        bool is_xd_abs = (get_attr(g->type ? g->type->attr : 0).ctype_data == 4);
+        obj_add_symbol(ctx->obj, g->name, SYM_DATA, -1, (int)abs_addr, size, SYM_FLAG_GLOBAL);
+        int *szp = malloc(sizeof(int));
+        *szp = size;
+        dict_put(ctx->sym_size, strdup(g->name), szp);
+        if (is_xd_abs) {
+            int *v = malloc(sizeof(int));
+            *v = 1;
+            dict_put(ctx->abs_xdata, strdup(g->name), v);
+        }
         return;
     }
     /* xdata 存储类 → 独立 SEC_XDATA 段 (地址空间 0x010000, DPTR/MOVX 访问)；

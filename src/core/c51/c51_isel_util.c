@@ -597,7 +597,7 @@ void emit_parallel_reg_moves(ISelContext* isel, RegMove* moves, int n, Instr* in
 
             /* 立即数/操作数字符串源不读寄存器, 推迟到所有寄存器搬运之后执行,
              * 避免提前覆盖仍被其他参数搬运读取的源寄存器 (memcmp 3 参数等)。 */
-            if (moves[i].src == IMM_REG || moves[i].src == OPND_REG) {
+            if (moves[i].src == IMM_REG || moves[i].src == OPND_REG || moves[i].src == XSYM_REG) {
                 deferred[i] = true;
                 done[i] = true;
                 remaining--;
@@ -659,6 +659,8 @@ void emit_parallel_reg_moves(ISelContext* isel, RegMove* moves, int n, Instr* in
             char imm[32];
             snprintf(imm, sizeof(imm), "#%d", moves[i].imm & 0xFF);
             emit_mov(isel, dst, imm, ins);
+        } else if (moves[i].src == XSYM_REG) {
+            emit_load_symbol_byte(isel, moves[i].opnd, moves[i].imm, dst, ins);
         } else {
             emit_mov(isel, dst, moves[i].opnd, ins);
         }

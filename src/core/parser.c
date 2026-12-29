@@ -1258,6 +1258,9 @@ static Ctype *result_type(int op, Ctype *a, Ctype *b)
         if (a->type == CTYPE_PTR && b->type <= CTYPE_LONG)
             return a;
     }
+    /* 结构体/联合体赋值: 同类型允许 (按字节拷贝由 SSA/后端实现) */
+    if (op == '=' && a->type == CTYPE_STRUCT && b->type == CTYPE_STRUCT)
+        return a;
     
     jmp_buf jmpbuf;
     if (setjmp(jmpbuf) == 0)
@@ -2175,7 +2178,16 @@ static Ast *read_decl_init_val(Ast *var, bool consume_semicolon)
         if (var->type == AST_GVAR) var->ginit = init;
         return ast_decl(var, init);
     } else if(var->ctype->type == CTYPE_STRUCT) {
-        Ast *init = read_decl_struct_init(var->ctype);
+        Ast *init;
+        Token t = peek_token();
+        if (is_punct(t, '{')) {
+            init = read_decl_struct_init(var->ctype);
+        } else {
+            /* 结构体整体拷贝初始化: struct S y = x; / struct S y = f(); */
+            init = read_expr();
+            if (!init->ctype || init->ctype->type != CTYPE_STRUCT)
+                error("Incompatible struct initializer: %s", token_to_string(t));
+        }
         if (consume_semicolon) expect(';');
         if (var->type == AST_GVAR) var->ginit = init;
         return ast_decl(var, init);

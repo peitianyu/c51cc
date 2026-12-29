@@ -149,10 +149,12 @@ static bool linscan_reg_live_at(ISelContext* isel, int reg) {
 /* 分配 @R0/@R1 间接寻址 scratch 寄存器。
  * 若 R0/R1 正被 linscan 活跃值占用, 选择一个非 busy 的并用 PUSH/POP 保护,
  * 避免覆盖跨块/循环活跃值 (如 79/80/81 的循环变量)。 */
-static int alloc_indirect_scratch_reg(ISelContext* isel, const char** out_restore) {
+static int alloc_indirect_scratch_reg_avoid(ISelContext* isel, const char** out_restore,
+                                            int avoid_lo, int avoid_hi) {
     if (out_restore) *out_restore = NULL;
     if (!isel) return -1;
     for (int reg = 0; reg <= 1; reg++) {
+        if (avoid_lo >= 0 && reg >= avoid_lo && reg <= avoid_hi) continue;
         if (isel->reg_busy[reg]) continue;
         if (linscan_reg_live_at(isel, reg)) continue;
         isel->reg_busy[reg] = true;
@@ -160,6 +162,7 @@ static int alloc_indirect_scratch_reg(ISelContext* isel, const char** out_restor
         return reg;
     }
     for (int reg = 0; reg <= 1; reg++) {
+        if (avoid_lo >= 0 && reg >= avoid_lo && reg <= avoid_hi) continue;
         /* 即使 reg_busy 也允许借用: PUSH/POP 保护后归还 (80/81 等) */
         isel->reg_busy[reg] = true;
         if (out_restore) {
@@ -170,7 +173,19 @@ static int alloc_indirect_scratch_reg(ISelContext* isel, const char** out_restor
         }
         return reg;
     }
+    /* 目标寄存器覆盖 R0/R1 且无其他可用: 退化旧行为 (调用方应已避开) */
+    for (int reg = 0; reg <= 1; reg++) {
+        if (isel->reg_busy[reg]) continue;
+        if (linscan_reg_live_at(isel, reg)) continue;
+        isel->reg_busy[reg] = true;
+        isel->reg_val[reg] = -1;
+        return reg;
+    }
     return -1;
+}
+
+static int alloc_indirect_scratch_reg(ISelContext* isel, const char** out_restore) {
+    return alloc_indirect_scratch_reg_avoid(isel, out_restore, -1, -1);
 }
 
 static void free_indirect_scratch_reg(ISelContext* isel, int reg, const char* restore) {
@@ -910,7 +925,9 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
     const char* scratch_restore = NULL;
 
     if (ptr_abi_size == 1 || ptr_abi_size == 3 || ((ptr_space == 1 || ptr_space == 2 || ptr_space == 3) && ptr_abi_size == 2)) {
-        scratch_reg = alloc_indirect_scratch_reg(isel, &scratch_restore);
+        int av_lo = (!dst_spill_sym && phys_dst_reg >= 0) ? phys_dst_reg : -1;
+        int av_hi = (av_lo >= 0) ? (av_lo + (load_size > 0 ? load_size : 1) - 1) : -1;
+        scratch_reg = alloc_indirect_scratch_reg_avoid(isel, &scratch_restore, av_lo, av_hi);
         scratch = (scratch_reg >= 0) ? isel_reg_name(scratch_reg) : "R0";
     }
 
