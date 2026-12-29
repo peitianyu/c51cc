@@ -2105,7 +2105,12 @@ static Ctype *read_decl_spec(void)
                 continue;
             }
             unget_token(tok);
-            return clone_ctype_with_attr(ctype, attr);
+            /* attr 为 0 时: 指针类型保留自身空间属性 (far/xdata 等, 否则
+             * 77_far_mem 的 far 指针退化为 16 位指针); 其他类型仍按原逻辑清零。 */
+            if (attr) return clone_ctype_with_attr(ctype, attr);
+            if (ctype && ctype->type == CTYPE_PTR && get_attr(ctype->attr).ctype_data)
+                return ctype;
+            return clone_ctype_with_attr(ctype, 0);
         }
         /* C 语义: `unsigned char *` 的限定符修饰【被指向类型】。
          * 下推累积属性 (unsigned/volatile/far 等) 到 ctype, 指针类型继承。

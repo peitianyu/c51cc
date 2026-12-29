@@ -65,6 +65,8 @@ static void free_section(Section *sec)
     if (!sec) return;
     free(sec->name);
     free(sec->bytes);
+    free(sec->hole_off);
+    free(sec->hole_len);
     if (sec->asminstrs) {
         for (Iter it = list_iter(sec->asminstrs); !iter_end(it);) {
             free_asminstr(iter_next(&it));

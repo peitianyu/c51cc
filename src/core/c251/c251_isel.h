@@ -38,11 +38,22 @@ typedef struct ISelContext {
     /* 跨块值固定寄存器分配 (Pinned*): key = 值名, val = Pinned{wr,start,end,is_phi} */
     Dict* pinned_wr;
     int cur_block_index;
+    /* 块支配矩阵 dom_blk[block * dom_n + def_block] (1 = def 支配 block);
+     * pinned 值只在其定义块支配的块入口激活, 防线性布局跨兄弟块误绑定 */
+    unsigned char *dom_blk;
+    int dom_n;
     /* 1 = 接下来的分配/临时选择须保证 partner (w^2) 处不是 pinned 活值 (MUL/DIV 用) */
     int partner_free;
 
+    /* 1 = 本函数使用 DR8 (WR8:WR10, 含 A=R11) 作为 32 位 pinned 槽
+     * (仅无字节操作/调用/乘除的 simple32 函数): WR8/WR10 禁止普通分配/临时。 */
+    int dr8_pinned;
+
     /* 块 id → Block* 映射（phi 拷贝查找目标块，isel_function 建立） */
     Dict* block_map;
+
+    /* save_live_regs_stack 实际压栈的槽位掩码 (restore 对称 POP, 按活跃过滤) */
+    unsigned live_save_mask;
 
     /* Keil C251 ABI 参数寄存器分配状态（每函数重置）：
      * 被调函数侧: isel_function 预计算全部参数的 ABI 寄存器表（param_abi_*），
@@ -72,6 +83,10 @@ typedef struct ISelContext {
     /* sbit load 抑制集: 值由 CPL/JNB/JB 位操作直接重读, 不发 load 物化序列 */
     int sbit_sup[32];
     int sbit_sup_n;
+
+    /* 本块内已由前一条指令成对合并消费的 STORE 指令 (跳过发射) */
+    Instr* skip_instrs[16];
+    int skip_n;
 
     /* 当前块 phis 数组视图 (use 扫描需含 phi — sbit 抑制误判根因) */
     Instr **block_phis;

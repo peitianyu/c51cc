@@ -391,3 +391,196 @@ Keil V5.60 (C251.EXE, MODSRC XSMALL OPTIMIZE(9,SIZE) CODE) 实测结果:
   (1) xdata 数组动态索引访问 (store/load @xdata) 地址计算未用 xdata 空间;
   (2) 大函数中 32 位循环乘与其它 long 运算组合触发 isel "值 N 无寄存器/常量/槽";
 - 实测: 101 可比用例 Keil 12558B, cc-O1 14024B (111.7%); 原 97 口径 110.2%。
+
+## 第 10 轮: 32 位值 pinned DR + 循环旋转 + 缺陷修复
+
+- xdata 修复: xdata 全局/局部对象进独立 ?XD? SEC_XDATA 段 (hex type-04 0x0100 输出
+  到 XRAM); LOAD/STORE 使用 DPTR + MOVX 字节序列 (@WRi+sym 常量折叠改为 DPTR=#(sym+off),
+  动态索引走 OFFSET 物化地址 → MOV 0x82,WR); 指针变量/数组衰减仍为 16 位空间偏移。
+- isel/SSA 缺陷修复:
+  (1) entry_jmp_elim/inline/ret_fold 不再跳过 PARAM (否则丢形参定义 → "值 N 无寄存器/常量/槽");
+      entry_jmp_inline 同步改写后继 phi arm 标签 t→b;
+  (2) addr_merge 增加支配关系检查 (compute_dominators), 避免跨块合并非支配 ADDR;
+  (3) isel 块序最小拓扑重排 (保持原顺序, 仅把支配者提前) 修复 phi 边拷贝/跨块值顺序;
+  (4) 调用实参宽度按被调函数形参类型 (修 u8 实参传 int 形参装错 ABI);
+  (5) SELECT 结果类型继承分支宽度 + isel 32 位 SELECT/32 位条件真值判定;
+  (6) 32 位 phi 边拷贝宽度不匹配/16 位槽当 32 位源误读相邻槽修复;
+  (7) 32 位 helper 参数已在目标 DR 且活跃时保留绑定, 由 save/restore_live 跨调用保存;
+  (8) phi 边拷贝改为并行语义调度 (槽依赖拓扑序 + 单临时 WR 顺序装高/低字),
+      避免 pinned 占满寄存器时强制 unpin。
+- 32 位 pinned DR: 新增 DR12 固定池 (1 对, 非 ABI 参数区), 支持 phi 与非 phi 候选
+  (PARAM/LOAD/SEXT/ZEXT/ADD/SUB/逻辑/移位等), 块入口双槽绑定重建, 32 位边拷贝 DR→DR,
+  源死时 32 位就地复用 (仅非 pinned 或 pinned phi), 排除含 long 内存参数 staging 的函数;
+  修正 wide 判定误把数组/指针 (size==4) 当 long 导致 16 位 WR8 池受限的问题。
+- 循环旋转 + 常量初值入口折叠 (SSA pass_loop_rotate): 对入口条件可由初值常量求值为真、
+  单入口且无早退的循环 (单块/多块循环体), 将 header 条件链移到 latch 末尾、phi 迁到
+  body entry、出口及循环外对 phi 的使用替换为 latch 侧 next 值、preheader 直跳 body。
+- 新增回归用例: 124_xdata_dyn_index (xdata u8/u16 动态索引/指针/函数传参),
+  125_long_ternary_loop (32 位三元、复杂 long 循环/形参跨块)。
+
+实测:
+- 原 101 可比用例: Keil 12558B, cc-O1 **13828B (110.1%)** (原 14016B / 111.6%);
+- 新增 2 用例后 103 可比: Keil 13072B, cc-O1 14852B (113.6%);
+- test/suite 125/125 全绿; test/execute 106/107 (仅既有 0041-queen 超时, 与基线一致)。
+
+## 第 11 轮: 代码尺寸二次压缩 (sbit/SFR/call/SSA 合并; 94.4% -> 93.3%)
+
+- 缺陷修复:
+  (1) pass_global_load 折叠按 LOAD 结果类型宽度读取 blob 并按类型符号扩展
+      (修 0093-arrayinit 结构体首字段 / 负数全局常量折叠错误); 解析 offset 的
+      imm 标签 (pass_offset_imm_inline/fold 约定) 并按 byte_off 取常量;
+  (2) emit_phi_copies 中 pinned 16 位目标若源不在寄存器且无槽冲突, 阶段 3
+      直接 load 到 pinned WR, 不再分配 temp 时 force-spill 活跃 pinned 值
+      (修 0042-prime 循环返回值被覆盖);
+  (3) keep_regs_entry 仅当前驱为紧邻前一发射块时延续寄存器绑定; pinned 激活
+      增加定义块支配当前块检查 (防非紧密块序跨兄弟块误绑定);
+  (4) MUL 结果 partner 若正是本次 MUL 源且其后死亡, 不先溢出 (硬件先读后写);
+  (5) 传入 pass_phi_store_sink/phi_ret_fold 等新 pass 后清零 NOP phi 的 args。
+- isel 优化:
+  - sbit 写回模式补齐: lnot/load 位拷贝/or/and/xor(…,1)/ne|eq(…,0|1) 全部
+    走 CPL / MOV C;CPL C / MOV C;ORL/ANL C; MOV bit,C; 并抑制中间 load/lnot/
+    or/and/xor/ne/eq 物化; 存储模式检测前移到值→A 装载之前; 新增 CPL C 编码 0xB3;
+  - SFR 字节 RMW 16 位序列 peephole: MOV A,dir; MOV Rn,A; [MOVZ WR,Rn];
+    OP WR,#imm16; MOV A,Rn; MOV dir,A -> MOV A,dir; OP A,#imm8; MOV dir,A;
+  - xdata: 动态索引 OFFSET 折叠为 OffInfo{sym,off=-1,idx,scale} (免 lvalue 地址
+    寄存器跨 RHS 溢出), 访问点直接用 sym+idx*scale 构造 DPTR;
+  - 普通指针间接 LOAD/STORE 若 ptr 已在寄存器且不冲突, 直接 @WRpr 免复制 temp;
+  - u8 常量仅作 CALL 实参 / <=2 个 phi 臂 / 单次 STORE 时延后物化; 字节常量
+    STORE 用 MOV A,#imm; MOV sym,A;
+  - 调用: 内存参数若源在非 ABI DR 直接复用 (免重装); u16 返回值若存在不在 save
+    mask 内的空闲 WR, 调用后直接 MOV 过去并绑定 dest (免 EDATA spill+reload);
+  - u8 全局写直接 MOV sym,R(r+1) 免临时低字节拷贝; u8 STORE 常量直写 A;
+  - u8 字节 LOAD 无扩展 (u8_load_held8) 扩展支持 RET 与 unsigned char 关系比较
+    (CMP Rm,#imm8 + 无符号跳转), 90_multi_isr 等收益。
+- SSA 优化:
+  - pass_load_cse_cross: 跨块可用 load 数据流 CSE (无 STORE/CALL/volatile 屏障);
+  - pass_phi_store_sink: phi 仅被 STORE 使用时 store 下沉到两个前驱;
+  - pass_phi_ret_fold 放宽共享出口块 (前驱可多前驱), 增加 M 前驱核对;
+  - pass_const_fold/global_load 修复; phi 臂常量/调用实参常量大幅延后。
+- pinned 区间精确化: 取消“有回边 → 全部扩到函数末”的保守策略, 改为按实际
+  usemax 加回边源块延伸 (循环体 clobber 后回 header 仍有效), 并在 16 位 WR 池
+  支持非重叠区间复用 (pin_max 上限放宽); 同时保留无回边/单块循环 phi 的原有
+  单块 pinning 规则, 大幅降低 124 等顺序多循环函数尺寸。
+- 32 位 SELECT: dest 为 RET 返回值且条件非 32 位、DR4 旧占用者此后死亡时,
+  直接以 ABI 返回 DR4 为目标, 免临时 DR + RET 前两字复制 (selmax 等)。
+- 新增回归用例 test/suite/126_signed_divmod.c (有符号 16/32 位负除数/INT_MIN
+  除模, ?C?SIDIV16 路径)。
+- 实测: 103 可比用例 Keil 13072B, cc-O1 **12071B (92.3%)** (本轮起点 13533B /
+  103.5%, 降 ~11.2 个百分点); test/suite 126/126; test/execute 106/107
+  (仍仅既有 0041-queen 超时)。
+
+
+## 第 12 轮: 位运算/比较折叠 + SFR/32 位 helper 调用压缩
+
+- SSA: 新增 pass_lnot_cmp_invert — !(a cmp b) (含中间 trunc/zext/sext) 折叠为
+  取反比较, 消除 LNOT 物化并让 BR 直接复用比较指令; pass_bool_phi_branch_fold
+  允许短路循环回边目标回指 P (P 无 phi 时), 90_multi_isr 明显缩小。
+- isel: 有符号 16 位除以 2^k 正常量改走内联 SRA 符号修正序列, 免
+  ?C?SIDIV16 调用及 helper (83 等受益); 32 位 helper 双参数源在非目标 DR 且
+  无 DR4 破坏冲突时直接 MOV DR 复制免 EDATA spill/reload; DR0<->DR4 交换且
+  两源均死亡时 save_live 前清绑定 + DR12 临时 3 条 MOV DR 交换; 32 位 phi
+  常量高低字相同 (0 等) 不重复装载低字。
+- 存储/编码: 标签格式字节常量 STORE 用 MOV A,#imm; MOV sym,A; u8 常量单次
+  字节 STORE 延迟物化 (含 int 常量 truncate); 间接 @WR/@WR+dis 字节常量 STORE
+  也走 A; SFR RMW peephole 支持连续多条 16 位 OP 合并为连续 8 位 A 操作;
+  相邻同符号 +1 偏移字节常量 STORE 配对成 16 位字写 (大端, 省 2x MOV A#imm);
+  MOV Rn,A; RET/RETI 删除冗余 Rn 赋值。
+- 位/分支: IROP_LNOT 结果仅被紧随 BR 使用且源为 16 位 → 直接发 CMP #0 置
+  Z 标志 + br_hint JE, 跳过 lnot 物化 (各类 if(!x) 受益)。
+- pinned: 16 位 WR 就地复用允许 pinned 循环 phi 在其旧值后续块不再使用时就地
+  覆盖; 简单 long 循环函数 (无 CALL/乘除/逻辑/移位等) 启用第二固定 DR4,
+  并对 DR0<->DR4 双 phi 边拷贝按依赖调度 (先读后写); 32 位 phi 区间同步
+  改为回边源块延伸 + 单块循环 phi 规则。
+- ISR: PSW/PSW1 保存拆分按实际写入字段判定 (INC/DEC/逻辑运算仅写 PSW1 N/Z,
+  不再无谓 PUSH/POP PSW 0xD0)。
+- 32 位 helper: DR0<->DR4 交换且两源皆死亡时 save_live 前清绑定 + DR12 临时
+  3 条 MOV DR 交换; 非冲突双参数直接 MOV DR 复制; 32 位 phi 常量等字复用。
+- 新增 126_signed_divmod 补充有符号 /2^k 常量负值截断用例。
+- 实测: 103 可比用例 Keil 13072B, cc-O1 **11522B (88.1%)**; test/suite 126/126;
+  test/execute 106/107 (仅既有 0041-queen 超时)。
+
+
+## 第 13 轮: 代码尺寸全面低于 Keil (77.9%, 0 个超标用例)
+
+- SFR/位操作:
+  - 直接寻址编码: MOV dir8,#imm8 (0x75)、ANL/ORL/XRL dir8,#imm8 (0x53/0x43/0x63);
+    peephole_sfr_direct 折叠 MOV A,dir; OP A,#imm; MOV dir,A -> OP dir,#imm (+必要 reload);
+    MOV A,#imm; MOV dir,A -> MOV dir,#imm;
+  - CLR A (0xE4) / CPL A (0xF4) 编码 + peephole_clr_a (MOV A,#0 折叠/去重);
+  - 普通 bit 全局变量分配 IRAM 位区 0x20-0x2F (位地址 0..127, 与 Keil 一致),
+    sbit_ba 支持 SFR 位区与 IRAM 位区两种地址换算; EDATA 起始保留区中非零位初值
+    写入 hex (不写全 0 段), 普通 bit 初值可正确加载。
+- SSA/块布局:
+  - pass_cse_ext 扩展为支配性 GVN (跨块 OFFSET 与纯算术 ADD/SUB/AND/OR/XOR/SHL/SHR);
+  - 新增 pass_sink_addr: 仅被单个 LOAD/STORE 消费的 ADDR/OFFSET 下沉到访存前,
+    避免地址寄存器跨 RHS 乘法/helper 调用保存/溢出;
+  - 新增 pass_block_layout: DFS 前序布局优先分支 fallthrough, 清除冗余 SJMP;
+  - pass_local_opts 识别 pass_binop_const_inline 的 "imm" 标签 (x|0=x 等恒等式生效);
+  - 调用结果跨后续 CALL 仍存活时搬离 WR6 到高位空闲 WR (优先 WR14), 便于
+    peephole_call_saves 按 callee clobber 裁剪 PUSH/POP (20b/82 主链);
+  - 局部 const 数组常量初始化预填 EDATA 并跳过运行期 store (82 fmt);
+- isel/寄存器分配:
+  - u8 标量 (unsigned char) 与 0..255 常量比较用 CMP Rm,#imm8 (3B) 替代 16 位 CMP;
+  - 32 位 pinned 池扩展到 DR8 (WR8:WR10) 与 DR0 (simple32 且无字节操作/中断的
+    纯 long 函数, 最多 4 对); WR8/WR10 在 DR8 pinned 时禁止普通/临时分配;
+    新增 value_is_self_phi_arm: 自环 phi 臂值优先就地复用 phi 固定 DR, 避免
+    额外 pin 造成每轮 MOV; 回边区内的块仍保留 pin 防外层回边激活溢出;
+  - long 内存形参 (第 3+ 个 long) 未 pinned 时直接映射参数区表达式 (首次使用才
+    MOV DRk,dir16), 免入口 spill/reload;
+  - 32 位值已有权威溢出槽时跨调用不再 PUSH/POP 两字, 直接解绑后续从槽重载;
+  - 乘法可交换: s1 在 DR0 且 s2 在 DR4 时直接交换语义, 免 3 条 MOV 交换;
+  - MUL 禁止就地复用 partner 被 pinned 活值占用的源寄存器, 改选 partner 空闲 WR;
+  - ?C?SIDIV16 返回寄存器被 restore 覆盖时优先搬入空闲/死值 WR 免 spill 槽往返;
+  - 寄存器分配优先复用块内已死槽 (降低寄存器分散度, 利于 call clobber 裁剪);
+  - xdata 动态索引符号地址为 0 时用 #0 (MOV WR,#0 -> XRL, 省 2B/次);
+- 32 位 helper 重写 (扩展寄存器 R16-R63/DR16+ 可用):
+  - ?C?LMUL 临时改用扩展 WR16 (partner WR18), 只破坏 DR0/DR4;
+  - ?C?SLDIV 余数用 DR16、负号临时 DR20、符号位存 B.0/B.1 (bit 0xF0/0xF1),
+    核心循环 WR18; 不碰 WR8/DR12 等低寄存器, 调用点 PUSH/POP 大幅裁剪;
+  - ?C?ULDIV 余数 DR16 -> DR0 单条 MOV DR (2B);
+  - 编码器支持 MOV DRk,#负 imm16 (kind 0xC, 高位字 0xFFFF 符号扩展);
+- 编码器/peephole:
+  - 向量表填隙 NOP 在 hex 输出中跳过 (不写数据记录, 模拟器默认 0 即 NOP),
+    与 Keil L251 code= 排除 GAP 的口径一致; Section 新增 hole 区间;
+  - ANL/ORL/XRL A,#imm8 用 8051 兼容 2B 编码 (0x54/0x44/0x64);
+  - peephole_far_reload: far 访问 store+load 同地址重复 DR 常量装载删除;
+  - peephole_spill_dup: spill 槽紧邻存-取往返折叠 (同 reg 直接删/转 MOV reg,reg);
+  - peephole_cjne: CMP A,#0; JE/JNE -> JZ/JNZ (5B->2B);
+  - peephole_zero_mov: RET/RETI/LCALL/ACALL 视为标志死安全终点;
+  - peephole_ret_reg 扩展可交换 ALU WRx,WR6; MOV WR6,WRx; RET -> WR6 直接结果;
+  - peephole_tail_merge: 分支尾 MOV WR6,#imm 与 store 重排后共享相同 store+RET
+    (SJMP 越界自动降级 LJMP);
+  - peephole_ret_const_store: RET 常量 K 与块内早先 store 常量同值且 WR6 未被
+    改动时, 改用 WR6 存该 store 并删除末尾 MOV WR6,#K;
+  - parser 修复: read_decl_spec 在 attr==0 时保留指针自身空间属性 (far 指针不再
+    退化为 16 位, 77_far_mem 生成 @DRk 24 位访问);
+- 实测 (2026-12-29):
+  - 103 可比用例: Keil 13072B, cc-O1 **10178B (77.9%)**, 逐用例 0 个超过 Keil
+    (最紧 112_long_stress 619 vs 617B);
+  - test/suite 126/126 全绿; test/execute 106 PASS / 1 FAIL (仅既有 0041-queen
+    超时基线);
+- 涉及文件: src/core/c251/c251_isel.c/.h、c251_encode.c、c251_gen.c/.h、
+  c251_output.c、src/core/ssa_pass.c、src/core/parser.c、src/core/obj.c/.h。
+
+
+### 风险加固与可选硬件模式
+
+- `C251_SFR_STRICT=port` / `=1`: SFR 直接寻址 RMW 分级严格模式 — `port` 仅保留
+  端口 SFR (P0-P7: 0x80/90/A0/B0/C0/C8/E8/F8) 的 `MOV A,dir; ...; MOV dir,A`
+  读引脚序列, 其余 SFR 仍折叠; `1` 全部禁用。默认 (unset) 与 Keil 同款全折叠。
+- `C251_STARTUP_INIT=1`: 可选生成 `?C?INIT` 启动初始化例程 (默认关闭不改尺寸):
+  清零已用 IRAM 位区字节 (0x20-0x2F) 并按 EDATA 初值 SETB 恢复 bit 变量,
+  用内嵌 `DB` 数据表 + `MOVC A,@A+DPTR` 循环把 EDATA 全局初值 (0x80..) 拷入 RAM,
+  最后 `LJMP main`; 入口 stub 改为 `LJMP ?C?INIT`。解决真实硬件上 HEX 仅烧 CODE
+  时 EDATA/bit 初值依赖模拟器 type-04 0000 记录的问题。
+- `C251_VECTOR_SAFE=1`: 未使用中断向量槽入口放 `RETI` (不是 NOP 滑入下一向量),
+  并补齐标准 32 个向量槽 (0x0003..0x00FD, 至 0x0100), 避免未使能中断落入后续函数
+  代码; 默认关闭 (省尺寸, hex 输出仍稀疏跳过 gap)。
+- 编码器新增内部伪指令 `DB` / `LDPTR` 与 `MOVC A,@A+DPTR` / `@A+PC`。
+- 窥孔安全加固: `tail_merge` / `ret_const_store` 的重排区间仅允许白名单助记符,
+  未知指令视为屏障; 寄存器冲突检测覆盖内嵌 `@WRx`/`@WRx+sym`/`DRx`/`A=R11` 及
+  `MUL/DIV` 隐式 partner; 支配矩阵排除不可达块; 地址下沉不跨越内联汇编;
+  bit 全局变量超过 128 位时报错。
+- 验证: 默认 126/126 全绿; `C251_STARTUP_INIT=1` 全套 126/126 通过;
+  `C251_VECTOR_SAFE=1` 6 个 ISR 用例通过; `C251_SFR_STRICT=port/1` SFR 用例通过;
+  默认尺寸不变 (10178B vs Keil 13072B, 77.9%)。

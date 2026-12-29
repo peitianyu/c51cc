@@ -26,7 +26,9 @@ typedef struct C251GenContext {
     Dict* sfr_addr;         /* M3: sfr/sbit 符号名 -> int* (SFR 直接地址) */
     Dict* value_to_off;     /* ValueName -> OffInfo* {char* sym; int off} (OFFSET 折叠: 符号基址+常量偏移) */
     int next_spill_id;      /* 溢出槽编号 */
+    int bit_next;           /* 普通 bit 全局变量下一个位号 (IRAM 位区 0..127) */
     int need_lmul;          /* 用到 32 位乘法 → 发射 ?C?LMUL */
+    int need_sdiv16;        /* 用到有符号 16 位除/模 → 发射 ?C?SIDIV16 */
     int need_sldiv;         /* 用到有符号 32 位除/模 → 发射 ?C?SLDIV */
     int need_uldiv;         /* 用到无符号 32 位除/模 → 发射 ?C?ULDIV */
     int label_counter;

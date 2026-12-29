@@ -1028,6 +1028,13 @@ static ValueName ssa_build_select(SSABuild *b, ValueName cond, ValueName v_true,
     ssa_add_arg(i, cond);
     ssa_add_arg(i, v_true);
     ssa_add_arg(i, v_false);
+    /* 结果类型从分支值继承 (取更宽者): 32 位 ternary 不能默认 16 位 */
+    Instr *dt = ssa_find_def_instr_current_func(b, v_true);
+    Instr *df = ssa_find_def_instr_current_func(b, v_false);
+    Ctype *tt = (dt && dt->type) ? dt->type : NULL;
+    Ctype *tf = (df && df->type) ? df->type : NULL;
+    int ts = tt ? tt->size : 0, fs = tf ? tf->size : 0;
+    i->type = (ts >= fs) ? tt : tf;
     ssa_emit(b, i);
     return i->dest;
 }

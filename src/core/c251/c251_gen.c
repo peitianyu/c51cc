@@ -211,12 +211,40 @@ static void process_global_var(C251GenContext *ctx, GlobalVar *g) {
             dict_put(ctx->sfr_addr, strdup(g->name), addrp);
             return;  /* 不分配 EDATA, 不注册 obj 符号 */
         }
+        if (att.a.ctype_register && g->type && g->type->bit_offset < 0) {
+            /* 普通 bit 全局变量: 分配 IRAM 位区 0x20-0x2F (位地址 0..127, 与 Keil 一致)。
+             * sfr_addr 编码: 低 8 位 = 字节地址 (0x20+idx/8), bit 字段 = 位号 (idx&7)。
+             * 初始值经 EDATA 起始保留区 (偏移 0x20) 写入 → 加载时置位。 */
+            if (ctx->bit_next < 128) {
+                int idx = ctx->bit_next++;
+                int byte = 0x20 + (idx >> 3);
+                int *addrp = malloc(sizeof(int));
+                *addrp = (byte & 0xFF) | (((idx & 7) & 0xFFFF) << 16);
+                dict_put(ctx->sfr_addr, strdup(g->name), addrp);
+                if (g->has_init && (g->init_value & 1)) {
+                    int sec_idx = obj_find_or_add_section(ctx->obj, "?ED?", SEC_EDATA, 1);
+                    Section *sec = obj_get_section(ctx->obj, sec_idx);
+                    if (sec->bytes_len < C251_EDATA_BASE)
+                        section_append_zeros(sec, C251_EDATA_BASE - sec->bytes_len);
+                    sec->bytes[byte] |= (unsigned char)(1 << (idx & 7));
+                }
+                return;
+            } else {
+                c251_error("c251_gen: bit 全局变量超过 IRAM 位区 128 位上限 (%s)\n", g->name);
+            }
+        }
     }
-    int sec_idx = obj_find_or_add_section(ctx->obj, "?ED?", SEC_EDATA, 1);
+    /* xdata 存储类 → 独立 SEC_XDATA 段 (地址空间 0x010000, DPTR/MOVX 访问)；
+     * 其它存储类仍进 EDATA (与既有行为/测试一致)。 */
+    bool is_xdata = (get_attr(g->type ? g->type->attr : 0).ctype_data == 4);
+    int sec_idx = is_xdata
+        ? obj_find_or_add_section(ctx->obj, "?XD?", SEC_XDATA, 1)
+        : obj_find_or_add_section(ctx->obj, "?ED?", SEC_EDATA, 1);
     Section *sec = obj_get_section(ctx->obj, sec_idx);
     /* 首次创建时预留 C251_EDATA_BASE 字节：避开 IRAM 0x00-0x7F（寄存器文件 R0-R7/位区/数据区），
-     * 变量从 0x80 起布局，与 hex 输出 (type-04 0x0000 + off) 一致 */
-    if (sec->bytes_len == 0) {
+     * 变量从 0x80 起布局，与 hex 输出 (type-04 0x0000 + off) 一致。
+     * xdata 段从 0 起布局 (off 即 DPTR 偏移)。 */
+    if (!is_xdata && sec->bytes_len == 0) {
         section_append_zeros(sec, C251_EDATA_BASE);
     }
     int offset = sec->bytes_len;
@@ -265,6 +293,94 @@ static void process_function(C251GenContext *ctx, Func *f) {
     if (f) isel_function(ctx, f);
 }
 
+/* ---- 可选硬件启动初始化 (C251_STARTUP_INIT=1) ----
+ * 当前默认模型依赖 hex type-04 0x0000 记录把 EDATA 初值装入 RAM;
+ * 真实硬件上 HEX 通常只烧录 CODE。该模式在代码末尾生成初始化例程:
+ *   1) 清零 IRAM 位区 (0x20-0x20+nbytes-1) 并 SETB 恢复 bit 变量非零初值;
+ *   2) 用代码内嵌数据表 (DB) + MOVC 循环把 EDATA 全局初值拷到 0x80..;
+ *   3) 跳转 main。
+ * 入口 stub 改为 LJMP ?C?INIT。默认关闭 (不增加尺寸)。 */
+static AsmInstr* gen_mk_instr(const char *op, const char *a1, const char *a2) {
+    AsmInstr *ai = calloc(1, sizeof(AsmInstr));
+    ai->op = strdup(op);
+    ai->args = make_list();
+    if (a1) list_push(ai->args, strdup(a1));
+    if (a2) list_push(ai->args, strdup(a2));
+    return ai;
+}
+static void gen_emit_instr(Section *sec, const char *op, const char *a1, const char *a2) {
+    if (sec && sec->asminstrs) list_push(sec->asminstrs, gen_mk_instr(op, a1, a2));
+}
+
+static bool emit_startup_init(C251GenContext *ctx) {
+    if (!ctx || !ctx->obj) return false;
+    Section *ed = NULL;
+    for (Iter sit = list_iter(ctx->obj->sections); !iter_end(sit);) {
+        Section *s = iter_next(&sit);
+        if (s && s->kind == SEC_EDATA && s->bytes_len > 0) { ed = s; break; }
+    }
+    int nbytes = (ctx->bit_next + 7) / 8;
+    if (nbytes > 16) nbytes = 16;
+    int copy_len = (ed && ed->bytes_len > C251_EDATA_BASE)
+        ? ed->bytes_len - C251_EDATA_BASE : 0;
+    if (nbytes <= 0 && copy_len <= 0) return false;
+    int sec_idx = obj_find_or_add_section(ctx->obj, "?PR?", SEC_CODE, 1);
+    Section *cs = obj_get_section(ctx->obj, sec_idx);
+    if (!cs || !cs->asminstrs) return false;
+    obj_add_symbol(ctx->obj, "?C?INIT", SYM_FUNC, sec_idx, 0, 0, SYM_FLAG_LOCAL);
+    gen_emit_instr(cs, "_?C?INIT:", NULL, NULL);
+    if (nbytes > 0) {
+        char cnt[32];
+        gen_emit_instr(cs, "MOV", "WR2", "#0x0020");
+        gen_emit_instr(cs, "CLR", "A", NULL);
+        snprintf(cnt, sizeof(cnt), "#%d", nbytes);
+        gen_emit_instr(cs, "MOV", "WR4", cnt);
+        gen_emit_instr(cs, "?SI_CLR:", NULL, NULL);
+        gen_emit_instr(cs, "MOV", "@WR2", "A");
+        gen_emit_instr(cs, "INC", "WR2", "#1");
+        gen_emit_instr(cs, "DEC", "WR4", "#1");
+        gen_emit_instr(cs, "ORL", "WR4", "WR4");
+        gen_emit_instr(cs, "JNE", "?SI_CLR", NULL);
+        if (ed) {
+            for (int byte = 0x20; byte < 0x20 + nbytes; byte++) {
+                unsigned char v = (byte < ed->bytes_len) ? ed->bytes[byte] : 0;
+                for (int bit = 0; bit < 8; bit++) {
+                    if (!(v & (1u << bit))) continue;
+                    char ba[16];
+                    snprintf(ba, sizeof(ba), "0x%02X", (byte - 0x20) * 8 + bit);
+                    gen_emit_instr(cs, "SETB", ba, NULL);
+                }
+            }
+        }
+    }
+    if (copy_len > 0) {
+        char cnt[32];
+        gen_emit_instr(cs, "LDPTR", "?C?INITTAB", NULL);
+        gen_emit_instr(cs, "MOV", "WR2", "#0x0080");
+        snprintf(cnt, sizeof(cnt), "#%d", copy_len);
+        gen_emit_instr(cs, "MOV", "WR4", cnt);
+        gen_emit_instr(cs, "?SI_CPY:", NULL, NULL);
+        gen_emit_instr(cs, "CLR", "A", NULL);
+        gen_emit_instr(cs, "MOVC", "A", "@A+DPTR");
+        gen_emit_instr(cs, "MOV", "@WR2", "A");
+        gen_emit_instr(cs, "INC", "DPTR", NULL);
+        gen_emit_instr(cs, "INC", "WR2", "#1");
+        gen_emit_instr(cs, "DEC", "WR4", "#1");
+        gen_emit_instr(cs, "ORL", "WR4", "WR4");
+        gen_emit_instr(cs, "JNE", "?SI_CPY", NULL);
+    }
+    gen_emit_instr(cs, "LJMP", "main", NULL);
+    if (copy_len > 0) {
+        gen_emit_instr(cs, "?C?INITTAB:", NULL, NULL);
+        for (int i = 0; i < copy_len; i++) {
+            char b[16];
+            snprintf(b, sizeof(b), "0x%02X", ed->bytes[C251_EDATA_BASE + i]);
+            gen_emit_instr(cs, "DB", b, NULL);
+        }
+    }
+    return true;
+}
+
 ObjFile *c251_gen(SSAUnit *unit) {
     if (!unit) return NULL;
     C251GenContext *ctx = c251_ctx_new();
@@ -298,6 +414,19 @@ ObjFile *c251_gen(SSAUnit *unit) {
     /* out-of-line 32 位库例程 (?C?LMUL/?C?SLDIV/?C?ULDIV): 追加在函数代码之后 */
     c251_emit_helpers(ctx);
 
+    /* 可选硬件启动初始化 (默认关闭; 仅真实硬件/无 EDATA 装载器时启用) */
+    bool startup_init = false;
+    {
+        bool has_main_sym = false;
+        for (Iter sit2 = list_iter(ctx->obj->symbols); !iter_end(sit2);) {
+            Symbol *s = iter_next(&sit2);
+            if (s && s->name && strcmp(s->name, "main") == 0) { has_main_sym = true; break; }
+        }
+        const char *si = getenv("C251_STARTUP_INIT");
+        if (si && si[0] && strcmp(si, "0") && has_main_sym)
+            startup_init = emit_startup_init(ctx);
+    }
+
     /* 入口 stub：存在 main 时在第一个 CODE section 头部插入 LJMP main
      * （sim251 reset 后 PC=0 从代码区开头执行；多函数时第一个函数未必是 main）
      * LJMP 目标经 AbsFixup 两遍填充（函数符号 value 由 c251_encode 标签处理设置） */
@@ -314,7 +443,7 @@ ObjFile *c251_gen(SSAUnit *unit) {
                 AsmInstr *ai = calloc(1, sizeof(AsmInstr));
                 ai->op = strdup("LJMP");
                 ai->args = make_list();
-                list_push(ai->args, strdup("main"));
+                list_push(ai->args, strdup(startup_init ? "?C?INIT" : "main"));
                 /* 头部插入：stub 在第一个函数之前（地址 0x0000） */
                 List *nl = make_list();
                 list_push(nl, ai);
@@ -337,15 +466,24 @@ ObjFile *c251_gen(SSAUnit *unit) {
                         while (j >= 0 && vec_ids[j] > v) { vec_ids[j + 1] = vec_ids[j]; j--; }
                         vec_ids[j + 1] = v;
                     }
+                    const char *vs_env = getenv("C251_VECTOR_SAFE");
+                    bool vec_safe = vs_env && vs_env[0] && strcmp(vs_env, "0");
                     int vec_pos = 3;  /* 第一个向量地址 */
                     for (int i = 0; i < nvec; i++) {
                         int vaddr = 3 + vec_ids[i] * 8;  /* 0x0003 + N*8 */
                         if ((i > 0 && vec_ids[i] == vec_ids[i - 1])) continue;  /* 同 id 只发一次 */
-                        /* NOP 填充到向量地址 */
+                        /* 填充到向量地址: 安全模式在未使能向量入口放 RETI (直接返回),
+                         * 其余仍 NOP (hex 输出跳过, 仅占地址) */
                         while (vec_pos < vaddr) {
-                            AsmInstr *nop = calloc(1, sizeof(AsmInstr));
-                            nop->op = strdup("NOP");
-                            list_push(nl, nop);
+                            AsmInstr *pad;
+                            if (vec_safe && ((vec_pos - 3) % 8) == 0) {
+                                pad = gen_mk_instr("RETI", NULL, NULL);
+                            } else {
+                                pad = calloc(1, sizeof(AsmInstr));
+                                pad->op = strdup("NOP");
+                                pad->ssa = strdup("#vector_gap");
+                            }
+                            list_push(nl, pad);
                             vec_pos++;
                         }
                         /* 向量 LJMP ISR_N (占 3 字节) */
@@ -356,6 +494,22 @@ ObjFile *c251_gen(SSAUnit *unit) {
                         list_push(vj->args, strdup(isrname));
                         list_push(nl, vj);
                         vec_pos += 3;
+                    }
+                    /* 安全模式: 尾部补齐标准 32 个向量槽 (0x0003..0x00FD, 至 0x0100),
+                     * 未用向量入口为 RETI, 避免落到后续函数代码 */
+                    if (vec_safe) {
+                        while (vec_pos < 0x0100) {
+                            AsmInstr *pad;
+                            if (((vec_pos - 3) % 8) == 0) {
+                                pad = gen_mk_instr("RETI", NULL, NULL);
+                            } else {
+                                pad = calloc(1, sizeof(AsmInstr));
+                                pad->op = strdup("NOP");
+                                pad->ssa = strdup("#vector_gap");
+                            }
+                            list_push(nl, pad);
+                            vec_pos++;
+                        }
                     }
                 }
                 if (sec->asminstrs) {
@@ -384,9 +538,6 @@ ObjFile *c251_gen(SSAUnit *unit) {
     for (Iter git2 = list_iter(unit->globals); !iter_end(git2);) {
         GlobalVar *g = iter_next(&git2);
         if (!g || !g->has_init || !g->init_instr) continue;
-        int sec_idx = obj_find_or_add_section(ctx->obj, "?ED?", SEC_EDATA, 0);
-        if (sec_idx < 0) continue;
-        Section *sec = obj_get_section(ctx->obj, sec_idx);
         Symbol *sg = NULL;
         for (Iter sit = list_iter(ctx->obj->symbols); !iter_end(sit);) {
             Symbol *s = iter_next(&sit);
@@ -394,7 +545,9 @@ ObjFile *c251_gen(SSAUnit *unit) {
                 sg = s; break;
             }
         }
-        if (!sg) continue;
+        if (!sg || sg->section < 0) continue;
+        Section *sec = obj_get_section(ctx->obj, sg->section);
+        if (!sec) continue;
         if (g->init_instr->imm.blob.relocs) {
             for (Iter rit = list_iter(g->init_instr->imm.blob.relocs); !iter_end(rit);) {
                 InitReloc *r = iter_next(&rit);

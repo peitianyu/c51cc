@@ -191,3 +191,43 @@ version: 0.2.0 (C251 后端 M1-M3)
   / 前端缺口 (82/83) / 布局敏感根修 — 寄存器分配对齐 Keil XSMALL+Source 纪律
 - execute 全绿: 0041-queen (MUL partner + 标签前缀 + SP 动态) / 0042-prime (DIV partner)
   / 0057-duff (phi 降级 TRUNC 移 instrs)
+
+
+version: 0.2.1 (C251 代码尺寸全面低于 Keil)
+说明: 第 10-13 轮 C251 Source Mode 后端口径优化; sim251 行为断言为真值, Keil C251 O9 SIZE 仅作尺寸参考。
+
+优化:
+- SFR/位: MOV dir,#imm; ANL/ORL/XRL dir,#imm 直接寻址编码与 RMW 折叠; CLR A/CPL A + peephole;
+  普通 bit 全局变量分配 IRAM 位区 0x20-0x2F (含初值输出) 与统一位地址换算
+- SSA/CFG: 支配性 GVN (OFFSET/纯算术跨块 CSE); 地址计算下沉 (跨 RHS/调用不再跨保存);
+  DFS 块布局清除冗余 SJMP; 常量恒等式识别 imm 标签; 局部 const 数组初始化静态预填
+- 32 位: pinned DR 池扩展 (simple32 支持 DR8/DR4/DR0/DR12); long 内存形参延迟装载;
+  跨调用已有溢出槽的 32 位值直接重载免 PUSH/POP; 乘法交换免寄存器交换;
+  helper ?C?LMUL/?C?SLDIV/?C?ULDIV 改用扩展寄存器 (R16+/DR16+) 作临时/余数/符号位,
+  不再破坏 WR8/DR12; SIDIV16 返回直接搬入空闲 WR; DR 负立即数 kind 0xC
+- 编码/peephole: ANL/ORL/XRL A,#imm8 与 CMP A,#0 短编码; far 常量地址重复装载消除;
+  spill 槽往返折叠; 分支尾 store+RET 共享与 RET 常量复用 store 寄存器;
+  vector gap 不写 hex 字节 (Keil L251 code= 同口径)
+- 修复: far 指针类型属性在声明说明符解析时丢失; 寄存器分配死槽优先复用
+
+当前基线 (2026-12-29):
+- 103 可比用例逐用例全部低于 Keil: 合计 Keil 13072B vs cc-O1 10178B (77.9%), 0 个超标
+- test/suite: 126 OK / 0 FAIL; test/execute: 106 PASS / 1 FAIL (仅既有 0041-queen 超时基线)
+
+
+version: 0.2.2 (正确性风险加固 + 可选硬件启动/向量安全模式)
+说明: 默认行为/尺寸不变 (10178B vs Keil 13072B, 77.9%, 0 超标)。
+
+新增可选模式:
+- C251_SFR_STRICT=port|1: 端口 SFR 保留读引脚 RMW 序列 (port) 或全部 SFR 禁用直接折叠 (1)
+- C251_STARTUP_INIT=1: 生成 ?C?INIT: 清零/初始化 IRAM 位区 + DB/MOVC 表拷贝 EDATA
+  初值 + LJMP main (真实硬件不依赖 HEX EDATA 记录), 全套 suite 验证通过
+- C251_VECTOR_SAFE=1: 未用中断向量入口放 RETI 并补齐标准 32 向量槽
+- C251_HEX_FILL_GAPS=1: HEX 输出填满 vector gap 字节
+
+加固:
+- 尾部 peephole (tail_merge/ret_const_store) 白名单指令屏障、内嵌寄存器/间接寻址/
+  MUL·DIV 隐式 partner clobber 检测、支配矩阵排除不可达块、地址下沉跨内联汇编屏障、
+  bit 全局变量超 128 位报错
+- 验证: 默认 126/126; STARTUP_INIT=1 126/126; VECTOR_SAFE=1 ISR 用例通过;
+  SFR_STRICT=port/1 SFR 用例通过; test/execute 106/107 (仅既有 0041-queen 基线)

@@ -24,6 +24,10 @@ typedef struct {
 	unsigned char *bytes;
 	int bytes_len;
 	List *asminstrs; /* List<AsmInstr*> */
+	/* 不写入 hex 的间隙字节区间 (中断向量表填隙 NOP): 编码时记录, hex 输出跳过;
+	 * 模拟器代码区默认 0 (NOP), 与写入等价; 与 Keil L251 code= 口径一致 */
+	int *hole_off, *hole_len;
+	int n_holes, cap_holes;
 } Section;
 
 typedef struct {

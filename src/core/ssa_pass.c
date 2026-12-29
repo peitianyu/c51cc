@@ -350,7 +350,8 @@ static bool block_only_jmp_in_func(Func *f, Block *b, Instr **term_out) {
     for (Iter it = list_iter(b->instrs); !iter_end(it);) {
         Instr *i = iter_next(&it);
         if (!i || i->op == IROP_NOP) continue;
-        if (i->op == IROP_PARAM) continue;
+        /* PARAM 不能被跳过: 这些块消除/内联 pass 会清空块指令,
+         * 丢弃 PARAM 会让函数形参值无定义 (isel: 值 N 无寄存器/常量/槽) */
         if (term) return false;
         term = i;
     }
@@ -1869,20 +1870,126 @@ static bool pass_remove_redundant_trunc(Func *f, Stats *s) {
 }
 
 /*---------- 消除冗余 SEXT/ZEXT（相同操作数，相同目标类型）----------*/
+static unsigned char* compute_dominators(Func *f, int *n_out, Block ***blk_out);
+
 static bool pass_cse_ext(Func *f, Stats *s) {
     /* 对于同一函数内相同源值和相同 op/type 的 SEXT/ZEXT，
-     * 保留第一个，把后续的替换为第一个的结果。 */
+     * 保留第一个，把后续的替换为第一个的结果。
+     * OFFSET 与纯算术 (ADD/SUB/AND/OR/XOR/SHL/SHR) 做跨块支配性 GVN。 */
     if (!f) return false;
     bool changed = false;
     #define MAX_EXT_CSE 64
     struct { IrOp op; ValueName src; Ctype *type; ValueName dest; } exts[MAX_EXT_CSE];
     int ext_count = 0;
+    int ndom = 0; Block **dblks = NULL;
+    unsigned char *dom = compute_dominators(f, &ndom, &dblks);
+    int bi_cur = 0;
+    /* 跨块 GVN 候选表 (支配检查: def 块必须支配当前块) */
+    struct { ValueName base, idx, dest; long imm; long cidx;
+             int has_imm; int is_const; int bidx; } offs[256];
+    int off_count = 0;
+    struct { IrOp op; ValueName a, b; long cval; int has_imm; int tsz;
+             ValueName dest; int bidx; } bins[256];
+    int bin_count = 0;
 
     for (Iter it = list_iter(f->blocks); !iter_end(it);) {
         Block *b = iter_next(&it);
-        if (!b) continue;
+        if (!b) { bi_cur++; continue; }
         for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
             Instr *i = iter_next(&jt);
+            if (i && i->op == IROP_OFFSET && i->args && i->args->len >= 2) {
+                ValueName base = get_arg(i, 0), idx = get_arg(i, 1);
+                long imm = (long)i->imm.ival;
+                bool has_imm = false; long cidx = 0; bool is_const = false;
+                if (i->labels && list_len(i->labels) >= 2
+                    && strcmp((char*)list_get(i->labels, 0), "imm") == 0) {
+                    has_imm = true;
+                    cidx = strtol((char*)list_get(i->labels, 1), NULL, 10);
+                } else if (idx >= 0) {
+                    int64_t cv = 0;
+                    if (get_const_value(f, idx, &cv)) { is_const = true; cidx = (long)cv; }
+                }
+                int found = -1;
+                for (int k = 0; k < off_count; k++) {
+                    if (offs[k].base != base || offs[k].imm != imm) continue;
+                    if (has_imm || offs[k].has_imm) {
+                        if (!(has_imm && offs[k].has_imm && offs[k].cidx == cidx)) continue;
+                    } else if (is_const || offs[k].is_const) {
+                        if (!(is_const && offs[k].is_const && offs[k].cidx == cidx)) continue;
+                    } else if (offs[k].idx != idx) continue;
+                    if (!(dom && offs[k].bidx >= 0 && offs[k].bidx < ndom
+                          && bi_cur < ndom && dom[bi_cur*ndom + offs[k].bidx])) continue;
+                    found = k; break;
+                }
+                if (found >= 0) {
+                    replace_all_uses(f, i->dest, offs[found].dest, &changed);
+                    i->op = IROP_NOP;
+                    if (i->args) list_clear(i->args);
+                    if (s) s->fold++;
+                    continue;
+                }
+                if (off_count < 256) {
+                    offs[off_count].base = base; offs[off_count].idx = idx;
+                    offs[off_count].dest = i->dest; offs[off_count].imm = imm;
+                    offs[off_count].cidx = cidx; offs[off_count].has_imm = has_imm;
+                    offs[off_count].is_const = is_const;
+                    offs[off_count].bidx = bi_cur;
+                    off_count++;
+                }
+                continue;
+            }
+            if (i && i->args && i->args->len >= 1
+                && (i->op == IROP_ADD || i->op == IROP_SUB || i->op == IROP_AND
+                    || i->op == IROP_OR || i->op == IROP_XOR
+                    || i->op == IROP_SHL || i->op == IROP_SHR)) {
+                bool comm = (i->op != IROP_SUB && i->op != IROP_SHL && i->op != IROP_SHR);
+                ValueName a = get_arg(i, 0), b = -1;
+                bool has_imm = false; long cval = 0;
+                if (i->labels && list_len(i->labels) >= 1
+                    && strcmp((char*)list_get(i->labels, 0), "imm") == 0) {
+                    has_imm = true; cval = (long)i->imm.ival;
+                } else if (i->args->len >= 2) {
+                    b = get_arg(i, 1);
+                    int64_t cv = 0; bool bc = false;
+                    if (b >= 0 && get_const_value(f, b, &cv)) { has_imm = true; cval = (long)cv; b = -1; bc = true; }
+                    else if (comm && a >= 0 && get_const_value(f, a, &cv)) {
+                        has_imm = true; cval = (long)cv; a = b; b = -1; bc = true;
+                    }
+                    (void)bc;
+                }
+                if (has_imm || b >= 0) {
+                    if (!has_imm && comm && a > b) { ValueName t = a; a = b; b = t; }
+                    int tsz = i->type ? (int)i->type->size : 0;
+                    int found = -1;
+                    for (int k = 0; k < bin_count; k++) {
+                        if (bins[k].op != i->op || bins[k].tsz != tsz) continue;
+                        if (bins[k].has_imm != (int)has_imm) continue;
+                        if (has_imm) {
+                            if (bins[k].cval != cval || bins[k].a != a) continue;
+                        } else {
+                            if (bins[k].a != a || bins[k].b != b) continue;
+                        }
+                        if (!(dom && bins[k].bidx >= 0 && bins[k].bidx < ndom
+                              && bi_cur < ndom && dom[bi_cur*ndom + bins[k].bidx])) continue;
+                        found = k; break;
+                    }
+                    if (found >= 0) {
+                        replace_all_uses(f, i->dest, bins[found].dest, &changed);
+                        i->op = IROP_NOP;
+                        if (i->args) list_clear(i->args);
+                        if (s) s->fold++;
+                        continue;
+                    }
+                    if (bin_count < 256) {
+                        bins[bin_count].op = i->op; bins[bin_count].a = a;
+                        bins[bin_count].b = b; bins[bin_count].cval = cval;
+                        bins[bin_count].has_imm = has_imm; bins[bin_count].tsz = tsz;
+                        bins[bin_count].dest = i->dest; bins[bin_count].bidx = bi_cur;
+                        bin_count++;
+                    }
+                }
+                continue;
+            }
             if (!i || (i->op != IROP_SEXT && i->op != IROP_ZEXT)) continue;
             if (!i->args || i->args->len < 1) continue;
             ValueName src = get_arg(i, 0);
@@ -1909,6 +2016,142 @@ static bool pass_cse_ext(Func *f, Stats *s) {
                 ext_count++;
             }
         }
+        bi_cur++;
+    }
+    free(dom);
+    free(dblks);
+    return changed;
+}
+
+/*---------- 地址计算下沉 (缩短跨调用/跨 RHS 的地址活跃区间) ----------
+ * 仅被单个 LOAD/STORE 用作 ptr 的 ADDR/OFFSET (或其链: ADDR→OFFSET→LOAD/STORE)
+ * 移到该访存指令之前: 地址计算推迟到访存前, 不再跨越 RHS 的乘法/函数调用,
+ * 避免地址寄存器在 LCALL 前后 PUSH/POP 或被溢出。纯地址计算无副作用, 安全。 */
+static int count_uses_of_value(Func *f, ValueName v) {
+    int cnt = 0;
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *b = iter_next(&it);
+        if (!b) continue;
+        List *lists[2] = { b->phis, b->instrs };
+        for (int li = 0; li < 2; li++) {
+            if (!lists[li]) continue;
+            for (Iter jt = list_iter(lists[li]); !iter_end(jt);) {
+                Instr *u = iter_next(&jt);
+                if (!u || !u->args) continue;
+                for (int k = 0; k < u->args->len; k++) {
+                    if (*(ValueName*)list_get(u->args, k) == v) cnt++;
+                }
+            }
+        }
+    }
+    return cnt;
+}
+
+static int find_use_pos_in_block(Block *b, ValueName v, int *occ) {
+    int pos = -1, n = 0;
+    if (!b || !b->instrs || !occ) return -1;
+    int m = (int)list_len(b->instrs);
+    for (int j = 0; j < m; j++) {
+        Instr *u = (Instr*)list_get(b->instrs, j);
+        if (!u || !u->args) continue;
+        for (int k = 0; k < u->args->len; k++) {
+            if (*(ValueName*)list_get(u->args, k) == v) { n++; pos = j; }
+        }
+    }
+    *occ = n;
+    return pos;
+}
+
+static bool pass_sink_addr(Func *f, Stats *s) {
+    (void)s;
+    if (!f || !f->blocks) return false;
+    bool changed = false;
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *b = iter_next(&it);
+        if (!b || !b->instrs) continue;
+        int m = (int)list_len(b->instrs);
+        if (m < 2) continue;
+        Instr **arr = malloc(sizeof(Instr*) * (size_t)m);
+        for (int j = 0; j < m; j++) arr[j] = (Instr*)list_get(b->instrs, j);
+        char *cand = calloc((size_t)m, 1);
+        int *tgt = malloc(sizeof(int) * (size_t)m);
+        for (int j = 0; j < m; j++) tgt[j] = -1;
+        for (int i = m - 1; i >= 0; i--) {
+            Instr *ins = arr[i];
+            if (!ins || ins->dest <= 0) continue;
+            bool is_load = (ins->op == IROP_LOAD);
+            if (ins->op != IROP_ADDR && ins->op != IROP_OFFSET && !is_load) continue;
+            if (is_load && is_volatile_mem(ins)) continue;
+            if (count_uses_of_value(f, ins->dest) != 1) continue;
+            int occ = 0;
+            int j = find_use_pos_in_block(b, ins->dest, &occ);
+            if (occ != 1 || j <= i || j >= m) continue;
+            Instr *u = arr[j];
+            if (!u) continue;
+            bool root_use = (u->op == IROP_LOAD || u->op == IROP_STORE)
+                && u->args && u->args->len >= 1 && get_arg(u, 0) == ins->dest;
+            if (cand[j]) {
+                if (is_load) {
+                    /* LOAD 下沉需跨过的区间无写内存/调用/易失访问/控制流 */
+                    bool safe = true;
+                    for (int k = i + 1; k < tgt[j] && k < m; k++) {
+                        Instr *mid = arr[k];
+                        if (!mid || mid->op == IROP_NOP) continue;
+                        if (mid->op == IROP_STORE || mid->op == IROP_CALL
+                            || mid->op == IROP_ASM || mid->op == IROP_RET) { safe = false; break; }
+                        if (mid->op == IROP_LOAD && is_volatile_mem(mid)) { safe = false; break; }
+                    }
+                    if (!safe) continue;
+                } else {
+                    /* 纯地址计算后移也不跨越内联汇编 (汇编 clobber 未建模) */
+                    bool safe = true;
+                    for (int k = i + 1; k < tgt[j] && k < m; k++) {
+                        if (arr[k] && arr[k]->op == IROP_ASM) { safe = false; break; }
+                    }
+                    if (!safe) continue;
+                }
+                cand[i] = 1; tgt[i] = tgt[j];
+            } else if (root_use) {
+                bool safe = true;
+                if (!is_load) {
+                    for (int k = i + 1; k < j; k++)
+                        if (arr[k] && arr[k]->op == IROP_ASM) { safe = false; break; }
+                }
+                if (!safe) continue;
+                cand[i] = 1; tgt[i] = j;
+            } else if (is_load) {
+                bool safe = true;
+                for (int k = i + 1; k < j; k++) {
+                    Instr *mid = arr[k];
+                    if (!mid || mid->op == IROP_NOP) continue;
+                    if (mid->op == IROP_STORE || mid->op == IROP_CALL
+                        || mid->op == IROP_ASM || mid->op == IROP_RET) { safe = false; break; }
+                    if (mid->op == IROP_LOAD && is_volatile_mem(mid)) { safe = false; break; }
+                }
+                if (!safe) continue;
+                cand[i] = 1; tgt[i] = j;
+            }
+        }
+        bool need = false;
+        for (int i = 0; i < m && !need; i++) {
+            if (!cand[i] || tgt[i] < 0) continue;
+            for (int k = i + 1; k < tgt[i]; k++)
+                if (!cand[k]) { need = true; break; }
+        }
+        if (need) {
+            List *nl = make_list();
+            for (int p = 0; p < m; p++) {
+                for (int i = 0; i < m; i++) {
+                    if (cand[i] && tgt[i] == p && i < p) list_push(nl, arr[i]);
+                }
+                if (!cand[p] || tgt[p] < 0) list_push(nl, arr[p]);
+            }
+            list_clear_shallow(b->instrs);
+            *b->instrs = *nl;
+            free(nl);
+            changed = true;
+        }
+        free(arr); free(cand); free(tgt);
     }
     return changed;
 }
@@ -2096,16 +2339,94 @@ static bool pass_const_merge(Func *f, Stats *s) {
 }
 
 /*---------- 地址合并 ----------*/
+/* 计算支配关系矩阵 (n*n 字节, dom[a*n+b]=1 表示块 b 支配块 a)。
+ * 供 addr_merge 等跨块合并 pass 做支配性安全检查 (合并源定义必须支配每个使用)。 */
+static unsigned char* compute_dominators(Func *f, int *n_out, Block ***blk_out) {
+    if (!f || !f->blocks) return NULL;
+    rebuild_preds(f);
+    int n = (int)list_len(f->blocks);
+    if (n <= 0) return NULL;
+    Block **blks = malloc(sizeof(Block*) * (size_t)n);
+    for (int i = 0; i < n; i++) blks[i] = (Block*)list_get(f->blocks, i);
+    unsigned char *dom = malloc((size_t)n * (size_t)n);
+    int entry = -1;
+    for (int i = 0; i < n; i++) {
+        if (blks[i] == f->entry) entry = i;
+        for (int j = 0; j < n; j++) dom[i*n + j] = 1;
+    }
+    if (entry < 0 && n > 0) entry = 0;
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < n; j++) dom[i*n + j] = (i == entry) ? (j == entry) : 1;
+    }
+    /* 可达性 (从 entry 经前驱反向扩散): 不可达块不得声明支配任何其他块,
+     * 否则跨块 GVN/addr_merge 可能把不可达定义误当支配者合并 */
+    unsigned char *reach = calloc((size_t)n, 1);
+    if (entry >= 0) reach[entry] = 1;
+    for (bool ch = true; ch; ) {
+        ch = false;
+        for (int i = 0; i < n; i++) {
+            if (reach[i]) continue;
+            Block *b = blks[i];
+            if (!b || !b->preds) continue;
+            for (Iter pit = list_iter(b->preds); !iter_end(pit);) {
+                Block *p = iter_next(&pit);
+                int pi = -1;
+                for (int k = 0; k < n; k++) if (blks[k] == p) { pi = k; break; }
+                if (pi >= 0 && reach[pi]) { reach[i] = 1; ch = true; break; }
+            }
+        }
+    }
+    int changed = 1;
+    int guard = 0;
+    while (changed && guard++ < 100) {
+        changed = 0;
+        for (int i = 0; i < n; i++) {
+            if (i == entry || !reach[i]) continue;
+            Block *b = blks[i];
+            if (!b || !b->preds || list_len(b->preds) == 0) continue;
+            for (int j = 0; j < n; j++) {
+                unsigned char v = (j == i) ? 1 : 1;
+                if (j != i) {
+                    v = 1;
+                    bool any = false;
+                    for (Iter pit = list_iter(b->preds); !iter_end(pit);) {
+                        Block *p = iter_next(&pit);
+                        int pi = -1;
+                        for (int k = 0; k < n; k++) if (blks[k] == p) { pi = k; break; }
+                        if (pi < 0 || !reach[pi]) continue;
+                        any = true;
+                        if (!dom[pi*n + j]) { v = 0; break; }
+                    }
+                    if (!any) v = (j == i);
+                }
+                if (v != dom[i*n + j]) { dom[i*n + j] = v; changed = 1; }
+            }
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        if (reach[i]) continue;
+        for (int j = 0; j < n; j++) dom[i*n + j] = (i == j) ? 1 : 0;
+    }
+    free(reach);
+    *n_out = n;
+    *blk_out = blks;
+    return dom;
+}
+
 static bool pass_addr_merge(Func *f, Stats *s) {
     bool changed = false;
+    if (!f || !f->blocks) return false;
     #define MAX_ADDRS 64
-    typedef struct { const char *label; Ctype *mem_type; ValueName val; } AddrEntry;
+    typedef struct { const char *label; Ctype *mem_type; ValueName val; int bidx; } AddrEntry;
     AddrEntry addrs[MAX_ADDRS];
     int addr_count = 0;
+    int ndom = 0; Block **dblks = NULL;
+    unsigned char *dom = compute_dominators(f, &ndom, &dblks);
+    int bi_cur = 0;
 
     for (Iter it = list_iter(f->blocks); !iter_end(it);) {
         Block *b = iter_next(&it);
-        if (!b) continue;
+        if (!b) { bi_cur++; continue; }
         for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
             Instr *i = iter_next(&jt);
             if (!i || i->op != IROP_ADDR || !i->labels || i->labels->len == 0) continue;
@@ -2113,9 +2434,15 @@ static bool pass_addr_merge(Func *f, Stats *s) {
             if (!label) continue;
 
             int found = -1;
-            for (int k = 0; k < addr_count; k++)
-                if (addrs[k].label && !strcmp(addrs[k].label, label) && addrs[k].mem_type == i->mem_type)
-                    { found = k; break; }
+            for (int k = 0; k < addr_count; k++) {
+                if (!addrs[k].label || strcmp(addrs[k].label, label) != 0
+                    || addrs[k].mem_type != i->mem_type) continue;
+                /* 合并目标必须支配当前 ADDR 所在块 (SSA 支配性: 否则其使用会悬空) */
+                int ai = addrs[k].bidx;
+                if (dom && ai >= 0 && bi_cur >= 0 && ai < ndom && bi_cur < ndom
+                    && dom[bi_cur*ndom + ai]) { found = k; break; }
+                if (!dom && ai == bi_cur) { found = k; break; }
+            }
 
             if (found >= 0) {
                 replace_all_uses(f, i->dest, addrs[found].val, &changed);
@@ -2125,14 +2452,74 @@ static bool pass_addr_merge(Func *f, Stats *s) {
                 addrs[addr_count].label = label;
                 addrs[addr_count].mem_type = i->mem_type;
                 addrs[addr_count].val = i->dest;
+                addrs[addr_count].bidx = bi_cur;
                 addr_count++;
             }
+        }
+        bi_cur++;
+    }
+    free(dom);
+    free(dblks);
+    return changed;
+}
+
+/*---------- 只读全局常量折叠 ----------*/
+/*---------- !(a cmp b) → 取反比较 ----------
+ * 消除 LNOT 物化, 并让后续 BR 的 br_hint/短路折叠直接命中比较指令。 */
+static bool pass_lnot_cmp_invert(Func *f, Stats *s) {
+    if (!f || !f->blocks) return false;
+    bool changed = false;
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *b = iter_next(&it);
+        if (!b || !b->instrs) continue;
+        for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
+            Instr *i = iter_next(&jt);
+            if (!i || i->op != IROP_LNOT || !i->args || i->args->len < 1) continue;
+            ValueName src = get_arg(i, 0);
+            Instr *d = find_def_instr(f, src);
+            for (int dep = 0; d && dep < 4; dep++) {
+                if (d->op == IROP_TRUNC || d->op == IROP_ZEXT || d->op == IROP_SEXT) {
+                    if (!d->args || d->args->len < 1) { d = NULL; break; }
+                    ValueName s2 = get_arg(d, 0);
+                    d = find_def_instr(f, s2);
+                    continue;
+                }
+                break;
+            }
+            if (!d) continue;
+            IrOp inv = IROP_NOP;
+            switch (d->op) {
+            case IROP_EQ: inv = IROP_NE; break;
+            case IROP_NE: inv = IROP_EQ; break;
+            case IROP_LT: inv = IROP_GE; break;
+            case IROP_GE: inv = IROP_LT; break;
+            case IROP_GT: inv = IROP_LE; break;
+            case IROP_LE: inv = IROP_GT; break;
+            default: break;
+            }
+            if (inv == IROP_NOP || !d->args) continue;
+            i->op = inv;
+            i->imm = d->imm;
+            i->args = make_list();
+            for (int k = 0; k < d->args->len; k++) {
+                ValueName *p = pass_alloc(sizeof(ValueName));
+                *p = *(ValueName*)list_get(d->args, k);
+                list_push(i->args, p);
+            }
+            if (d->labels) {
+                i->labels = make_list();
+                for (Iter lt = list_iter(d->labels); !iter_end(lt);) {
+                    char *lbl = iter_next(&lt);
+                    if (lbl) list_push(i->labels, lbl);
+                }
+            }
+            changed = true;
+            if (s) s->fold++;
         }
     }
     return changed;
 }
 
-/*---------- 只读全局常量折叠 ----------*/
 static bool pass_global_load(Func *f, Stats *s) {
     bool changed = false;
     for (Iter it = list_iter(f->blocks); !iter_end(it);) {
@@ -2157,8 +2544,17 @@ static bool pass_global_load(Func *f, Stats *s) {
                     && g->init_instr->imm.blob.len > 0) {
                     long long v = 0;
                     int n = g->init_instr->imm.blob.len;
+                    /* 宽度取 LOAD 结果类型 (blob 可能含整个 struct)，并按类型符号扩展 */
+                    if (i->type && i->type->size > 0 && i->type->size <= 8
+                        && i->type->size <= n) n = i->type->size;
                     if (n > 8) n = 8;
-                    for (int k = n - 1; k >= 0; k--) v = (v << 8) | g->init_instr->imm.blob.bytes[k];
+                    for (int k = n - 1; k >= 0; k--)
+                        v = (v << 8) | (unsigned char)g->init_instr->imm.blob.bytes[k];
+                    if (i->type && !is_unsigned_type(i->type) && n < 8) {
+                        int bits = n * 8;
+                        long long sign_bit = (long long)1 << (bits - 1);
+                        if (v & sign_bit) v |= ~((sign_bit << 1) - 1);
+                    }
                     cval = v;
                 }
                 i->op = IROP_CONST; i->imm.ival = cval;
@@ -2185,9 +2581,19 @@ static bool pass_global_load(Func *f, Stats *s) {
                 if (!g->init_instr) continue;
                 Instr *init = g->init_instr;
                 if (!init || !init->imm.blob.bytes || init->imm.blob.len <= 0) continue;
-                /* 获取索引值（必须是常量） */
+                /* 获取索引值（必须是常量）；pass_offset_imm_inline/fold 把常量索
+                 * 引写入 labels "imm"，isel 约定其为 index（再乘 imm.ival） */
                 int64_t idx = 0;
-                if (!get_const_value(f, get_arg(addr, 1), &idx)) continue;
+                bool has_idx = false;
+                if (addr->labels) {
+                    char *tag = (char *)list_get(addr->labels, 0);
+                    char *ims = (char *)list_get(addr->labels, 1);
+                    if (tag && strcmp(tag, "imm") == 0 && ims) {
+                        idx = strtoll(ims, NULL, 10);
+                        has_idx = true;
+                    }
+                }
+                if (!has_idx && !get_const_value(f, get_arg(addr, 1), &idx)) continue;
                 /* 获取元素大小（来自 imm.ival 或 labels "elem_size=N"） */
                 int64_t elem_sz = 1;
                 if (addr->imm.ival > 0) {
@@ -2203,17 +2609,21 @@ static bool pass_global_load(Func *f, Stats *s) {
                 }
                 int64_t byte_off = idx * elem_sz;
                 if (byte_off < 0 || byte_off >= init->imm.blob.len) continue;
+                /* 读取宽度取 LOAD 结果类型宽度而非 elem_sz：offset 可能指向结构
+                 * 体元素首地址（elem_sz=sizeof struct）而实际 LOAD 单个字段 (0093) */
+                int load_sz = (i->type && i->type->size > 0 && i->type->size <= 8)
+                                ? i->type->size : (int)(elem_sz > 0 ? elem_sz : 1);
+                if (load_sz > 8) continue; /* 只处理基本类型 */
+                if (byte_off + load_sz > init->imm.blob.len) continue;
                 /* blob 指针 reloc 字段: 地址值在链接期才确定, 折叠读到占位 (0050-inits s.p=&x) */
                 if (init->imm.blob.relocs) {
                     for (Iter rt = list_iter(init->imm.blob.relocs); !iter_end(rt);) {
                         InitReloc *r = iter_next(&rt);
-                        if (r && byte_off <= r->offset && r->offset < byte_off + (elem_sz > 0 ? elem_sz : 1)) {
+                        if (r && byte_off <= r->offset && r->offset < byte_off + load_sz) {
                             goto next_global_case2;
                         }
                     }
                 }
-                /* 读取 elem_sz 个字节（小端序组合） */                int load_sz = elem_sz > 0 ? (int)elem_sz : 1;
-                if (load_sz > 8) continue; /* 只处理基本类型 */
                 int64_t val = 0;
                 for (int b = 0; b < load_sz && (byte_off + b) < init->imm.blob.len; b++) {
                     val |= ((int64_t)(unsigned char)init->imm.blob.bytes[byte_off + b]) << (8 * b);
@@ -2253,10 +2663,15 @@ static bool pass_local_opts(Func *f, Stats *s) {
             if (i->args->len >= 2 && get_const_value(f, bv, &b_val)) {
                 has_b = true;
             } else if (i->labels) {
-                /* 再尝试从指令标签中解析内联立即数 imm1=... 或 imm0=... */
+                /* 再尝试从指令标签中解析内联立即数 imm1=... 或 imm0=...,
+                 * 以及 pass_binop_const_inline 的 "imm" 标签 (imm.ival) */
                 for (Iter lt = list_iter(i->labels); !iter_end(lt);) {
                     char *lbl = iter_next(&lt);
                     if (!lbl) continue;
+                    if (!strcmp(lbl, "imm")) {
+                        b_val = i->imm.ival;
+                        has_b = true; break;
+                    }
                     const char *key = "imm1=";
                     if (strncmp(lbl, key, strlen(key)) == 0) {
                         b_val = strtoll(lbl + strlen(key), NULL, 10);
@@ -2727,6 +3142,202 @@ static bool pass_load_load_forwarding(Func *f, Stats *s) {
     return changed;
 }
 
+/*---------- 跨块可用 load CSE (数据流, 无 store/call 屏障) ----------
+ * 同一地址值在支配块已 load 且路径上无 STORE/CALL/volatile 时, 后续块重复 load
+ * 改用已有值。典型: while (*f >= '0' && *f <= '9') body 内多次读 *f
+ * (82/83 t_mul_deref: 每个条件/体块各发一次 load; 83 亦有)。 */
+typedef struct {
+    Instr *ins;
+    ValueName base;
+    int64_t off;
+    const char *name;
+    bool use_name;
+    int sz;
+    int msz;
+    int uns;
+} LoadCand;
+
+static bool lc_same_key(const LoadCand *a, const LoadCand *b) {
+    if (a->sz != b->sz || a->msz != b->msz || a->uns != b->uns) return false;
+    if (a->off != b->off) return false;
+    if (a->use_name || b->use_name)
+        return a->use_name && b->use_name && a->name && b->name && !strcmp(a->name, b->name);
+    return a->base == b->base;
+}
+
+static bool pass_load_cse_cross(Func *f, Stats *s) {
+    if (!f || !f->blocks) return false;
+    rebuild_preds(f);
+    int n = (int)list_len(f->blocks);
+    if (n <= 0) return false;
+    int maxc = 512;
+    LoadCand *cands = calloc((size_t)maxc, sizeof(LoadCand));
+    int nc = 0;
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *b = iter_next(&it);
+        if (!b || !b->instrs) continue;
+        for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
+            Instr *i = iter_next(&jt);
+            if (!i || i->op != IROP_LOAD || is_volatile_mem(i)) continue;
+            if (nc >= maxc) { free(cands); return false; }
+            ValueName addr = get_arg(i, 0);
+            ValueName base = 0; int64_t off = 0;
+            const char *name = NULL;
+            bool ok = resolve_base_offset(f, addr, &base, &off);
+            if (!ok) { base = addr; off = 0; }
+            else {
+                Instr *bdef = find_def_instr(f, base);
+                if (bdef && bdef->op == IROP_ADDR && bdef->labels && bdef->labels->len > 0)
+                    name = (const char *)list_get(bdef->labels, 0);
+            }
+            if (name && !is_local_var(f, name)) continue;  /* 全局/外部地址不进 CSE */
+            LoadCand *c = &cands[nc++];
+            c->ins = i; c->base = base; c->off = off;
+            c->name = name; c->use_name = (name != NULL);
+            c->sz = (i->type && i->type->size > 0) ? i->type->size : 0;
+            c->msz = (i->mem_type && i->mem_type->size > 0) ? i->mem_type->size : 0;
+            c->uns = (i->type && is_unsigned_type(i->type)) ? 1 : 0;
+        }
+    }
+    if (nc < 2) { free(cands); return false; }
+    int words = (nc + 63) / 64;
+    unsigned long long *out = calloc((size_t)(n * words), sizeof(unsigned long long));
+    unsigned long long *inb = calloc((size_t)(n * words), sizeof(unsigned long long));
+    unsigned long long *cur = calloc((size_t)words, sizeof(unsigned long long));
+    int entry = 0;
+    for (int i = 0; i < n; i++) {
+        Block *b = (Block*)list_get(f->blocks, i);
+        if (b == f->entry) { entry = i; break; }
+    }
+    /* 迭代可用集: in = 前驱 out 交集; transfer 递增(ADD) / 屏障清空 */
+    for (int iter = 0; iter < 100; iter++) {
+        bool changed = false;
+        for (int bi = 0; bi < n; bi++) {
+            Block *b = (Block*)list_get(f->blocks, bi);
+            memset(cur, 0, sizeof(unsigned long long) * (size_t)words);
+            if (bi != entry && b && b->preds && list_len(b->preds) > 0) {
+                bool first = true;
+                for (Iter pit = list_iter(b->preds); !iter_end(pit);) {
+                    Block *p = iter_next(&pit);
+                    int pi = -1;
+                    for (int k = 0; k < n; k++)
+                        if ((Block*)list_get(f->blocks, k) == p) { pi = k; break; }
+                    if (pi < 0) continue;
+                    if (first) {
+                        memcpy(cur, out + (size_t)pi * words, sizeof(unsigned long long) * (size_t)words);
+                        first = false;
+                    } else {
+                        for (int w = 0; w < words; w++)
+                            cur[w] &= out[(size_t)pi * words + w];
+                    }
+                }
+            }
+            if (b && b->instrs) {
+                for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
+                    Instr *i = iter_next(&jt);
+                    if (!i) continue;
+                    if (i->op == IROP_STORE || i->op == IROP_CALL || i->op == IROP_ASM) {
+                        memset(cur, 0, sizeof(unsigned long long) * (size_t)words);
+                        continue;
+                    }
+                    if (i->op != IROP_LOAD) continue;
+                    if (is_volatile_mem(i)) {
+                        memset(cur, 0, sizeof(unsigned long long) * (size_t)words);
+                        continue;
+                    }
+                    int lid = -1;
+                    for (int k = 0; k < nc; k++) if (cands[k].ins == i) { lid = k; break; }
+                    if (lid < 0) {
+                        /* 非候选 (全局名/未记录): 保守清空 */
+                        memset(cur, 0, sizeof(unsigned long long) * (size_t)words);
+                        continue;
+                    }
+                    bool found = false;
+                    for (int k = 0; k < nc && !found; k++) {
+                        if (!(cur[k / 64] & (1ULL << (k % 64)))) continue;
+                        if (lc_same_key(&cands[k], &cands[lid])) found = true;
+                    }
+                    if (!found) cur[lid / 64] |= 1ULL << (lid % 64);
+                }
+            }
+            unsigned long long *ob = out + (size_t)bi * words;
+            for (int w = 0; w < words; w++) {
+                if (ob[w] != cur[w]) { ob[w] = cur[w]; changed = true; }
+            }
+            unsigned long long *ib = inb + (size_t)bi * words;
+            for (int w = 0; w < words; w++) ib[w] = cur[w]; /* 暂存 out, 下方重算 in */
+        }
+        if (!changed) break;
+    }
+    /* 重算每个块入口集 (从前驱 out 交集) → 确定替换 */
+    int *rep_for = malloc(sizeof(int) * (size_t)nc);
+    for (int k = 0; k < nc; k++) rep_for[k] = -1;
+    bool changed = false;
+    for (int bi = 0; bi < n; bi++) {
+        Block *b = (Block*)list_get(f->blocks, bi);
+        memset(cur, 0, sizeof(unsigned long long) * (size_t)words);
+        if (bi != entry && b && b->preds && list_len(b->preds) > 0) {
+            bool first = true;
+            for (Iter pit = list_iter(b->preds); !iter_end(pit);) {
+                Block *p = iter_next(&pit);
+                int pi = -1;
+                for (int k = 0; k < n; k++)
+                    if ((Block*)list_get(f->blocks, k) == p) { pi = k; break; }
+                if (pi < 0) continue;
+                if (first) {
+                    memcpy(cur, out + (size_t)pi * words, sizeof(unsigned long long) * (size_t)words);
+                    first = false;
+                } else {
+                    for (int w = 0; w < words; w++)
+                        cur[w] &= out[(size_t)pi * words + w];
+                }
+            }
+        }
+        if (!b || !b->instrs) continue;
+        for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
+            Instr *i = iter_next(&jt);
+            if (!i) continue;
+            if (i->op == IROP_STORE || i->op == IROP_CALL || i->op == IROP_ASM) {
+                memset(cur, 0, sizeof(unsigned long long) * (size_t)words);
+                continue;
+            }
+            if (i->op != IROP_LOAD) continue;
+            if (is_volatile_mem(i)) {
+                memset(cur, 0, sizeof(unsigned long long) * (size_t)words);
+                continue;
+            }
+            int lid = -1;
+            for (int k = 0; k < nc; k++) if (cands[k].ins == i) { lid = k; break; }
+            if (lid < 0) {
+                memset(cur, 0, sizeof(unsigned long long) * (size_t)words);
+                continue;
+            }
+            int rep = -1;
+            for (int k = 0; k < nc; k++) {
+                if (!(cur[k / 64] & (1ULL << (k % 64)))) continue;
+                if (lc_same_key(&cands[k], &cands[lid])) { rep = k; break; }
+            }
+            if (rep >= 0) rep_for[lid] = rep;
+            else cur[lid / 64] |= 1ULL << (lid % 64);
+        }
+    }
+    for (int k = 0; k < nc; k++) {
+        if (rep_for[k] < 0) continue;
+        Instr *i = cands[k].ins;
+        if (!i || i->op != IROP_LOAD) continue;
+        ValueName repv = cands[rep_for[k]].ins ? cands[rep_for[k]].ins->dest : 0;
+        if (repv <= 0) continue;
+        i->op = IROP_TRUNC;
+        list_clear(i->args);
+        ValueName *p = pass_alloc(sizeof *p); *p = repv;
+        list_push(i->args, p);
+        changed = true;
+        if (s) s->fold++;
+    }
+    free(rep_for); free(cur); free(inb); free(out); free(cands);
+    return changed;
+}
+
 /*---------- 死局部存储消除 ----------*/
 typedef struct { bool use_name; const char *name; ValueName base; bool used, escaped, is_local; } BaseInfo;
 
@@ -2854,6 +3465,98 @@ static bool pass_dead_local_store_elim(Func *f, Stats *s) {
 }
 
 /*---------- store 清理 ----------*/
+static Instr *last_non_nop_instr(Block *b);
+
+/*---------- phi 存储下沉: M: p=phi[armB0,armB1]; store ptr,p; rest ----------
+ * B0/B1 末指令 jmp M 且 p 仅被该 store 使用 → 把 store 复制下沉到两个前驱
+ * (jmp 前), 清掉 M 的 phi 与 store。让前驱块内直接可做 sbit/位存储模式
+ * (86_sbit_expr: P1_3 = P1_1 && !P1_2 等分支布尔结果写 sbit)。 */
+static bool pass_phi_store_sink(Func *f, Stats *s) {
+    if (!f || !f->blocks) return false;
+    rebuild_preds(f);
+    bool changed = false;
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *M = iter_next(&it);
+        if (!M || !M->phis || M->phis->len != 1 || !M->instrs) continue;
+        Instr *phi = (Instr*)list_get(M->phis, 0);
+        if (!phi || phi->op != IROP_PHI || !phi->args || !phi->labels) continue;
+        if (phi->args->len != 2 || phi->labels->len != 2) continue;
+        ValueName p = phi->dest;
+        if (p <= 0) continue;
+        if (count_uses(f, p) != 1) continue;
+        Instr *first = NULL;
+        for (Iter jt = list_iter(M->instrs); !iter_end(jt);) {
+            Instr *ii = iter_next(&jt);
+            if (!ii || ii->op == IROP_NOP || ii->op == IROP_PHI) continue;
+            first = ii; break;
+        }
+        if (!first || first->op != IROP_STORE || !first->args || first->args->len < 2) continue;
+        if (get_arg(first, 1) != p) continue;
+        int b_id[2] = {-1, -1};
+        if (sscanf((char*)list_get(phi->labels, 0), "block%d", &b_id[0]) != 1) continue;
+        if (sscanf((char*)list_get(phi->labels, 1), "block%d", &b_id[1]) != 1) continue;
+        Block *B[2];
+        B[0] = find_block_by_id(f, b_id[0]);
+        B[1] = find_block_by_id(f, b_id[1]);
+        if (!B[0] || !B[1] || B[0] == B[1] || B[0] == M || B[1] == M) continue;
+        bool ok = true;
+        Instr *tj[2] = {NULL, NULL};
+        for (int k = 0; k < 2; k++) {
+            tj[k] = last_non_nop_instr(B[k]);
+            if (!tj[k] || tj[k]->op != IROP_JMP || !tj[k]->labels || tj[k]->labels->len != 1) {
+                ok = false; break;
+            }
+            int tid = -1;
+            if (sscanf((char*)list_get(tj[k]->labels, 0), "block%d", &tid) != 1 || tid != (int)M->id) {
+                ok = false; break;
+            }
+        }
+        if (!ok) continue;
+        if (!M->preds || list_len(M->preds) != 2) continue;
+        Block *pr0 = (Block*)list_get(M->preds, 0);
+        Block *pr1 = (Block*)list_get(M->preds, 1);
+        if (!((pr0 == B[0] && pr1 == B[1]) || (pr0 == B[1] && pr1 == B[0]))) continue;
+        for (int k = 0; k < 2; k++) {
+            Instr *ns = pass_alloc(sizeof(Instr));
+            memset(ns, 0, sizeof(*ns));
+            ns->op = first->op;
+            ns->type = first->type;
+            ns->mem_type = first->mem_type;
+            ns->imm = first->imm;
+            ns->args = make_list();
+            ValueName *pa = pass_alloc(sizeof(ValueName));
+            *pa = get_arg(first, 0);
+            list_push(ns->args, pa);
+            ValueName *pb = pass_alloc(sizeof(ValueName));
+            *pb = get_arg(phi, k);
+            list_push(ns->args, pb);
+            if (first->labels) {
+                ns->labels = make_list();
+                for (Iter lt = list_iter(first->labels); !iter_end(lt);) {
+                    char *lbl = iter_next(&lt);
+                    if (lbl) list_push(ns->labels, lbl);
+                }
+            }
+            ListNode *pos = NULL;
+            for (ListNode *nd = B[k]->instrs ? B[k]->instrs->head : NULL; nd; nd = nd->next) {
+                if (nd->elem == tj[k]) { pos = nd; break; }
+            }
+            if (!pos) { ok = false; break; }
+            list_insert_before(B[k]->instrs, pos, ns);
+        }
+        if (!ok) continue;
+        first->op = IROP_NOP;
+        list_clear(first->args);
+        phi->op = IROP_NOP;
+        list_clear(phi->args);
+        list_clear_shallow(M->phis);
+        M->phis = make_list();
+        changed = true;
+        if (s) s->fold++;
+    }
+    return changed;
+}
+
 static bool pass_store_cleanup(Func *f, Stats *s) {
     bool changed = false;
     for (Iter it = list_iter(f->blocks); !iter_end(it);) {
@@ -2944,6 +3647,12 @@ static bool pass_offset_imm_inline(Func *f, Stats *s) {
             list_push(i->labels, tag);
             char *imm = pass_alloc(32); snprintf(imm, 32, "%ld", (long)def->imm.ival);
             list_push(i->labels, imm);
+            /* imm 标签已携带常量索引值; 清 args[1] 解除对 CONST 的伪使用,
+             * 让常量定义在使用后可被寄存器死值回收 (20b 等大量下标/值常数) */
+            if (i->args && list_len(i->args) >= 2) {
+                ValueName *ip = (ValueName*)list_get(i->args, 1);
+                if (ip) *ip = 0;
+            }
 
             changed = true;
             if (s) s->fold++;
@@ -3878,6 +4587,65 @@ static bool pass_bool_return_simplify(Func *f, Stats *s) {
     return changed;
 }
 
+/*---------- 删除无指令无引用空块 ----------
+ * 若干优化/跳转消除pass 后残留 NOP-only 块, 无任何跳转引用; 删除后可让
+ * 前驱/后继块在列表中相邻, 触发 keep_regs_entry/fallthrough 优化。 */
+static bool pass_remove_empty_blocks(Func *f, Stats *s) {
+    if (!f || !f->blocks) return false;
+    bool changed = false;
+    bool again = true;
+    while (again) {
+        again = false;
+        for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+            Block *b = iter_next(&it);
+            if (!b || b == f->entry) continue;
+            if (b->phis && b->phis->len > 0) continue;
+            bool eff = false;
+            if (b->instrs) {
+                for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
+                    Instr *i = iter_next(&jt);
+                    if (i && i->op != IROP_NOP) { eff = true; break; }
+                }
+            }
+            if (eff) continue;
+            /* 被任何终止指令引用则保留 */
+            bool ref = false;
+            char pat[32]; snprintf(pat, sizeof(pat), "block%d", (int)b->id);
+            for (Iter b2 = list_iter(f->blocks); !iter_end(b2) && !ref;) {
+                Block *ob = iter_next(&b2);
+                if (!ob || !ob->instrs) continue;
+                for (Iter jt = list_iter(ob->instrs); !iter_end(jt);) {
+                    Instr *i = iter_next(&jt);
+                    if (!i || !i->labels) continue;
+                    for (Iter lt = list_iter(i->labels); !iter_end(lt);) {
+                        char *l = iter_next(&lt);
+                        if (l && strcmp(l, pat) == 0) { ref = true; break; }
+                    }
+                    if (ref) break;
+                }
+            }
+            if (ref) continue;
+            /* 从块列表摘除 (释放节点) */
+            if (b->instrs) { /* 释放 NOP 节点元素 (Instr* 由 arena pass_alloc) */ }
+            ListNode *nd = f->blocks->head;
+            bool removed = false;
+            while (nd) {
+                if (nd->elem == b) {
+                    if (nd->prev) nd->prev->next = nd->next; else f->blocks->head = nd->next;
+                    if (nd->next) nd->next->prev = nd->prev; else f->blocks->tail = nd->prev;
+                    f->blocks->len--;
+                    free(nd);
+                    removed = true;
+                    break;
+                }
+                nd = nd->next;
+            }
+            if (removed) { changed = true; if (s) s->rm++; again = true; break; }
+        }
+    }
+    return changed;
+}
+
 /*---------- 基本块合并 ----------*/
 static bool pass_block_merge(Func *f, Stats *s) {
     bool changed = false;
@@ -3954,6 +4722,90 @@ static bool pass_block_merge(Func *f, Stats *s) {
     }
 
     rebuild_preds(f);
+    return changed;
+}
+
+/*---------- OFFSET 常量折叠: offset(offset(addr,const),const) → 单一常量偏移 ----------
+ * 数组结构体字段初始化/访问常见 offset(addr, const i, size1) + offset(..., const f, size2)。
+ * 合并为 offset(root_addr, const total_bytes, #1) (isel 再绝对折叠为 sym+off),
+ * 零偏移 offset(base, const 0, #s) 直接替换为 base。 */
+static bool offset_imm_of(Instr *i, long *idx) {
+    if (!i || i->op != IROP_OFFSET || !i->labels || list_len(i->labels) < 2) return false;
+    const char *tag = (const char*)list_get(i->labels, 0);
+    const char *ims = (const char*)list_get(i->labels, 1);
+    if (!tag || strcmp(tag, "imm") != 0 || !ims) return false;
+    if (idx) *idx = strtol(ims, NULL, 10);
+    return true;
+}
+
+static bool pass_offset_fold(Func *f, Stats *s) {
+    bool changed = false;
+    if (!f || !f->blocks) return false;
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *b = iter_next(&it);
+        if (!b || !b->instrs) continue;
+        for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
+            Instr *i = iter_next(&jt);
+            long c = 0;
+            if (!offset_imm_of(i, &c)) continue;
+            long esz = i->imm.ival > 0 ? i->imm.ival : 1;
+            ValueName base = get_arg(i, 0);
+            if (base <= 0) continue;
+            if (c == 0) {
+                /* offset(base, 0, size) == base; 但 base 是 ADDR 时保留 OFFSET,
+                 * 否则 isel LOAD 会把 ADDR 当数组衰减 (而非访问元素0) */
+                Instr *bd0 = find_def_instr(f, base);
+                if (!bd0 || bd0->op != IROP_ADDR) {
+                    replace_all_uses(f, i->dest, base, &changed);
+                    i->op = IROP_NOP;
+                    ++s->fold;
+                    continue;
+                }
+            }
+            long total = c * esz;
+            ValueName root = base;
+            bool folded = false;
+            for (int depth = 0; depth < 8; depth++) {
+                Instr *bd = find_def_instr(f, root);
+                long c0 = 0;
+                if (!bd || bd->op != IROP_OFFSET || !offset_imm_of(bd, &c0)) break;
+                long bsz = bd->imm.ival > 0 ? bd->imm.ival : 1;
+                total += c0 * bsz;
+                root = get_arg(bd, 0);
+                folded = true;
+                if (root <= 0) break;
+            }
+            if (folded && root > 0) {
+                /* 重写为 offset(root, const total, #1) */
+                ValueName *ap = (ValueName*)list_get(i->args, 0);
+                if (ap) *ap = root;
+                /* index 参数置 0: 避免 pass_offset_imm_inline 下轮用旧 const 索引
+                 * 覆盖本 pass 合并出的 imm 标签 (isel 对 imm 标签不读 args[1]) */
+                ValueName *ip = (ValueName*)list_get(i->args, 1);
+                if (ip) *ip = 0;
+                i->imm.ival = 1;
+                list_clear(i->labels);
+                char *tag = pass_alloc(4); strcpy(tag, "imm");
+                list_push(i->labels, tag);
+                char *ims = pass_alloc(32); snprintf(ims, 32, "%ld", total);
+                list_push(i->labels, ims);
+                changed = true;
+                ++s->fold;
+            }
+        }
+    }
+    /* 折叠后变为无用的 OFFSET (纯地址计算) 清为 NOP */
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *b = iter_next(&it);
+        if (!b || !b->instrs) continue;
+        for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
+            Instr *i = iter_next(&jt);
+            if (i && i->op == IROP_OFFSET && i->dest > 0 && count_uses(f, i->dest) == 0) {
+                i->op = IROP_NOP;
+                changed = true;
+            }
+        }
+    }
     return changed;
 }
 
@@ -4193,6 +5045,10 @@ static bool pass_entry_jmp_inline(Func *f, Stats *s) {
     list_clear_shallow(t->instrs);
     t->instrs = make_list();
     t->preds = make_list();
+    /* t 的后继块 phi 的 arm 标签引用 t 为前驱; t 现在并入入口块 b,
+     * 必须把 phi arm 标签 t->id 改成 b->id (否则 pass_phi 把该 arm 当死边剪掉,
+     * 循环 phi 变单 arm 并被替换成回边值 → SSA 错乱) */
+    replace_label_all(f, (int)t->id, (int)b->id);
     s->rm++;
     return true;
 }
@@ -4447,6 +5303,397 @@ static bool pass_loop_invariant_accum(Func *f, Stats *s) {
 }
 
 /*---------- 单块函数规范化 ----------*/
+/*---------- 循环旋转 + 常量初值入口折叠 ----------
+ * 形态 (标准 while/for 循环, 单块循环体):
+ *   P: ... ; (edge to H)
+ *   H: phis [init,P],[next,B]; cond = cmp(...); br cond, B, E
+ *   B: body; (定义 next) ; jmp H
+ * 变换 (当用 P 侧初值可编译期求出 cond 为真 → 入口检查消除):
+ *   P -> B (新 header, 接管 H 的 phis 与 loop body)
+ *   B: phis [init,P],[next,B]; body; cond'=cmp(用 next 值); br cond', B, E
+ * 省掉回边 SJMP + 头部入口条件检查, 且循环变量/累加器在同一块内连续。
+ * 只处理单块循环体、H 仅含纯条件计算链、初值条件常量可判定为真的情况。 */
+typedef struct LoopEvalCtx {
+    Func *f;
+    ValueName pdest[64];
+    ValueName pinit[64];
+    int np;
+    int depth;
+} LoopEvalCtx;
+
+static bool loop_eval_instr(LoopEvalCtx *c, Instr *i, int64_t *out);
+
+static bool loop_eval_val(LoopEvalCtx *c, ValueName v, int64_t *out) {
+    if (!c || v <= 0 || !out || c->depth > 16) return false;
+    for (int k = 0; k < c->np; k++) {
+        if (c->pdest[k] == v) {
+            c->depth++;
+            bool ok = loop_eval_val(c, c->pinit[k], out);
+            c->depth--;
+            return ok;
+        }
+    }
+    Instr *def = find_def_instr(c->f, v);
+    if (!def) return false;
+    c->depth++;
+    bool ok = loop_eval_instr(c, def, out);
+    c->depth--;
+    return ok;
+}
+
+static bool loop_eval_instr(LoopEvalCtx *c, Instr *i, int64_t *out) {
+    if (!c || !i || !out) return false;
+    switch (i->op) {
+    case IROP_CONST:
+        *out = i->imm.ival; return true;
+    case IROP_TRUNC:
+    case IROP_ZEXT:
+    case IROP_SEXT: {
+        int64_t a = 0;
+        if (!loop_eval_val(c, get_arg(i, 0), &a)) return false;
+        int sz = (i->type && i->type->size > 0) ? i->type->size : 2;
+        if (i->op == IROP_TRUNC) {
+            if (sz <= 1) *out = a & 0xFF;
+            else if (sz == 2) *out = a & 0xFFFF;
+            else *out = (int64_t)(uint32_t)a;
+        } else if (i->op == IROP_ZEXT) {
+            *out = a & 0xFFFF;
+        } else {
+            if (a < 0 || a > 0x7FFF) return false;
+            *out = a;
+        }
+        return true;
+    }
+    case IROP_LNOT: {
+        int64_t a = 0;
+        if (!loop_eval_val(c, get_arg(i, 0), &a)) return false;
+        *out = (a == 0) ? 1 : 0;
+        return true;
+    }
+    case IROP_EQ: case IROP_NE: case IROP_LT: case IROP_GT: case IROP_LE: case IROP_GE: {
+        int64_t a = 0, b = 0;
+        if (!loop_eval_val(c, get_arg(i, 0), &a)) return false;
+        if (i->labels && list_len(i->labels) > 0
+            && strcmp((const char*)list_get(i->labels, 0), "imm") == 0) {
+            b = i->imm.ival;
+        } else {
+            if (!loop_eval_val(c, get_arg(i, 1), &b)) return false;
+        }
+        /* 有符号/无符号比较仅在操作数均为非负 31 位内时一致 → 保守限制 */
+        if (i->op != IROP_EQ && i->op != IROP_NE) {
+            if (a < 0 || b < 0 || a > 0x7FFFFFFF || b > 0x7FFFFFFF) return false;
+        }
+        switch (i->op) {
+        case IROP_EQ: *out = (a == b); break;
+        case IROP_NE: *out = (a != b); break;
+        case IROP_LT: *out = (a < b); break;
+        case IROP_GT: *out = (a > b); break;
+        case IROP_LE: *out = (a <= b); break;
+        case IROP_GE: *out = (a >= b); break;
+        default: break;
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool loop_phi_arm(Instr *phi, int block_id, ValueName *out) {
+    if (!phi || phi->op != IROP_PHI || !phi->args || !phi->labels) return false;
+    char want[32]; snprintf(want, sizeof(want), "block%d", block_id);
+    for (int k = 0; k < (int)list_len(phi->labels) && k < (int)list_len(phi->args); k++) {
+        const char *l = (const char*)list_get(phi->labels, k);
+        if (l && strcmp(l, want) == 0) {
+            if (out) *out = *(ValueName*)list_get(phi->args, k);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool loop_block_in_list(Block **arr, int n, Block *b) {
+    for (int i = 0; i < n; i++) if (arr[i] == b) return true;
+    return false;
+}
+
+static int loop_val_width(Func *f, ValueName v) {
+    if (v <= 0) return 0;
+    Instr *d = find_def_instr(f, v);
+    if (!d) return 0;
+    if (!d->type) return 2;
+    int sz = d->type->size;
+    return sz <= 1 ? 1 : (sz >= 4 ? 4 : 2);
+}
+
+static bool pass_loop_rotate(Func *f, Stats *s) {
+    if (!f || !f->blocks || f->blocks->len < 3) return false;
+    rebuild_preds(f);
+    bool changed = false;
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *H = iter_next(&it);
+        if (!H || !H->phis || H->phis->len == 0) continue;
+        if (!H->instrs || H->instrs->len == 0) continue;
+        Instr *br = block_last_effective_instr(H);
+        if (!br || br->op != IROP_BR || !br->labels || br->labels->len < 2
+            || !br->args || br->args->len < 1) continue;
+        int tid = -1, eid = -1;
+        const char *TL = (const char*)list_get(br->labels, 0);
+        const char *EL = (const char*)list_get(br->labels, 1);
+        if (!TL || !EL || sscanf(TL, "block%d", &tid) != 1 || sscanf(EL, "block%d", &eid) != 1) continue;
+        Block *T = find_block_by_id(f, tid);
+        Block *E = find_block_by_id(f, eid);
+        if (!T || !E || T == H || T == E) continue;
+        /* 出口 E 只由 H 到达 (旋转后 E 直接由 latch 到达; 循环外对 phi 的使用
+         * 需替换为 latch 侧 next 值) */
+        if (!E->preds || E->preds->len != 1) continue;
+        if ((Block*)list_get(E->preds, 0) != H) continue;
+        /* H 恰好两前驱: P (循环外) 与 L (唯一 latch: jmp H 的块) */
+        if (!H->preds || H->preds->len != 2) continue;
+        /* 收集循环体块 (从 T 可达, 不经 H/E): 单入口、无早退 (body 边只到 body 或 H),
+         * 仅 latch 以 jmp H 构成唯一回边 */
+        Block *body[256]; int nbdy = 0;
+        {
+            Block *stack[256]; int sp = 0;
+            stack[sp++] = T;
+            bool ok = true;
+            while (sp > 0 && ok) {
+                Block *b = stack[--sp];
+                if (!b || b == H || b == E) { ok = false; break; }
+                if (loop_block_in_list(body, nbdy, b)) continue;
+                if (nbdy >= 256) { ok = false; break; }
+                body[nbdy++] = b;
+                Instr *tm = block_last_effective_instr(b);
+                if (!tm || (tm->op != IROP_JMP && tm->op != IROP_BR)
+                    || !tm->labels || list_len(tm->labels) == 0) { ok = false; break; }
+                for (int li = 0; li < (int)list_len(tm->labels); li++) {
+                    const char *l = (const char*)list_get(tm->labels, li);
+                    int sid = -1;
+                    if (!l || sscanf(l, "block%d", &sid) != 1) { ok = false; break; }
+                    Block *sb = find_block_by_id(f, sid);
+                    if (!sb) { ok = false; break; }
+                    if (sb == E) { ok = false; break; }       /* 早退/跳出: 不做 */
+                    if (sb == H) {
+                        if (tm->op != IROP_JMP) { ok = false; break; } /* 回边必须 jmp H */
+                        continue;
+                    }
+                    if (!loop_block_in_list(body, nbdy, sb)) {
+                        if (sp >= 256) { ok = false; break; }
+                        stack[sp++] = sb;
+                    }
+                }
+            }
+            if (!ok || nbdy == 0) continue;
+        }
+        Block *L = NULL, *P = NULL;
+        for (int k = 0; k < 2; k++) {
+            Block *pb = (Block*)list_get(H->preds, k);
+            if (!pb) continue;
+            if (loop_block_in_list(body, nbdy, pb)) {
+                if (L) { L = NULL; break; }
+                L = pb;
+            } else {
+                if (P) { P = NULL; break; }
+                P = pb;
+            }
+        }
+        if (!L || !P || L == H || P == H || P == L) continue;
+        if (P == E || L == E) continue;
+        {
+            Instr *ltm = block_last_effective_instr(L);
+            int lid = -1;
+            if (!ltm || ltm->op != IROP_JMP || !ltm->labels || ltm->labels->len < 1
+                || sscanf((const char*)list_get(ltm->labels, 0), "block%d", &lid) != 1
+                || lid != (int)H->id) continue;
+            /* 每个 body 块 preds 只能来自 body 或 H (无外部入口复用) */
+            bool ok = true;
+            for (int bi = 0; bi < nbdy && ok; bi++) {
+                Block *b = body[bi];
+                if (!b->preds) { ok = false; break; }
+                for (Iter pit = list_iter(b->preds); !iter_end(pit);) {
+                    Block *pb = iter_next(&pit);
+                    if (pb == H) continue;
+                    if (!loop_block_in_list(body, nbdy, pb)) { ok = false; break; }
+                }
+            }
+            if (!ok) continue;
+        }
+        /* T 作为新 header: 不能已有 phis (原 pred 仅 H) */
+        if (T->phis && T->phis->len > 0) continue;
+        /* 所有 H phi 恰好 2 臂 [P, L] */
+        bool phis_ok = true;
+        int nph = (int)H->phis->len;
+        if (nph > 64) continue;
+        for (Iter pit = list_iter(H->phis); !iter_end(pit);) {
+            Instr *ph = iter_next(&pit);
+            if (!ph || ph->op != IROP_PHI || !ph->args || !ph->labels
+                || ph->args->len != 2 || ph->labels->len != 2) { phis_ok = false; break; }
+            ValueName initv = 0, nextv = 0;
+            if (!loop_phi_arm(ph, (int)P->id, &initv) || !loop_phi_arm(ph, (int)L->id, &nextv)) {
+                phis_ok = false; break;
+            }
+            /* 臂值宽度必须与 phi 一致 (否则旋转后循环外直接用 next 值会丢宽度) */
+            int pw = (ph->type && ph->type->size > 0) ? ph->type->size : 2;
+            pw = pw <= 1 ? 1 : (pw >= 4 ? 4 : 2);
+            int iw = loop_val_width(f, initv), nw = loop_val_width(f, nextv);
+            if ((iw && iw != pw) || (nw && nw != pw)) { phis_ok = false; break; }
+        }
+        if (!phis_ok) continue;
+        /* H 的非 phi 非 br 指令作为纯条件计算链 */
+        Instr *chain[32];
+        int nch = 0;
+        bool h_ok = true;
+        for (Iter hit = list_iter(H->instrs); !iter_end(hit);) {
+            Instr *hi = iter_next(&hit);
+            if (!hi || hi->op == IROP_NOP || hi->op == IROP_PHI || hi == br) continue;
+            switch (hi->op) {
+            case IROP_CONST: case IROP_EQ: case IROP_NE: case IROP_LT:
+            case IROP_GT: case IROP_LE: case IROP_GE: case IROP_LNOT:
+            case IROP_TRUNC: case IROP_ZEXT: case IROP_SEXT:
+                break;
+            default: h_ok = false; break;
+            }
+            if (!h_ok || nch >= 32) { h_ok = false; break; }
+            chain[nch++] = hi;
+        }
+        if (!h_ok || nch == 0) continue;
+        ValueName condv = get_arg(br, 0);
+        bool cond_in_chain = false;
+        for (int k = 0; k < nch; k++) {
+            if (chain[k]->dest == condv) cond_in_chain = true;
+            ValueName dv = chain[k]->dest;
+            if (dv <= 0) continue;
+            for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+                Block *bb = iter_next(&bit);
+                if (!bb || bb == H) continue;
+                List *lists[2] = { bb->phis, bb->instrs };
+                for (int li = 0; li < 2; li++) {
+                    if (!lists[li]) continue;
+                    for (Iter jt = list_iter(lists[li]); !iter_end(jt);) {
+                        Instr *ii = iter_next(&jt);
+                        if (!ii || !ii->args) continue;
+                        for (int k2 = 0; k2 < ii->args->len; k2++)
+                            if (*(ValueName*)list_get(ii->args, k2) == dv) h_ok = false;
+                    }
+                }
+            }
+        }
+        if (!h_ok || !cond_in_chain) continue;
+        /* 求值初值条件 (P 侧 phi 初值); 仅当真值常量时旋转 (入口检查消除) */
+        LoopEvalCtx ec;
+        memset(&ec, 0, sizeof(ec));
+        ec.f = f; ec.np = 0;
+        for (Iter pit = list_iter(H->phis); !iter_end(pit);) {
+            Instr *ph = iter_next(&pit);
+            ValueName initv = 0;
+            loop_phi_arm(ph, (int)P->id, &initv);
+            ec.pdest[ec.np] = ph->dest;
+            ec.pinit[ec.np] = initv;
+            ec.np++;
+        }
+        int64_t condval = 0;
+        if (!loop_eval_val(&ec, condv, &condval)) continue;
+        if (condval == 0) continue;
+        /* ---- 执行旋转 ---- */
+        Instr *lterm = block_last_effective_instr(L);
+        if (!lterm || lterm->op != IROP_JMP) continue;
+        /* 1) phi 迁到 T (同时保留 instrs 中的 phi 指针副本) */
+        if (!T->phis) T->phis = make_list();
+        List *nt = make_list();
+        for (Iter pit = list_iter(H->phis); !iter_end(pit);) {
+            Instr *ph = iter_next(&pit);
+            list_push(T->phis, ph);
+            list_push(nt, ph);
+        }
+        for (Iter bit = list_iter(T->instrs); !iter_end(bit);) {
+            Instr *bi = iter_next(&bit);
+            list_push(nt, bi);
+        }
+        /* 2) 条件链改写 (H phi → L 侧 next), 移到 latch L 末尾; 追加 BR */
+        for (int k = 0; k < nch; k++) {
+            Instr *ci = chain[k];
+            if (ci->args) {
+                for (int ai = 0; ai < ci->args->len; ai++) {
+                    ValueName *ap = (ValueName*)list_get(ci->args, ai);
+                    if (!ap || *ap <= 0) continue;
+                    for (Iter pit = list_iter(H->phis); !iter_end(pit);) {
+                        Instr *ph = iter_next(&pit);
+                        if (ph->dest != *ap) continue;
+                        ValueName nextv = 0;
+                        loop_phi_arm(ph, (int)L->id, &nextv);
+                        *ap = nextv;
+                        break;
+                    }
+                }
+            }
+        }
+        if (L == T) {
+            /* 单块循环体: T instrs 去 jmp H, 接条件链 + BR */
+            List *nl = make_list();
+            for (Iter bit = list_iter(T->instrs); !iter_end(bit);) {
+                Instr *bi = iter_next(&bit);
+                if (bi == lterm) continue;
+                list_push(nl, bi);
+            }
+            for (int k = 0; k < nch; k++) list_push(nl, chain[k]);
+            list_push(nl, br);
+            list_clear_shallow(T->instrs);
+            T->instrs = nl;
+            list_clear_shallow(H->instrs);
+            H->instrs = make_list();
+        } else {
+            /* 多块循环体: T 接管 phi; L 去 jmp H, 接条件链 + BR */
+            List *nl = make_list();
+            for (Iter bit = list_iter(L->instrs); !iter_end(bit);) {
+                Instr *bi = iter_next(&bit);
+                if (bi == lterm) continue;
+                list_push(nl, bi);
+            }
+            for (int k = 0; k < nch; k++) list_push(nl, chain[k]);
+            list_push(nl, br);
+            /* 保留 L phis 指针副本? L 的 phis 若有则保留于 instrs 头部 */
+            list_clear_shallow(L->instrs);
+            L->instrs = nl;
+            /* T 接管 H 的 instrs 链? T instrs 保持原样 (phi已加头部) */
+            list_clear_shallow(T->instrs);
+            T->instrs = nt;
+            for (Iter pit = list_iter(H->phis); !iter_end(pit);) iter_next(&pit);
+            list_clear_shallow(H->instrs);
+            H->instrs = make_list();
+        }
+        /* 3) 循环外 (E 及后续) 对 H phi dest 的使用 → L 侧 next 值 */
+        for (Iter pit = list_iter(H->phis); !iter_end(pit);) {
+            Instr *ph = iter_next(&pit);
+            ValueName nextv = 0;
+            if (!loop_phi_arm(ph, (int)L->id, &nextv) || nextv <= 0) continue;
+            for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+                Block *bb = iter_next(&bit);
+                if (!bb || bb == H || loop_block_in_list(body, nbdy, bb)) continue;
+                List *lists[2] = { bb->phis, bb->instrs };
+                for (int li = 0; li < 2; li++) {
+                    if (!lists[li]) continue;
+                    for (Iter jt = list_iter(lists[li]); !iter_end(jt);) {
+                        Instr *ii = iter_next(&jt);
+                        if (!ii || !ii->args) continue;
+                        for (int k2 = 0; k2 < ii->args->len; k2++) {
+                            ValueName *ap = (ValueName*)list_get(ii->args, k2);
+                            if (ap && *ap == ph->dest) { *ap = nextv; }
+                        }
+                    }
+                }
+            }
+        }
+        /* 4) 清空 H phis; 所有指向 H 的边/phi arm 改指 T */
+        list_clear_shallow(H->phis);
+        H->phis = make_list();
+        replace_label_all(f, (int)H->id, (int)T->id);
+        if (s) s->fold++;
+        changed = true;
+    }
+    if (changed) rebuild_preds(f);
+    return changed;
+}
+
 static bool pass_single_block_normalize(Func *f) {
     if (!f || !f->blocks || f->blocks->len == 0) return false;
 
@@ -4863,7 +6110,9 @@ static bool pass_bool_phi_branch_fold(Func *f, Stats *s) {
         if (t2 < 0 || f2 < 0 || t2 == f2) continue;
         if (t2 == (int)M->id || f2 == (int)M->id) continue;
         if (t2 == z_id || f2 == z_id || t2 == v_id || f2 == v_id) continue;
-        if (t2 == (int)P->id || f2 == (int)P->id) continue;
+        /* 允许目标回指 P (循环回边) — 但 P 有 phi 时改边需同步 phi 臂, 保守跳过 */
+        if ((t2 == (int)P->id || f2 == (int)P->id)
+            && P->phis && P->phis->len > 0) continue;
 
         /* 1) P 指向 const 臂的一臂改指 (const==0 → F2; const==1 → T2) */
         char f2b[32]; snprintf(f2b, sizeof(f2b), "block%d", f2);
@@ -4927,19 +6176,17 @@ static bool pass_phi_ret_fold(Func *f, Stats *s) {
             if (!tj[k] || tj[k]->op != IROP_JMP || !tj[k]->labels || tj[k]->labels->len < 1) { ok = false; break; }
             int tid = -1;
             if (sscanf((char*)list_get(tj[k]->labels, 0), "block%d", &tid) != 1 || tid != (int)M->id) { ok = false; break; }
-            if (!B[k]->preds || B[k]->preds->len != 1) { ok = false; break; }
             int64_t cv = 0;
             if (!get_const_value(f, get_arg(phi, k), &cv)) { ok = false; break; }
         }
         if (!ok) continue;
-        if ((Block*)list_get(B[0]->preds, 0) != (Block*)list_get(B[1]->preds, 0)) continue;
-        Block *P = (Block*)list_get(B[0]->preds, 0);
-        Instr *pt = last_non_nop_instr(P);
-        if (!pt || pt->op != IROP_BR || !pt->labels || pt->labels->len < 2) continue;
-        int pt0 = -1, pt1 = -1;
-        if (sscanf((char*)list_get(pt->labels, 0), "block%d", &pt0) != 1) continue;
-        if (sscanf((char*)list_get(pt->labels, 1), "block%d", &pt1) != 1) continue;
-        if (!((pt0 == b_id[0] && pt1 == b_id[1]) || (pt0 == b_id[1] && pt1 == b_id[0]))) continue;
+        /* 两个 phi 臂块允许有多个前驱 (如 early-return 共享出口块);
+         * 只需 M 的前驱恰好是这两个块, 各自 jmp M 改成 ret 自身常量即等价。 */
+        if (M->preds && list_len(M->preds) == 2) {
+            Block *p0 = (Block*)list_get(M->preds, 0);
+            Block *p1 = (Block*)list_get(M->preds, 1);
+            if (!((p0 == B[0] && p1 == B[1]) || (p0 == B[1] && p1 == B[0]))) continue;
+        } else continue;
         for (int k = 0; k < 2; k++) {
             ValueName *pa = pass_alloc(sizeof(ValueName));
             *pa = get_arg(phi, k);
@@ -5026,6 +6273,57 @@ static void ssa_infer_phi_types(Func *f) {
     }
 }
 
+/*---------- 块布局: DFS 前序 (优先让分支目标紧邻实现 fallthrough) ---------- */
+static void layout_dfs(Block **blks, int n, bool *vis, List *out, int bi) {
+    if (bi < 0 || bi >= n || vis[bi]) return;
+    vis[bi] = true;
+    list_push(out, blks[bi]);
+    Block *b = blks[bi];
+    if (!b || !b->instrs) return;
+    Instr *term = NULL;
+    for (int k = (int)list_len(b->instrs) - 1; k >= 0; k--) {
+        Instr *ii = (Instr*)list_get(b->instrs, k);
+        if (!ii || ii->op == IROP_NOP || ii->op == IROP_PHI) continue;
+        term = ii; break;
+    }
+    if (!term || !term->labels) return;
+    for (int k = 0; k < (int)list_len(term->labels); k++) {
+        const char *l = (const char*)list_get(term->labels, k);
+        int tid = -1;
+        if (!l || sscanf(l, "block%d", &tid) != 1) continue;
+        for (int j = 0; j < n; j++) {
+            if (blks[j] && (int)blks[j]->id == tid) {
+                layout_dfs(blks, n, vis, out, j);
+                break;
+            }
+        }
+    }
+}
+
+static bool pass_block_layout(Func *f) {
+    if (!f || !f->blocks) return false;
+    int n = (int)list_len(f->blocks);
+    if (n < 2) return false;
+    Block **blks = malloc(sizeof(Block*) * (size_t)n);
+    for (int i = 0; i < n; i++) blks[i] = (Block*)list_get(f->blocks, i);
+    int entry = 0;
+    for (int i = 0; i < n; i++) if (blks[i] == f->entry) { entry = i; break; }
+    bool *vis = calloc((size_t)n, sizeof(bool));
+    List *out = make_list();
+    layout_dfs(blks, n, vis, out, entry);
+    for (int i = 0; i < n; i++) if (!vis[i]) layout_dfs(blks, n, vis, out, i);
+    bool same = true;
+    for (int i = 0; i < n; i++)
+        if ((Block*)list_get(out, i) != blks[i]) { same = false; break; }
+    if (!same) {
+        list_clear_shallow(f->blocks);
+        for (Iter it = list_iter(out); !iter_end(it);) list_push(f->blocks, iter_next(&it));
+    }
+    list_clear_shallow(out); free(out);
+    free(blks); free(vis);
+    return !same;
+}
+
 void ssa_optimize_func(Func *f, int level) {
     if (!f) return;
     ssa_infer_phi_types(f);
@@ -5037,17 +6335,21 @@ void ssa_optimize_func(Func *f, int level) {
 #define RUN_PASS(_p) do { if (!pass_skipped(#_p)) { if (_p(f, &st)) { changed = true; rebuild_preds(f); } dump_pass_ssa(f, #_p); ssa_check_func(f, #_p); } } while (0)
         changed = false;
         RUN_PASS(pass_const_fold);
+        RUN_PASS(pass_lnot_cmp_invert);
         RUN_PASS(pass_simplify_redundant_ne);
         RUN_PASS(pass_store_load_forwarding);
         RUN_PASS(pass_load_load_forwarding);
+        RUN_PASS(pass_load_cse_cross);
         RUN_PASS(pass_addr_deref_fold);
         RUN_PASS(pass_offset_imm_inline);
+        RUN_PASS(pass_offset_fold);
         RUN_PASS(pass_dead_local_store_elim);
         RUN_PASS(pass_global_load);
         RUN_PASS(pass_copy_prop);
         RUN_PASS(pass_narrow_arith);
         RUN_PASS(pass_remove_redundant_trunc);
         RUN_PASS(pass_cse_ext);
+        RUN_PASS(pass_sink_addr);
         RUN_PASS(pass_inline_func_call);
         RUN_PASS(pass_addr_merge);
         RUN_PASS(pass_local_opts);
@@ -5067,6 +6369,7 @@ void ssa_optimize_func(Func *f, int level) {
         RUN_PASS(pass_const_merge);
         RUN_PASS(pass_select_to_phi);
         RUN_PASS(pass_phi);
+        RUN_PASS(pass_phi_store_sink);
         RUN_PASS(pass_inline_consts_into_instrs);
         RUN_PASS(pass_remove_unused_consts);
         RUN_PASS(pass_phi_cleanup);
@@ -5074,7 +6377,9 @@ void ssa_optimize_func(Func *f, int level) {
         RUN_PASS(pass_binop_const_inline);
         RUN_PASS(pass_ret_const_inline);
         RUN_PASS(pass_const_store_prune);
+        RUN_PASS(pass_loop_rotate);
         RUN_PASS(pass_block_merge);
+        RUN_PASS(pass_remove_empty_blocks);
         RUN_PASS(pass_dce);
 #undef RUN_PASS
     } while (changed && ++it < 20);
@@ -5084,6 +6389,8 @@ void ssa_optimize_func(Func *f, int level) {
     pass_single_block_normalize(f);
     /* zext(比较/逻辑) 折叠放最后: 避免与后续 CFG/phi 折叠 pass 交互 */
     if (pass_zext_bool_fold(f, &st)) rebuild_preds(f);
+    /* 最终块布局: 分支目标优先 fallthrough (省 SJMP) */
+    pass_block_layout(f);
     /* final state: no debug dump */
 }
 

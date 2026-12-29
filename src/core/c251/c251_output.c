@@ -74,8 +74,23 @@ int c251_write_hex(FILE *fp, const ObjFile *obj) {
         Section *sec = iter_next(&sit);
         if (!sec || sec->kind != SEC_CODE || sec->bytes_len <= 0) continue;
         int off = 0;
+        bool fill_gaps = getenv("C251_HEX_FILL_GAPS") != NULL;
         while (off < sec->bytes_len) {
+            int skip_to = -1;
+            if (!fill_gaps && sec->n_holes > 0 && sec->hole_off) {
+                for (int h = 0; h < sec->n_holes; h++) {
+                    int ho = sec->hole_off[h], hl = sec->hole_len[h];
+                    if (off >= ho && off < ho + hl) { skip_to = ho + hl; break; }
+                }
+            }
+            if (skip_to > off) { off = skip_to; continue; }
             int n = sec->bytes_len - off; if (n > 16) n = 16;
+            if (!fill_gaps && sec->n_holes > 0 && sec->hole_off) {
+                for (int h = 0; h < sec->n_holes; h++) {
+                    int ho = sec->hole_off[h];
+                    if (ho > off && ho < off + n) n = ho - off;
+                }
+            }
             hex_emit_line(fp, addr + off, sec->bytes + off, n);
             off += n;
         }
@@ -86,12 +101,40 @@ int c251_write_hex(FILE *fp, const ObjFile *obj) {
         Section *sec = iter_next(&sit);
         if (!sec || sec->kind != SEC_EDATA || sec->bytes_len <= 0) continue;
         fprintf(fp, ":020000040000FA\n");  /* type-04, base=0x0000 → 后续数据路由 IRAM; cksum = 0x100-(02+00+00+04+00+00)=0xFA */
-        /* 变量从 C251_EDATA_BASE 起布局（EDATA 首 0x80 为寄存器预留区，reset 默认零，不输出） */
+        /* 变量从 C251_EDATA_BASE 起布局（EDATA 首 0x80 为寄存器预留区，reset 默认零，
+         * 不输出）；但普通 bit 全局变量初值存于 IRAM 位区 0x20-0x2F，非零时输出 */
+        {
+            int lim = sec->bytes_len < C251_EDATA_BASE ? sec->bytes_len : C251_EDATA_BASE;
+            int nz_lo = -1, nz_hi = -1;
+            for (int i = 0; i < lim; i++) {
+                if (sec->bytes[i]) { if (nz_lo < 0) nz_lo = i; nz_hi = i + 1; }
+            }
+            while (nz_lo >= 0 && nz_lo < nz_hi) {
+                int n = nz_hi - nz_lo; if (n > 16) n = 16;
+                hex_emit_line(fp, (unsigned)nz_lo, sec->bytes + nz_lo, n);
+                nz_lo += n;
+            }
+        }
         int off = C251_EDATA_BASE;
         while (off < sec->bytes_len) {
             int n = sec->bytes_len - off; if (n > 16) n = 16;
             hex_emit_line(fp, off, sec->bytes + off, n);
             off += n;
+        }
+    }
+    /* 3) XDATA section: type-04 0x0100 (XRAM 路由), 数据地址从 0 起 (DPTR 偏移) */
+    {
+        bool wrote_xd = false;
+        for (Iter sit = list_iter(obj->sections); !iter_end(sit);) {
+            Section *sec = iter_next(&sit);
+            if (!sec || sec->kind != SEC_XDATA || sec->bytes_len <= 0) continue;
+            if (!wrote_xd) { fprintf(fp, ":020000040100F9\n"); wrote_xd = true; }
+            int off = 0;
+            while (off < sec->bytes_len) {
+                int n = sec->bytes_len - off; if (n > 16) n = 16;
+                hex_emit_line(fp, (unsigned)off, sec->bytes + off, n);
+                off += n;
+            }
         }
     }
     fprintf(fp, ":00000001FF\n"); /* EOF 记录（必须显式输出） */
