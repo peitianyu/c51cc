@@ -1215,9 +1215,13 @@ static void setup_call_param_u8(ISelContext* isel, Instr* ins, const char* calle
     const char* dst = isel_reg_name(targ);
     int64_t imm_val = 0;
     if (try_get_value_const(isel, v, &imm_val)) {
-        char imm_str[32];
-        snprintf(imm_str, sizeof(imm_str), "#%d", (int)(imm_val & 0xFF));
-        emit_mov(isel, dst, imm_str, ins);
+        if (*move_count < 64) {
+            moves[(*move_count)++] = (RegMove){.dst = targ, .src = IMM_REG, .imm = (int)(imm_val & 0xFF)};
+        } else {
+            char imm_str[32];
+            snprintf(imm_str, sizeof(imm_str), "#%d", (int)(imm_val & 0xFF));
+            emit_mov(isel, dst, imm_str, ins);
+        }
         return;
     }
     const char* src_sym_u8 = lookup_value_addr_symbol(isel, v);
@@ -1296,11 +1300,16 @@ static void setup_call_param_u16(ISelContext* isel, Instr* ins, const char* call
     const char* dst_lo = isel_reg_name(targ_lo);
     int64_t imm_val = 0;
     if (try_get_value_const(isel, v, &imm_val)) {
-        char imm_hi[32], imm_lo[32];
-        snprintf(imm_hi, sizeof(imm_hi), "#%d", (int)((imm_val >> 8) & 0xFF));
-        snprintf(imm_lo, sizeof(imm_lo), "#%d", (int)(imm_val & 0xFF));
-        emit_mov(isel, dst_hi, imm_hi, ins);
-        emit_mov(isel, dst_lo, imm_lo, NULL);
+        if (*move_count + 2 <= 64) {
+            moves[(*move_count)++] = (RegMove){.dst = targ_hi, .src = IMM_REG, .imm = (int)((imm_val >> 8) & 0xFF)};
+            moves[(*move_count)++] = (RegMove){.dst = targ_lo, .src = IMM_REG, .imm = (int)(imm_val & 0xFF)};
+        } else {
+            char imm_hi[32], imm_lo[32];
+            snprintf(imm_hi, sizeof(imm_hi), "#%d", (int)((imm_val >> 8) & 0xFF));
+            snprintf(imm_lo, sizeof(imm_lo), "#%d", (int)(imm_val & 0xFF));
+            emit_mov(isel, dst_hi, imm_hi, ins);
+            emit_mov(isel, dst_lo, imm_lo, NULL);
+        }
         return;
     }
     /* For spilled values, isel_get_extended_hi_reg and isel_get_extended_lo_reg
@@ -1411,13 +1420,19 @@ static void setup_call_param_u24(ISelContext* isel, Instr* ins, const char* call
 
     int64_t imm_val = 0;
     if (try_get_value_const(isel, v, &imm_val)) {
-        char imm0[32], imm1[32], imm2[32];
-        snprintf(imm0, sizeof(imm0), "#%d", (int)((imm_val >> 16) & 0xFF));
-        snprintf(imm1, sizeof(imm1), "#%d", (int)((imm_val >> 8) & 0xFF));
-        snprintf(imm2, sizeof(imm2), "#%d", (int)(imm_val & 0xFF));
-        emit_mov(isel, "R1", imm0, ins);
-        emit_mov(isel, "R2", imm1, NULL);
-        emit_mov(isel, "R3", imm2, NULL);
+        if (*move_count + 3 <= 64) {
+            moves[(*move_count)++] = (RegMove){.dst = 1, .src = IMM_REG, .imm = (int)((imm_val >> 16) & 0xFF)};
+            moves[(*move_count)++] = (RegMove){.dst = 2, .src = IMM_REG, .imm = (int)((imm_val >> 8) & 0xFF)};
+            moves[(*move_count)++] = (RegMove){.dst = 3, .src = IMM_REG, .imm = (int)(imm_val & 0xFF)};
+        } else {
+            char imm0[32], imm1[32], imm2[32];
+            snprintf(imm0, sizeof(imm0), "#%d", (int)((imm_val >> 16) & 0xFF));
+            snprintf(imm1, sizeof(imm1), "#%d", (int)((imm_val >> 8) & 0xFF));
+            snprintf(imm2, sizeof(imm2), "#%d", (int)(imm_val & 0xFF));
+            emit_mov(isel, "R1", imm0, ins);
+            emit_mov(isel, "R2", imm1, NULL);
+            emit_mov(isel, "R3", imm2, NULL);
+        }
         return;
     }
 
@@ -1452,10 +1467,17 @@ static void setup_call_param_u32(ISelContext* isel, Instr* ins, const char* call
     }
     int64_t imm_val = 0;
     if (is_imm_operand(ins, &imm_val) || try_get_value_const(isel, v, &imm_val)) {
-        for (int i = 0; i < 4; i++) {
-            char buf[16];
-            snprintf(buf, sizeof(buf), "#%d", (int)(((uint64_t)imm_val >> (8 * i)) & 0xFF));
-            emit_mov(isel, isel_reg_name(4 + i), buf, (i == 0) ? ins : NULL);
+        if (*move_count + 4 <= 64) {
+            for (int i = 0; i < 4; i++) {
+                moves[(*move_count)++] = (RegMove){.dst = 4 + i, .src = IMM_REG,
+                                                   .imm = (int)(((uint64_t)imm_val >> (8 * i)) & 0xFF)};
+            }
+        } else {
+            for (int i = 0; i < 4; i++) {
+                char buf[16];
+                snprintf(buf, sizeof(buf), "#%d", (int)(((uint64_t)imm_val >> (8 * i)) & 0xFF));
+                emit_mov(isel, isel_reg_name(4 + i), buf, (i == 0) ? ins : NULL);
+            }
         }
         return;
     }
@@ -1607,6 +1629,26 @@ bool c51_name_is_recursive(ISelContext* isel, const char* fname) {
     return c51_func_is_recursive(isel, f);
 }
 
+/* 递归函数总数与槽步长: XRAM 0x2000..0xFBFF 可用 (0xFC00 起为软件返回栈)。
+ *   <=3 个递归函数: 步长 0x4000 (64B/帧 × 256 层)
+ *   <=6 个:         步长 0x2000 (64B/帧 × 128 层)
+ *   <=12 个:        步长 0x1000 (64B/帧 × 64 层) */
+static int c51_rec_func_count(ISelContext* isel) {
+    int n = 0;
+    if (!isel || !isel->ctx || !isel->ctx->unit || !isel->ctx->unit->funcs) return 0;
+    for (Iter it = list_iter(isel->ctx->unit->funcs); !iter_end(it);) {
+        Func* f = iter_next(&it);
+        if (f && c51_func_is_recursive(isel, f)) n++;
+    }
+    return n;
+}
+
+static int c51_rec_slot_stride(int nrec) {
+    if (nrec <= 3) return 0x4000;
+    if (nrec <= 6) return 0x2000;
+    return 0x1000;
+}
+
 int c51_rec_slot_for_func(ISelContext* isel, Func* func) {
     if (!isel || !isel->ctx || !isel->ctx->unit || !isel->ctx->unit->funcs || !func) return 0;
     int slot = 0;
@@ -1616,12 +1658,16 @@ int c51_rec_slot_for_func(ISelContext* isel, Func* func) {
         if (f == func) break;
         if (c51_func_is_recursive(isel, f)) slot++;
     }
-    return slot % 4;
+    int nrec = c51_rec_func_count(isel);
+    int max_slots = (nrec <= 3) ? 3 : ((nrec <= 6) ? 6 : 12);
+    return slot % (max_slots > 0 ? max_slots : 1);
 }
 
 static void rec_emit_addr(ISelContext* isel, const char* depth, int off) {
-    /* XRAM 递归保存区: 0x2000 + slot*0x4000 + depth*64 + off (4 槽, 每槽 256 层) */
-    int base = 0x2000 + (isel ? (isel->rec_slot & 0x03) * 0x4000 : 0);
+    /* XRAM 递归保存区: 0x2000 + slot*stride + depth*64 + off */
+    int nrec = c51_rec_func_count(isel);
+    int stride = c51_rec_slot_stride(nrec);
+    int base = 0x2000 + (isel ? isel->rec_slot * stride : 0);
     int addv = base + off;
     char loimm[16], hiimm[16];
     snprintf(loimm, sizeof(loimm), "#%d", addv & 0xFF);
@@ -1744,6 +1790,31 @@ static Func* find_direct_callee(ISelContext* isel, const char* name) {
     return NULL;
 }
 
+/* 变参调用: 将 named_count 之后的额外实参打包到 XRAM 0xF000 起的缓冲区。
+ * 每个实参按整数提升后的宽度打包: char/short -> 2B (符号扩展), int/ptr -> 2B,
+ * long -> 4B; 小端布局 (与 c51 内存布局/va_arg 解引用一致)。 */
+static void c51_pack_varargs(ISelContext* isel, Instr* ins, int arg_start, int named_count) {
+    if (!isel || !ins || !ins->args) return;
+    int nargs = (int)ins->args->len;
+    if (arg_start + named_count >= nargs) return;
+    isel_emit(isel, "PUSH", "ACC", NULL, NULL);
+    int off = 0;
+    for (int k = arg_start + named_count; k < nargs; k++) {
+        ValueName v = *(ValueName*)list_get(ins->args, k);
+        int sz = get_value_size(isel, v);
+        int pw = (sz >= 4) ? 4 : 2;
+        for (int b = 0; b < pw; b++) {
+            c51_long_read_byte_a(isel, v, b, pw, NULL);
+            char imm[24];
+            snprintf(imm, sizeof(imm), "#%d", (0xF000 + off + b) & 0xFFFF);
+            isel_emit(isel, "MOV", "DPTR", imm, NULL);
+            isel_emit(isel, "MOVX", "@DPTR", "A", NULL);
+        }
+        off += pw;
+    }
+    isel_emit(isel, "POP", "ACC", NULL, NULL);
+}
+
 void emit_call_instr(ISelContext* isel, Instr* ins, Instr* next) {
     if (!isel || !ins || !ins->labels || ins->labels->len < 1) return;
     const char* fname = list_get(ins->labels, 0);
@@ -1755,6 +1826,18 @@ void emit_call_instr(ISelContext* isel, Instr* ins, Instr* next) {
         ? *(ValueName*)list_get(ins->args, 0)
         : -1;
     Func* callee_func = indirect ? NULL : find_direct_callee(isel, fname);
+
+    /* 变参调用: 具名形参走正常 ABI, 额外实参打包到 0xF000 缓冲区 */
+    bool call_is_variadic = ins->is_variadic ? true : false;
+    int call_named_count = ins->args ? (int)ins->args->len - arg_start : 0;
+    if (call_is_variadic) {
+        int fixed_named = ins->fixed_params;
+        if (callee_func && callee_func->param_types)
+            fixed_named = (int)callee_func->param_types->len;
+        if (fixed_named < 0) fixed_named = 0;
+        if (fixed_named > call_named_count) fixed_named = call_named_count;
+        call_named_count = fixed_named;
+    }
 
     /* ── Pre-pass: simulate callee's alloc_param_regs to detect which params
        will be spilled to memory (__param_<fname>_<pos>) due to register
@@ -1820,6 +1903,11 @@ void emit_call_instr(ISelContext* isel, Instr* ins, Instr* next) {
         }
     }
 
+    /* 变参额外实参打包 (在参数搬移之前读取源值; 使用 A/DPTR 不影响 R2-R7 形参寄存器) */
+    if (call_is_variadic && call_named_count < total_args) {
+        c51_pack_varargs(isel, ins, arg_start, call_named_count);
+    }
+
     /* 间接调用: 必须在参数搬移 (可能直接写参数寄存器) 之前把函数指针装入 DPTR */
     if (indirect && callee_val > 0) {
         emit_indirect_call_prepare(isel, ins, callee_val);
@@ -1832,7 +1920,8 @@ void emit_call_instr(ISelContext* isel, Instr* ins, Instr* next) {
 
     RegMove moves[64];
     int move_count = 0;
-    for (int k = arg_start; ins->args && k < ins->args->len; k++) {
+    int arg_limit = arg_start + call_named_count;
+    for (int k = arg_start; ins->args && k < arg_limit; k++) {
         ValueName v = *(ValueName*)list_get(ins->args, k);
         char* key = int_to_key(v);
         Ctype* t = NULL;

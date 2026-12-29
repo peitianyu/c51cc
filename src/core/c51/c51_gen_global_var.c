@@ -9,13 +9,37 @@ static char* int_to_key(int n) {
     return strdup(buf);
 }
 
-/* 追加初始化字节到段 */
-void append_init_bytes_safe(Section *sec, GlobalVar *g)
+/* 追加初始化字节到段 (含指针字段的 16 位地址重定位, 小端布局) */
+void append_init_bytes_safe(C51GenContext *ctx, int sec_idx, int sym_off,
+                            Section *sec, GlobalVar *g)
 {
-    if (g->init_instr && g->init_instr->op == IROP_CONST &&
-        g->init_instr->imm.blob.bytes) {
-        section_append_bytes(sec, g->init_instr->imm.blob.bytes,
-                             g->init_instr->imm.blob.len);
+    Instr *init = g->init_instr;
+    if (init && init->op == IROP_CONST && init->imm.blob.bytes) {
+        section_append_bytes(sec, init->imm.blob.bytes, init->imm.blob.len);
+        /* 数组/结构体内的指针字段 = &全局符号: blob 内偏移处填小端 16 位地址 */
+        if (init->imm.blob.relocs && ctx && ctx->obj) {
+            for (Iter rit = list_iter(init->imm.blob.relocs); !iter_end(rit);) {
+                InitReloc *r = iter_next(&rit);
+                if (r && r->symbol && r->offset >= 0 &&
+                    r->offset + 2 <= init->imm.blob.len) {
+                    obj_add_reloc(ctx->obj, sec_idx, sym_off + r->offset,
+                                  RELOC_ABS16_LE, r->symbol, 0);
+                }
+            }
+        }
+        return;
+    }
+    if (init && init->op == IROP_CONST && init->labels &&
+        list_len(init->labels) > 0 && g->type && g->type->type == CTYPE_PTR) {
+        /* 顶层指针 = &全局符号: 2 字节占位 + 小端 16 位地址重定位 */
+        int len = g->type->size > 0 ? g->type->size : 2;
+        if (len > 2) len = 2;
+        unsigned char zeros[2] = {0, 0};
+        section_append_bytes(sec, zeros, len);
+        const char *sym = (const char*)list_get(init->labels, 0);
+        if (len == 2 && sym && ctx && ctx->obj) {
+            obj_add_reloc(ctx->obj, sec_idx, sym_off, RELOC_ABS16_LE, sym, 0);
+        }
         return;
     }
 
@@ -78,10 +102,11 @@ bool handle_const_global_var(C51GenContext *ctx, GlobalVar *g)
         int sec_idx = obj_add_section(ctx->obj, "?CO?", SEC_CODE, 0, 1);
         Section *sec = obj_get_section(ctx->obj, sec_idx);
 
-        add_data_symbol(ctx, g->name, sec_idx, sec->size, g->type->size, SYM_FLAG_GLOBAL);
+        int sym_off = sec->size;
+        add_data_symbol(ctx, g->name, sec_idx, sym_off, g->type->size, SYM_FLAG_GLOBAL);
 
         if (g->has_init) {
-            append_init_bytes_safe(sec, g);
+            append_init_bytes_safe(ctx, sec_idx, sym_off, sec, g);
         }
         return true;
     }
@@ -154,8 +179,11 @@ void handle_normal_global_var(C51GenContext *ctx, GlobalVar *g)
     /* 8051 IRAM 可用直接寻址区 0x00-0x7F; 0x00-0x2F 保留给寄存器组/栈/
      * 运行时 helper scratch，DATA 与 IDATA 共享 0x30..0x7F (80 字节)。
      * 超出时自动改用 XDATA (MOVX)，避免地址落入 SFR 区或相互重叠。 */
+    /* 内置 libc 的静态对象统一走 XDATA, 避免与主程序共享 80B IRAM */
+    bool libc_global = g->name && strncmp(g->name, "__libc_", 7) == 0;
     if ((kind == SEC_DATA || kind == SEC_IDATA) && g->type &&
-        c51_total_iram_bytes(ctx) + (int)g->type->size > 80) {
+        (libc_global ||
+         c51_total_iram_bytes(ctx) + (int)g->type->size > 80)) {
         kind = SEC_XDATA;
         prefix = "?XD?";
     }
@@ -173,7 +201,7 @@ void handle_normal_global_var(C51GenContext *ctx, GlobalVar *g)
     add_data_symbol(ctx, g->name, sec_idx, offset, g->type->size, flags);
     
     if (g->has_init) {
-        append_init_bytes_safe(sec, g);
+        append_init_bytes_safe(ctx, sec_idx, (int)offset, sec, g);
     } else {
         section_append_zeros(sec, g->type->size);
     }

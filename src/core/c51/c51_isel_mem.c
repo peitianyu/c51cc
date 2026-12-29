@@ -194,45 +194,402 @@ static int mem_space_from_section_kind(SectionKind kind) {
     }
 }
 
-static int resolve_ptr_space(ISelContext* isel, ValueName ptr, Ctype* ptr_type) {
-    int sp = get_mem_space(ptr_type);
-    if (!isel || !isel->ctx || !isel->ctx->current_func || ptr <= 0) return sp;
-    ValueName v = ptr;
-    for (int depth = 0; depth < 16; depth++) {
-        Instr* def = find_def_instr_in_func(isel->ctx->current_func, v);
-        if (!def) break;
-        if (def->op == IROP_OFFSET && def->args && def->args->len > 0) {
-            v = *(ValueName*)list_get(def->args, 0);
-            continue;
+/* ── 指针目标空间推断 (1=DATA 2=IDATA 3=PDATA 4=XDATA 6=CODE, 0=未知) ──
+ * 8051 指针为 2 字节地址, 解引用方式 (@R0/@Ri 或 MOVX @DPTR) 取决于目标空间。
+ * 通过定义链推断: ADDR(符号所在段) / OFFSET/ADD/SUB / PARAM(已细化类型) /
+ * CALL(返回类型) / PHI/SELECT / LOAD(全局初值重定位或对符号的 STORE)。 */
+
+int c51_space_from_sym_name(C51GenContext* ctx, const char* sym) {
+    if (!ctx || !ctx->obj || !sym) return 0;
+    for (Iter it = list_iter(ctx->obj->symbols); !iter_end(it);) {
+        Symbol* s = iter_next(&it);
+        if (s && s->name && strcmp(s->name, sym) == 0) {
+            if (s->section < 0) return 0;
+            Section* sec = obj_get_section(ctx->obj, s->section);
+            if (!sec) return 0;
+            return mem_space_from_section_kind(sec->kind);
         }
-        if ((def->op == IROP_ADD || def->op == IROP_SUB) && def->args && def->args->len > 0) {
-            ValueName lhs = *(ValueName*)list_get(def->args, 0);
-            if (lhs > 0) { v = lhs; continue; }
+    }
+    return 0;
+}
+
+static bool c51_addr_value_to_sym(C51GenContext* ctx, Func* f, ValueName v,
+                                  const char** out_sym, int* out_off,
+                                  Instr** out_addr, int depth) {
+    if (!f || v <= 0 || depth > 8) return false;
+    Instr* def = find_def_instr_in_func(f, v);
+    if (!def) return false;
+    if (def->op == IROP_ADDR) {
+        const char* sym = NULL;
+        if (def->labels && def->labels->len > 0) {
+            const char* lbl = (const char*)list_get(def->labels, 0);
+            if (lbl) sym = (lbl[0] == '@') ? lbl + 1 : lbl;
         }
-        if (def->op == IROP_ADDR) {
-            const char* sym = NULL;
-            if (def->labels && def->labels->len > 0) {
-                const char* lbl = (const char*)list_get(def->labels, 0);
-                if (lbl) sym = (lbl[0] == '@') ? lbl + 1 : lbl;
+        if (!sym && ctx && ctx->value_to_addr) {
+            char* k = int_to_key(def->dest);
+            sym = (const char*)dict_get(ctx->value_to_addr, k);
+            free(k);
+        }
+        if (!sym) return false;
+        if (out_sym) *out_sym = sym;
+        if (out_off) *out_off = 0;
+        if (out_addr) *out_addr = def;
+        return true;
+    }
+    if (def->op == IROP_OFFSET && def->args && def->args->len >= 2) {
+        int64_t idx = 0;
+        bool have_idx = false;
+        if (def->labels && def->labels->len >= 2) {
+            const char* tag = (const char*)list_get(def->labels, 0);
+            const char* val = (const char*)list_get(def->labels, 1);
+            if (tag && strcmp(tag, "imm") == 0 && val && val[0]) {
+                idx = strtol(val, NULL, 10);
+                have_idx = true;
             }
-            if (!sym && isel->ctx->value_to_addr) {
-                char* k = int_to_key(def->dest);
-                sym = (const char*)dict_get(isel->ctx->value_to_addr, k);
-                free(k);
-            }
-            if (sym) {
-                int s2 = mem_space_from_section_kind(get_symbol_section_kind(isel, sym));
-                if (s2 != 0) return s2;
-            }
-            break;
         }
-        if (def->type) {
-            int s2 = get_mem_space(def->type);
-            if (s2 != 0) sp = s2;
+        if (!have_idx) {
+            ValueName idxv = *(ValueName*)list_get(def->args, 1);
+            Instr* idef = find_def_instr_in_func(f, idxv);
+            if (idef && idef->op == IROP_CONST) {
+                idx = idef->imm.ival;
+                have_idx = true;
+            }
         }
+        if (!have_idx) return false;
+        int64_t scale = def->imm.ival ? def->imm.ival : 1;
+        ValueName base = *(ValueName*)list_get(def->args, 0);
+        if (!c51_addr_value_to_sym(ctx, f, base, out_sym, out_off, out_addr, depth + 1))
+            return false;
+        if (out_off) *out_off += (int)(idx * scale);
+        return true;
+    }
+    return false;
+}
+
+static int infer_addr_sym_space(C51GenContext* ctx, Instr* addr_def, const char* sym) {
+    int sp = c51_space_from_sym_name(ctx, sym);
+    if (sp) return sp;
+    /* 符号尚未创建 (本地数组/结构体在 isel 期间才分配, 预扫描阶段也不存在):
+     * 依据对象类型显式空间或 IRAM 容量规则估计 (与 emit_addr 分配规则一致)。 */
+    if (addr_def && addr_def->mem_type) {
+        Ctype* mt = addr_def->mem_type;
+        int explicit_sp = get_mem_space(mt);
+        if (explicit_sp) return explicit_sp;
+        int sz = c51_abi_type_size(mt);
+        int iram = 0;
+        if (ctx && ctx->obj) {
+            for (Iter it = list_iter(ctx->obj->sections); !iter_end(it);) {
+                Section* s = iter_next(&it);
+                if (s && (s->kind == SEC_DATA || s->kind == SEC_IDATA)) {
+                    int b = s->bytes_len > 0 ? s->bytes_len : s->size;
+                    iram += b;
+                }
+            }
+        }
+        if (sz > 0 && iram + sz > 80) return 4; /* XDATA */
+        return 1; /* DATA */
+    }
+    if (addr_def && addr_def->type) {
+        int t = get_mem_space(addr_def->type);
+        if (t) return t;
+    }
+    return 0;
+}
+
+static int global_init_target_space(C51GenContext* ctx, const char* sym_name, int off) {
+    if (!ctx || !ctx->unit || !sym_name) return 0;
+    for (Iter it = list_iter(ctx->unit->globals); !iter_end(it);) {
+        GlobalVar* g = iter_next(&it);
+        if (!g || !g->name || strcmp(g->name, sym_name) != 0) continue;
+        if (!g->has_init || !g->init_instr) return 0;
+        Instr* init = g->init_instr;
+        if (init->op != IROP_CONST) return 0;
+        if (off == 0 && init->labels && list_len(init->labels) > 0 &&
+            g->type && g->type->type == CTYPE_PTR) {
+            const char* tgt = (const char*)list_get(init->labels, 0);
+            if (tgt) {
+                if (tgt[0] == '@') tgt++;
+                return c51_space_from_sym_name(ctx, tgt);
+            }
+        }
+        if (init->imm.blob.relocs) {
+            for (Iter rit = list_iter(init->imm.blob.relocs); !iter_end(rit);) {
+                InitReloc* r = iter_next(&rit);
+                if (r && r->symbol && r->offset == off) {
+                    const char* tgt = r->symbol;
+                    if (tgt[0] == '@') tgt++;
+                    return c51_space_from_sym_name(ctx, tgt);
+                }
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static int scan_stores_ptr_space_in_func(C51GenContext* ctx, Func* f, const char* sym,
+                                         int off, int depth, bool* conflict) {
+    int found = 0;
+    if (!f || !f->blocks) return 0;
+    for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+        Block* blk = iter_next(&bit);
+        if (!blk || !blk->instrs) continue;
+        for (Iter iit = list_iter(blk->instrs); !iter_end(iit);) {
+            Instr* ins = iter_next(&iit);
+            if (!ins || ins->op != IROP_STORE || !ins->args || ins->args->len < 2) continue;
+            ValueName addr = *(ValueName*)list_get(ins->args, 0);
+            ValueName val  = *(ValueName*)list_get(ins->args, 1);
+            const char* s2 = NULL;
+            int o2 = 0;
+            if (!c51_addr_value_to_sym(ctx, f, addr, &s2, &o2, NULL, 0)) continue;
+            if (o2 != off || strcmp(s2, sym) != 0) continue;
+            int sp = c51_infer_ptr_space(ctx, f, val, depth + 1);
+            if (sp) {
+                if (found && found != sp) { *conflict = true; return 0; }
+                found = sp;
+            }
+        }
+    }
+    return found;
+}
+
+/* 扫描对指针符号 (全局指针变量) 的所有 STORE, 推断其目标空间。
+ * 全局指针可能在一个函数赋值、另一个函数解引用 (如 libc __libc_out),
+ * 因此需要扫描整个编译单元而不只是当前函数。 */
+static int scan_stores_ptr_space(C51GenContext* ctx, Func* f, const char* sym,
+                                 int off, int depth) {
+    bool conflict = false;
+    int found = 0;
+    if (ctx && ctx->unit && ctx->unit->funcs) {
+        for (Iter fit = list_iter(ctx->unit->funcs); !iter_end(fit);) {
+            Func* cur = iter_next(&fit);
+            if (!cur || !cur->blocks) continue;
+            int sp = scan_stores_ptr_space_in_func(ctx, cur, sym, off, depth, &conflict);
+            if (conflict) return 0;
+            if (sp) {
+                if (found && found != sp) return 0;
+                found = sp;
+            }
+        }
+        return found;
+    }
+    if (!f || !f->blocks) return 0;
+    return scan_stores_ptr_space_in_func(ctx, f, sym, off, depth, &conflict);
+}
+
+static Func* c51_find_unit_func(C51GenContext* ctx, const char* name) {
+    if (!ctx || !ctx->unit || !ctx->unit->funcs || !name) return NULL;
+    for (Iter it = list_iter(ctx->unit->funcs); !iter_end(it);) {
+        Func* f = iter_next(&it);
+        if (f && f->name && strcmp(f->name, name) == 0) return f;
+    }
+    return NULL;
+}
+
+static int c51_infer_fnptr_targets_space(C51GenContext* ctx, Func* func, ValueName v,
+                                         int depth);
+
+/* 函数返回值 (指针) 的目标空间: 优先已细化 ret_type; 否则扫描 RET 值推断 */
+static int c51_func_ret_ptr_space(C51GenContext* ctx, Func* fn, int depth) {
+    if (!ctx || !fn || !fn->ret_type || fn->ret_type->type != CTYPE_PTR) return 0;
+    if (depth > 10) return 0;
+    int sp = get_mem_space(fn->ret_type);
+    if (sp) return sp;
+    int found = 0;
+    if (!fn->blocks) return 0;
+    for (Iter bit = list_iter(fn->blocks); !iter_end(bit);) {
+        Block* blk = iter_next(&bit);
+        if (!blk || !blk->instrs) continue;
+        for (Iter iit = list_iter(blk->instrs); !iter_end(iit);) {
+            Instr* ins = iter_next(&iit);
+            if (!ins || ins->op != IROP_RET || !ins->args || ins->args->len < 1) continue;
+            ValueName rv = *(ValueName*)list_get(ins->args, 0);
+            int s2 = c51_infer_ptr_space(ctx, fn, rv, depth + 1);
+            if (!s2) return 0;
+            if (found && found != s2) return 0;
+            found = s2;
+        }
+    }
+    return found;
+}
+
+/* 函数指针值 v 指向的函数返回值空间 (所有候选一致时返回非 0) */
+static int c51_infer_fnptr_targets_space(C51GenContext* ctx, Func* func, ValueName v,
+                                         int depth) {
+    if (!ctx || !func || v <= 0 || depth > 8) return 0;
+    Instr* def = find_def_instr_in_func(func, v);
+    if (!def) return 0;
+    if (def->op == IROP_ADDR) {
+        const char* sym = NULL;
+        if (def->labels && def->labels->len > 0) {
+            const char* lbl = (const char*)list_get(def->labels, 0);
+            if (lbl) sym = (lbl[0] == '@') ? lbl + 1 : lbl;
+        }
+        if (!sym) return 0;
+        Func* tgt = c51_find_unit_func(ctx, sym);
+        if (!tgt) return 0;
+        return c51_func_ret_ptr_space(ctx, tgt, depth + 1);
+    }
+    if (def->op == IROP_CALL) {
+        if (!def->labels || def->labels->len < 1) return 0;
+        bool indirect = def->labels->len > 1 &&
+                        strcmp((const char*)list_get(def->labels, 1), "indirect") == 0;
+        if (indirect) return 0;
+        const char* callee = (const char*)list_get(def->labels, 0);
+        Func* f = c51_find_unit_func(ctx, callee);
+        if (!f || !f->blocks) return 0;
+        int found = 0;
+        for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+            Block* blk = iter_next(&bit);
+            if (!blk || !blk->instrs) continue;
+            for (Iter iit = list_iter(blk->instrs); !iter_end(iit);) {
+                Instr* ins = iter_next(&iit);
+                if (!ins || ins->op != IROP_RET || !ins->args || ins->args->len < 1) continue;
+                ValueName rv = *(ValueName*)list_get(ins->args, 0);
+                int s2 = c51_infer_fnptr_targets_space(ctx, f, rv, depth + 1);
+                if (!s2) return 0;
+                if (found && found != s2) return 0;
+                found = s2;
+            }
+        }
+        return found;
+    }
+    if (def->op == IROP_SELECT || def->op == IROP_PHI) {
+        int found = 0;
+        int start = (def->op == IROP_SELECT) ? 1 : 0;
+        if (def->args) {
+            for (int i = start; i < def->args->len; i++) {
+                ValueName a = *(ValueName*)list_get(def->args, i);
+                int s2 = c51_infer_fnptr_targets_space(ctx, func, a, depth + 1);
+                if (!s2) return 0;
+                if (found && found != s2) return 0;
+                found = s2;
+            }
+        }
+        return found;
+    }
+    if (def->op == IROP_LOAD && def->args && def->args->len >= 1) {
+        ValueName addr = *(ValueName*)list_get(def->args, 0);
+        const char* sym = NULL;
+        int off = 0;
+        if (!c51_addr_value_to_sym(ctx, func, addr, &sym, &off, NULL, 0)) return 0;
+        /* 全局结构体/数组字段中的函数指针: 从初值重定位取目标函数名 */
+        if (ctx && ctx->unit) {
+            for (Iter it = list_iter(ctx->unit->globals); !iter_end(it);) {
+                GlobalVar* g = iter_next(&it);
+                if (!g || !g->name || strcmp(g->name, sym) != 0) continue;
+                if (!g->has_init || !g->init_instr) return 0;
+                Instr* init = g->init_instr;
+                if (init->op != IROP_CONST) return 0;
+                if (init->imm.blob.relocs) {
+                    for (Iter rit = list_iter(init->imm.blob.relocs); !iter_end(rit);) {
+                        InitReloc* r = iter_next(&rit);
+                        if (r && r->symbol && r->offset == off) {
+                            const char* tgt = r->symbol;
+                            if (tgt[0] == '@') tgt++;
+                            Func* tf = c51_find_unit_func(ctx, tgt);
+                            if (!tf) return 0;
+                            return c51_func_ret_ptr_space(ctx, tf, depth + 1);
+                        }
+                    }
+                }
+                return 0;
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+int c51_infer_ptr_space(C51GenContext* ctx, Func* func, ValueName v, int depth) {
+    if (!ctx || !func || v <= 0 || depth > 12) return 0;
+    Instr* def = find_def_instr_in_func(func, v);
+    if (!def) return 0;
+    switch (def->op) {
+    case IROP_ADDR: {
+        const char* sym = NULL;
+        int off = 0;
+        Instr* ad = NULL;
+        if (!c51_addr_value_to_sym(ctx, func, v, &sym, &off, &ad, 0)) return 0;
+        return infer_addr_sym_space(ctx, ad, sym);
+    }
+    case IROP_OFFSET:
+    case IROP_ADD:
+    case IROP_SUB: {
+        if (def->args && def->args->len > 0) {
+            ValueName base = *(ValueName*)list_get(def->args, 0);
+            return c51_infer_ptr_space(ctx, func, base, depth + 1);
+        }
+        return 0;
+    }
+    case IROP_PARAM:
+        return def->type ? get_mem_space(def->type) : 0;
+    case IROP_CALL: {
+        int sp = def->type ? get_mem_space(def->type) : 0;
+        if (sp) return sp;
+        /* 间接调用: 沿函数指针值推断目标函数返回值空间 */
+        if (def->labels && def->labels->len > 1 &&
+            strcmp((const char*)list_get(def->labels, 1), "indirect") == 0 &&
+            def->args && def->args->len > 0) {
+            ValueName callee = *(ValueName*)list_get(def->args, 0);
+            int sp2 = c51_infer_fnptr_targets_space(ctx, func, callee, depth + 1);
+            if (sp2) return sp2;
+        }
+        return 0;
+    }
+    case IROP_SELECT: {
+        if (def->args && def->args->len >= 3) {
+            ValueName tv = *(ValueName*)list_get(def->args, 1);
+            ValueName fv = *(ValueName*)list_get(def->args, 2);
+            int s1 = c51_infer_ptr_space(ctx, func, tv, depth + 1);
+            int s2 = c51_infer_ptr_space(ctx, func, fv, depth + 1);
+            if (s1 && s2) return s1 == s2 ? s1 : 0;
+            return s1 ? s1 : s2;
+        }
+        return 0;
+    }
+    case IROP_PHI: {
+        int found = 0;
+        if (def->args) {
+            for (int i = 0; i < def->args->len; i++) {
+                ValueName a = *(ValueName*)list_get(def->args, i);
+                int sp = c51_infer_ptr_space(ctx, func, a, depth + 1);
+                if (!sp) continue;
+                if (found && found != sp) return 0;
+                found = sp;
+            }
+        }
+        return found;
+    }
+    case IROP_LOAD: {
+        if (!def->args || def->args->len < 1) return 0;
+        ValueName addr = *(ValueName*)list_get(def->args, 0);
+        const char* sym = NULL;
+        int off = 0;
+        if (c51_addr_value_to_sym(ctx, func, addr, &sym, &off, NULL, 0)) {
+            int sp = global_init_target_space(ctx, sym, off);
+            if (sp) return sp;
+            sp = scan_stores_ptr_space(ctx, func, sym, off, depth + 1);
+            if (sp) return sp;
+        }
+        return 0;
+    }
+    default:
         break;
     }
-    return sp;
+    if (def->type) return get_mem_space(def->type);
+    return 0;
+}
+
+static int resolve_ptr_space(ISelContext* isel, ValueName ptr, Ctype* ptr_type) {
+    int sp = get_mem_space(ptr_type);
+    if (isel && isel->ctx && isel->ctx->current_func && ptr > 0) {
+        int inferred = c51_infer_ptr_space(isel->ctx, isel->ctx->current_func, ptr, 0);
+        if (inferred) return inferred;
+    }
+    /* 未限定且无法推断的指针: 按 C51 small 模型默认指向 DATA/IDATA,
+     * 避免误用 MOVX (跨编译单元/库函数参数常见此情形)。 */
+    return sp ? sp : 1;
 }
 
 static void emit_materialize_pointer_symbol(ISelContext* isel, const char* sym,
@@ -485,7 +842,7 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
         const char* ds = lookup_value_addr_symbol(isel, ins->dest);
         if (ds) {
             SectionKind dsec = get_symbol_section_kind(isel, ds);
-            if (dsec == SEC_IDATA || dsec == SEC_DATA) dst_spill_sym = ds;
+            if (dsec == SEC_IDATA || dsec == SEC_DATA || dsec == SEC_XDATA) dst_spill_sym = ds;
         }
     }
     if (phys_dst_reg < 0 && !dst_spill_sym) {
@@ -509,6 +866,21 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
     if (phys_dst_reg < 0 && !dst_spill_sym) {
         phys_dst_reg = 0;
     }
+    /* @R0/@R1 间接寻址 scratch 路径: 目标寄存器不能与 R0/R1 重叠
+     * (scratch 的 PUSH/POP 保护无法挽救结果写入 scratch 后被 POP 覆盖) */
+    {
+        bool needs_ri_scratch = (ptr_abi_size == 1 || ptr_abi_size == 3 ||
+                                 ((ptr_space == 1 || ptr_space == 2 || ptr_space == 3) &&
+                                  ptr_abi_size == 2));
+        if (needs_ri_scratch && !dst_spill_sym && phys_dst_reg >= 0 &&
+            phys_dst_reg <= 1 && load_size > 0) {
+            int alt_reg = alloc_temp_reg(isel, ins->dest, load_size);
+            if (alt_reg >= 2) {
+                phys_dst_reg = alt_reg;
+                dst_reg = alt_reg;
+            }
+        }
+    }
     if (isel && isel->ctx && isel->ctx->value_to_reg && ins && ins->dest > 0 && phys_dst_reg >= 0) {
         int* reg_num = malloc(sizeof(int));
         if (reg_num) {
@@ -524,6 +896,13 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
         char* key = int_to_key(ins->dest);
         dict_put(isel->ctx->value_to_reg, key, reg_num);
         dst_reg = phys_dst_reg;
+    }
+    /* 标记目标寄存器占用, 避免间接寻址 scratch (R0/R1) 选中同一寄存器 */
+    if (phys_dst_reg >= 0 && !dst_spill_sym && ins && ins->dest > 0) {
+        for (int j = 0; j < load_size && phys_dst_reg + j < 8; j++) {
+            isel->reg_busy[phys_dst_reg + j] = true;
+            isel->reg_val[phys_dst_reg + j] = ins->dest;
+        }
     }
     char* ssa = instr_to_ssa_str(ins);
     int scratch_reg = -1;
@@ -1506,7 +1885,10 @@ void emit_addr(ISelContext* isel, Instr* ins) {
                                ins->mem_type->size, SYM_FLAG_GLOBAL | SYM_FLAG_EXTERN);
             } else {
                 if (use_kind == SEC_DATA || use_kind == SEC_IDATA) {
-                    if (c51_iram_used(isel->ctx) + ins->mem_type->size > 80) {
+                    bool libc_fn = isel->ctx->current_func &&
+                                   isel->ctx->current_func->from_builtin_libc;
+                    if (libc_fn ||
+                        c51_iram_used(isel->ctx) + ins->mem_type->size > 80) {
                         use_kind = SEC_XDATA;
                         sec_prefix = "?XD?";
                     }

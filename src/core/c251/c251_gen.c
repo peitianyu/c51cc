@@ -234,6 +234,11 @@ static void process_global_var(C251GenContext *ctx, GlobalVar *g) {
             }
         }
     }
+    /* _at_ 绝对地址全局变量 (SSA INTTOPTR 初值): c251 暂不支持固定地址对象 */
+    if (g->has_init && g->init_instr && g->init_instr->op == IROP_INTTOPTR) {
+        c251_error("c251: _at_ 绝对地址全局变量暂不支持 (%s)\n", g->name);
+        return;
+    }
     /* xdata 存储类 → 独立 SEC_XDATA 段 (地址空间 0x010000, DPTR/MOVX 访问)；
      * 其它存储类仍进 EDATA (与既有行为/测试一致)。 */
     bool is_xdata = (get_attr(g->type ? g->type->attr : 0).ctype_data == 4);
@@ -381,7 +386,69 @@ static bool emit_startup_init(C251GenContext *ctx) {
     return true;
 }
 
+static bool c251_type_is_float(Ctype *t, int depth) {
+    if (!t || depth > 8) return false;
+    if (t->type == CTYPE_FLOAT || t->type == CTYPE_DOUBLE) return true;
+    if ((t->type == CTYPE_PTR || t->type == CTYPE_ARRAY) && t->ptr)
+        return c251_type_is_float(t->ptr, depth + 1);
+    if (t->type == CTYPE_STRUCT && t->fields && t->fields->list) {
+        for (Iter it = list_iter(t->fields->list); !iter_end(it);) {
+            DictEntry *e = iter_next(&it);
+            if (e && c251_type_is_float((Ctype*)dict_get(t->fields, e->key), depth + 1))
+                return true;
+        }
+    }
+    return false;
+}
+
+static void c251_reject_float_types(SSAUnit *unit) {
+    if (!unit) return;
+    for (Iter git = list_iter(unit->globals); !iter_end(git);) {
+        GlobalVar *g = iter_next(&git);
+        if (g && c251_type_is_float(g->type, 0)) {
+            fprintf(stderr, "error: c251: float/double 类型暂不支持 (%s)\n", g->name ? g->name : "?");
+            exit(1);
+        }
+    }
+    for (Iter fit = list_iter(unit->funcs); !iter_end(fit);) {
+        Func *f = iter_next(&fit);
+        if (!f) continue;
+        if (c251_type_is_float(f->ret_type, 0)) {
+            fprintf(stderr, "error: c251: float/double 返回类型暂不支持 (%s)\n", f->name ? f->name : "?");
+            exit(1);
+        }
+        if (f->param_types) {
+            for (Iter pit = list_iter(f->param_types); !iter_end(pit);) {
+                Ctype *pt = iter_next(&pit);
+                if (c251_type_is_float(pt, 0)) {
+                    fprintf(stderr, "error: c251: float/double 参数类型暂不支持 (%s)\n", f->name ? f->name : "?");
+                    exit(1);
+                }
+            }
+        }
+        if (f->blocks) {
+            for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+                Block *blk = iter_next(&bit);
+                if (!blk) continue;
+                for (int pass = 0; pass < 2; pass++) {
+                    List *lst = (pass == 0) ? blk->phis : blk->instrs;
+                    if (!lst) continue;
+                    for (Iter iit = list_iter(lst); !iter_end(iit);) {
+                        Instr *ins = iter_next(&iit);
+                        if (ins && (c251_type_is_float(ins->type, 0) || c251_type_is_float(ins->mem_type, 0))) {
+                            fprintf(stderr, "error: c251: float/double 类型暂不支持 (%s)\n", f->name ? f->name : "?");
+                            exit(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 ObjFile *c251_gen(SSAUnit *unit) {
+    if (!unit) return NULL;
+    c251_reject_float_types(unit);
     if (!unit) return NULL;
     C251GenContext *ctx = c251_ctx_new();
     if (!ctx) return NULL;

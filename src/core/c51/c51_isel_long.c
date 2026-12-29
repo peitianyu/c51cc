@@ -410,28 +410,36 @@ void c51_long_store_scratch_to_dest(ISelContext* isel, ValueName dest, int width
 }
 
 /* 复制 SSA 值 src 到目标 ins->dest (宽度 width)，处理重叠与窄值扩展 */
+/* 将 32 位/宽常量写入 dest (供 select 内联立即数等使用) */
+void c51_long_copy_imm_to_dest(ISelContext* isel, Instr* ins, Instr* next,
+                               int64_t imm, int width) {
+    if (!isel || !ins) return;
+    int dreg = c51_long_prepare_dest_width(isel, ins, next, width);
+    if (dreg == SPILL_REG) {
+        const char* sym = lookup_value_addr_symbol(isel, ins->dest);
+        if (sym) {
+            for (int i = 0; i < width; i++)
+                emit_store_symbol_imm_byte(isel, sym, i,
+                    (int)(((uint64_t)imm >> (8 * i)) & 0xFF), (i == 0) ? ins : NULL);
+            return;
+        }
+    } else if (dreg >= 0 && dreg + width - 1 <= 7) {
+        for (int i = 0; i < width; i++) {
+            char buf[16];
+            snprintf(buf, sizeof(buf), "#%d", (int)(((uint64_t)imm >> (8 * i)) & 0xFF));
+            emit_mov(isel, isel_reg_name(dreg + i), buf, (i == 0) ? ins : NULL);
+        }
+        return;
+    }
+}
+
 void c51_long_copy_to_dest(ISelContext* isel, Instr* ins, Instr* next, ValueName src, int width) {
     if (!isel || !ins) return;
     int64_t imm = 0;
     bool is_const = try_get_value_const(isel, src, &imm);
     if (is_const) {
-        int dreg = c51_long_prepare_dest_width(isel, ins, next, width);
-        if (dreg == SPILL_REG) {
-            const char* sym = lookup_value_addr_symbol(isel, ins->dest);
-            if (sym) {
-                for (int i = 0; i < width; i++)
-                    emit_store_symbol_imm_byte(isel, sym, i,
-                        (int)(((uint64_t)imm >> (8 * i)) & 0xFF), (i == 0) ? ins : NULL);
-                return;
-            }
-        } else if (dreg >= 0 && dreg + width - 1 <= 7) {
-            for (int i = 0; i < width; i++) {
-                char buf[16];
-                snprintf(buf, sizeof(buf), "#%d", (int)(((uint64_t)imm >> (8 * i)) & 0xFF));
-                emit_mov(isel, isel_reg_name(dreg + i), buf, (i == 0) ? ins : NULL);
-            }
-            return;
-        }
+        c51_long_copy_imm_to_dest(isel, ins, next, imm, width);
+        return;
     }
     int src_size = get_value_size(isel, src);
     int sreg = is_const ? -1 : isel_get_value_reg(isel, src);

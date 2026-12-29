@@ -292,7 +292,6 @@ void emit_add(ISelContext* isel, Instr* ins, Instr* next) {
         }
     }
 
-    const char* src1_lo = isel_get_lo_reg(isel, src1);
     const char* dst_lo = direct_spill_write ? NULL : isel_reg_name(phys_dst_reg + (size == 2 ? 1 : 0));
     const char* src1_hi_preserved = NULL;
     const char* src2_hi_preserved = NULL;
@@ -368,6 +367,16 @@ void emit_add(ISelContext* isel, Instr* ins, Instr* next) {
             free(skip_lbl);
 
             store_spilled_dest_if_needed(isel, ins->dest, phys_dst_reg, size, ins);
+            /* 结果可能被重定向到 R6/R7 (direct_to_ret): 同步 value_to_reg,
+             * 否则紧随的 RET 会按 linscan 旧绑定从错误寄存器取值 */
+            if (!direct_spill_write && isel && isel->ctx && isel->ctx->value_to_reg) {
+                int* reg_num = malloc(sizeof(int));
+                if (reg_num) {
+                    *reg_num = phys_dst_reg;
+                    char* key = int_to_key(ins->dest);
+                    dict_put(isel->ctx->value_to_reg, key, reg_num);
+                }
+            }
             if (src1_hi_tmp >= 0) free_temp_reg(isel, src1_hi_tmp, 1);
             if (src2_hi_tmp >= 0) free_temp_reg(isel, src2_hi_tmp, 1);
             if (temp_result) free_temp_reg(isel, phys_dst_reg, size);
@@ -375,6 +384,9 @@ void emit_add(ISelContext* isel, Instr* ins, Instr* next) {
         }
     }
 
+    /* 延迟解析 src1_lo: 若 src1 是 XDATA 溢出槽, isel_get_lo_reg 会发射 MOVX
+     * 载入 A; 必须在 src2->B 预载之后执行, 否则 A 会被覆盖。 */
+    const char* src1_lo = isel_get_lo_reg(isel, src1);
     emit_mov(isel, "A", src1_lo, ins);
 
     if (src2_is_imm) {
@@ -1008,8 +1020,9 @@ void emit_mul(ISelContext* isel, Instr* ins, Instr* next) {
 
     if (size == 1) {
         int dst_reg = alloc_dest_reg(isel, ins, next, size, true);
-        const char* dst_lo = isel_reg_name(dst_reg);
-        emit_mov(isel, dst_lo, "#0", ins);
+        bool dst_spilled = (dst_reg == SPILL_REG);
+        const char* dst_lo = dst_spilled ? "A" : isel_reg_name(dst_reg);
+        if (!dst_spilled) emit_mov(isel, dst_lo, "#0", ins);
         int64_t imm_b = 0;
         bool b_inline_imm = is_imm_operand(ins, &imm_b);
         if (!b_inline_imm && b > 0) b_inline_imm = try_get_value_const(isel, b, &imm_b);
@@ -1030,8 +1043,12 @@ void emit_mul(ISelContext* isel, Instr* ins, Instr* next) {
         }
         emit_mov(isel, "A", isel_get_lo_reg(isel, a), ins);
         isel_emit(isel, "MUL", "AB", NULL, NULL);
-        emit_mov(isel, dst_lo, "A", ins);
-        store_spilled_dest_if_needed(isel, ins->dest, dst_reg, size, ins);
+        if (dst_spilled) {
+            store_acc_to_spilled_dest_if_needed(isel, ins->dest, 0, ins);
+        } else {
+            emit_mov(isel, dst_lo, "A", ins);
+            store_spilled_dest_if_needed(isel, ins->dest, dst_reg, size, ins);
+        }
         return;
     } else if (size == 2) {
         // Use Keil runtime ?C?IMUL: arg0 in R6:R7, arg1 in R4:R5 -> result in R6:R7
@@ -1092,7 +1109,14 @@ void emit_mul(ISelContext* isel, Instr* ins, Instr* next) {
         isel_emit(isel, "LCALL", "?C?IMUL", NULL, instr_to_ssa_str(ins));
 
         // Result in R6:R7 -> dst
-        if (dst_reg != 6) {
+        if (dst_reg == SPILL_REG) {
+            /* 目标溢出: 直接把 R6(hi)/R7(lo) 写入溢出槽 (offset0=lo, offset1=hi) */
+            const char* dsym = lookup_value_addr_symbol(isel, ins->dest);
+            if (dsym) {
+                emit_store_symbol_byte(isel, dsym, 0, "R7", ins);
+                emit_store_symbol_byte(isel, dsym, 1, "R6", NULL);
+            }
+        } else if (dst_reg != 6) {
             RegMove rmov[2] = {{.dst = dst_reg, .src = 6}, {.dst = dst_reg + 1, .src = 7}};
             emit_parallel_reg_moves(isel, rmov, 2, ins);
         }
@@ -1426,15 +1450,34 @@ static void select_operand_pair(ISelContext* isel, ValueName v, int slot,
     snprintf(hi, hin, "(%s + 1)", sym);
 }
 
+/* select 内联常量 (ssa_pass pass_inline_consts_into_instrs): labels "imm1="/"imm2=" */
+static bool select_inline_imm(Instr* ins, int idx, int64_t* out) {
+    if (!ins || !ins->labels) return false;
+    char key[16];
+    snprintf(key, sizeof(key), "imm%d=", idx);
+    size_t klen = strlen(key);
+    for (Iter it = list_iter(ins->labels); !iter_end(it);) {
+        const char* l = (const char*)iter_next(&it);
+        if (l && strncmp(l, key, klen) == 0) {
+            if (out) *out = strtoll(l + klen, NULL, 10);
+            return true;
+        }
+    }
+    return false;
+}
+
 void emit_select(ISelContext* isel, Instr* ins, Instr* next) {
     if (!ins->args || ins->args->len < 3) return;
     ValueName cond = *(ValueName*)list_get(ins->args, 0);
     ValueName tv = *(ValueName*)list_get(ins->args, 1);
     ValueName fv = *(ValueName*)list_get(ins->args, 2);
 
+    int64_t tv_inline = 0, fv_inline = 0;
+    bool tv_has_inline = select_inline_imm(ins, 1, &tv_inline);
+    bool fv_has_inline = select_inline_imm(ins, 2, &fv_inline);
     int size = ins->type ? c51_abi_type_size(ins->type) : get_value_size(isel, ins->dest);
-    int tv_size = get_value_size(isel, tv);
-    int fv_size = get_value_size(isel, fv);
+    int tv_size = tv_has_inline ? size : get_value_size(isel, tv);
+    int fv_size = fv_has_inline ? size : get_value_size(isel, fv);
     if (tv_size > size) size = tv_size;
     if (fv_size > size) size = fv_size;
     if (size < 1) size = 1;
@@ -1468,11 +1511,13 @@ void emit_select(ISelContext* isel, Instr* ins, Instr* next) {
         snprintf(lb_end, sizeof(lb_end), "%s:", l_end);
         isel_emit(isel, "JNZ", l_true, NULL, NULL);
         /* false: dst = fv */
-        c51_long_copy_to_dest(isel, ins, next, fv, 4);
+        if (fv_has_inline) c51_long_copy_imm_to_dest(isel, ins, next, fv_inline, 4);
+        else c51_long_copy_to_dest(isel, ins, next, fv, 4);
         isel_emit(isel, "SJMP", l_end, NULL, NULL);
         isel_emit(isel, lb_true, NULL, NULL, NULL);
         /* true: dst = tv */
-        c51_long_copy_to_dest(isel, ins, next, tv, 4);
+        if (tv_has_inline) c51_long_copy_imm_to_dest(isel, ins, next, tv_inline, 4);
+        else c51_long_copy_to_dest(isel, ins, next, tv, 4);
         isel_emit(isel, lb_end, NULL, NULL, NULL);
         free(l_true);
         free(l_end);
@@ -1531,6 +1576,14 @@ void emit_select(ISelContext* isel, Instr* ins, Instr* next) {
     select_operand_pair(isel, cond, 0, c_lo, sizeof(c_lo), c_hi, sizeof(c_hi), ins);
     select_operand_pair(isel, tv, 1, t_lo, sizeof(t_lo), t_hi, sizeof(t_hi), NULL);
     select_operand_pair(isel, fv, 2, f_lo, sizeof(f_lo), f_hi, sizeof(f_hi), NULL);
+    if (tv_has_inline) {
+        snprintf(t_lo, sizeof(t_lo), "#%d", (int)(tv_inline & 0xFF));
+        snprintf(t_hi, sizeof(t_hi), "#%d", (int)((tv_inline >> 8) & 0xFF));
+    }
+    if (fv_has_inline) {
+        snprintf(f_lo, sizeof(f_lo), "#%d", (int)(fv_inline & 0xFF));
+        snprintf(f_hi, sizeof(f_hi), "#%d", (int)((fv_inline >> 8) & 0xFF));
+    }
 
     if (get_value_size(isel, cond) >= 2) {
         if (strcmp(c_hi, "A") != 0) emit_mov(isel, "A", c_hi, NULL);
@@ -1706,7 +1759,12 @@ void emit_simple_cast(ISelContext* isel, Instr* ins, bool sign_extend) {
                 emit_store_symbol_byte(isel, spill_sym, 1, src_hi, NULL);
             } else if (src_size == 2) {
                 emit_store_symbol_byte(isel, spill_sym, 0, src_lo, ins);
-                emit_store_symbol_imm_byte(isel, spill_sym, 1, 0, NULL);
+                if (ins->op == IROP_ZEXT) {
+                    emit_store_symbol_imm_byte(isel, spill_sym, 1, 0, NULL);
+                } else {
+                    const char* src_hi = isel_get_hi_reg(isel, src);
+                    emit_store_symbol_byte(isel, spill_sym, 1, src_hi, NULL);
+                }
             } else if (sign_extend) {
                 char* l_neg = isel_new_label(isel, "Lsext_neg");
                 char* l_end = isel_new_label(isel, "Lsext_end");
@@ -1786,11 +1844,19 @@ void emit_simple_cast(ISelContext* isel, Instr* ins, bool sign_extend) {
                                       ? dst_lo : src_hi;
             emit_mov(isel, dst_hi, safe_src_hi, NULL);
         } else if (src_size == 2 && !sign_extend) {
-            /* ZEXT 2→2: hi byte is always 0 (zero-extension semantic).
-             * We cannot rely on the source's hi-reg being correct when
-             * the source value's linscan size differs from its inferred
-             * type size (e.g. phi-of-uchar typed as int). */
-            emit_mov(isel, dst_hi, "#0", NULL);
+            if (ins->op == IROP_ZEXT) {
+                /* ZEXT 2→2: hi byte is always 0 (zero-extension semantic).
+                 * We cannot rely on the source's hi-reg being correct when
+                 * the source value's linscan size differs from its inferred
+                 * type size (e.g. phi-of-uchar typed as int). */
+                emit_mov(isel, dst_hi, "#0", NULL);
+            } else {
+                /* BITCAST/INTTOPTR/PTRTOINT 2→2: 复制完整 16 位 (高字节保留) */
+                const char* src_hi = isel_get_hi_reg(isel, src);
+                const char* safe_src_hi = (src_hi && dst_lo && strcmp(dst_lo, src_hi) == 0)
+                                          ? dst_lo : src_hi;
+                emit_mov(isel, dst_hi, safe_src_hi, NULL);
+            }
         } else if (sign_extend) {
             char* l_neg = isel_new_label(isel, "Lsext_neg");
             char* l_end = isel_new_label(isel, "Lsext_end");
@@ -1836,7 +1902,6 @@ void emit_sub(ISelContext* isel, Instr* ins, Instr* next) {
     const char* src2_sym = (!src2_is_imm) ? lookup_value_addr_symbol(isel, src2) : NULL;
     bool src2_spilled_mem = (!src2_is_imm) && src2_sym && isel_get_value_reg(isel, src2) == SPILL_REG;
 
-    const char* src1_lo = isel_get_lo_reg(isel, src1);
     int dst_reg = alloc_dest_reg(isel, ins, next, size, true);
     bool spill_dest = isel_value_is_spilled(isel, ins->dest);
     int phys_dst_reg = dst_reg;
@@ -1968,6 +2033,8 @@ void emit_sub(ISelContext* isel, Instr* ins, Instr* next) {
     if (src2_spilled_mem && !src2_idata_direct_sub) {
         emit_load_symbol_byte(isel, src2_sym, 0, "B", NULL);
     }
+    /* 延迟解析 src1_lo (XDATA 溢出槽需 MOVX 载入 A, 必须在 B 预载之后) */
+    const char* src1_lo = isel_get_lo_reg(isel, src1);
     emit_mov(isel, "A", src1_lo, ins);
 
     if (src2_is_imm) {

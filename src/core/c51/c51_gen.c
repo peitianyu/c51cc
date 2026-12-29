@@ -1,5 +1,6 @@
 #include "c51_gen.h"
 #include "c51_isel.h"
+#include "c51_isel_internal.h"
 #include "c51_gen_global_var.h"
 #include "c51_optimize.h"
 #include "c51_encode.h"
@@ -108,8 +109,69 @@ static void process_top_level_asm(C51GenContext *ctx, SSAUnit *unit)
 }
 
 /* ???????????*/
+static bool c51_type_is_float(Ctype *t, int depth) {
+    if (!t || depth > 8) return false;
+    if (t->type == CTYPE_FLOAT || t->type == CTYPE_DOUBLE) return true;
+    if ((t->type == CTYPE_PTR || t->type == CTYPE_ARRAY) && t->ptr)
+        return c51_type_is_float(t->ptr, depth + 1);
+    if (t->type == CTYPE_STRUCT && t->fields && t->fields->list) {
+        for (Iter it = list_iter(t->fields->list); !iter_end(it);) {
+            DictEntry *e = iter_next(&it);
+            if (e && c51_type_is_float((Ctype*)dict_get(t->fields, e->key), depth + 1))
+                return true;
+        }
+    }
+    return false;
+}
+
+static void c51_reject_float_types(SSAUnit *unit) {
+    if (!unit) return;
+    for (Iter git = list_iter(unit->globals); !iter_end(git);) {
+        GlobalVar *g = iter_next(&git);
+        if (g && c51_type_is_float(g->type, 0)) {
+            fprintf(stderr, "error: c51: float/double 类型暂不支持 (%s)\n", g->name ? g->name : "?");
+            exit(1);
+        }
+    }
+    for (Iter fit = list_iter(unit->funcs); !iter_end(fit);) {
+        Func *f = iter_next(&fit);
+        if (!f) continue;
+        if (c51_type_is_float(f->ret_type, 0)) {
+            fprintf(stderr, "error: c51: float/double 返回类型暂不支持 (%s)\n", f->name ? f->name : "?");
+            exit(1);
+        }
+        if (f->param_types) {
+            for (Iter pit = list_iter(f->param_types); !iter_end(pit);) {
+                Ctype *pt = iter_next(&pit);
+                if (c51_type_is_float(pt, 0)) {
+                    fprintf(stderr, "error: c51: float/double 参数类型暂不支持 (%s)\n", f->name ? f->name : "?");
+                    exit(1);
+                }
+            }
+        }
+        if (f->blocks) {
+            for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+                Block *blk = iter_next(&bit);
+                if (!blk) continue;
+                for (int pass = 0; pass < 2; pass++) {
+                    List *lst = (pass == 0) ? blk->phis : blk->instrs;
+                    if (!lst) continue;
+                    for (Iter iit = list_iter(lst); !iter_end(iit);) {
+                        Instr *ins = iter_next(&iit);
+                        if (ins && (c51_type_is_float(ins->type, 0) || c51_type_is_float(ins->mem_type, 0))) {
+                            fprintf(stderr, "error: c51: float/double 类型暂不支持 (%s)\n", f->name ? f->name : "?");
+                            exit(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 ObjFile *c51_gen(SSAUnit *unit) {
     if(!unit) return NULL;
+    c51_reject_float_types(unit);
 
     C51GenContext *ctx = c51_ctx_new();
     if (!ctx) return NULL;
@@ -126,6 +188,8 @@ ObjFile *c51_gen(SSAUnit *unit) {
     }
 
     process_top_level_asm(ctx, unit);
+
+    c51_refine_pointer_spaces(ctx);
 
     for (Iter fit = list_iter(unit->funcs); !iter_end(fit);) {
         Func *f = iter_next(&fit);

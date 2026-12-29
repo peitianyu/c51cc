@@ -479,3 +479,111 @@ version: 0.2.7 (8051 后端加固: XDATA 溢出槽/递归软件栈/互递归/ISR
   - 8051 (c51cc) suite (源码 EXPECT + sim8051): 131/131 全部通过
   - C251 (c251cc) suite: 新增用例 127-131 全部通过 (既有 126 基线保持)
   - sim251 functional: 103 PASS / 0 FAIL
+
+version: 0.2.8 (8051 指针空间推断与全局指针重定位 + 递归/溢出修复 + 诊断加固, 2026-12-29)
+说明: 按 docs/2026-12-29-8051-c251-gaps-plan.md 逐项修复第 1-3 批 (8051 后端为主);
+C251 行为/尺寸基线保持不变。
+
+8051 (c51cc) 修复:
+  - 数据段指针重定位: 新增 RELOC_ABS16_LE (小端 16 位地址), 支持全局指针初始化
+    int *p = &x、结构体/数组指针字段 (.p = &x) 等 (0046-inits/0050-inits 通过)
+  - 指针目标存储空间统一推断 c51_infer_ptr_space:
+    ADDR(符号所在段) / OFFSET/ADD/SUB / PARAM(细化类型) / CALL(返回类型) /
+    PHI/SELECT / LOAD(全局初值重定位或本函数对符号的 STORE 扫描);
+    参数与返回值空间预扫描 (多轮迭代) 细化 pointer 类型 ctype_data,
+    resolve_ptr_space 统一走该推断 (修复 XDATA 数组作函数参数 0080-arrays、
+    函数返回指针 fn_retptr、双指针 **pp 0005-ifstmt 等)
+  - 间接寻址 scratch 冲突: 目标寄存器不得与 R0/R1 重叠 (否则 PUSH/POP 保护
+    恢复 scratch 时覆盖结果高字节)
+  - XDATA 死存储消除仅限 __ 内部符号 (用户数组可能已传参, 修复 0057-duff 等)
+  - 16/8 位乘法目标为 SPILL_REG 时直接写溢出槽 (原 isel_reg_name(SPILL_REG)
+    退化为 R7, 修复递归函数中 n*f(n-1) 返回 0)
+  - float/double: c51/c251 两后端在 gen 入口检测并明确报错退出 (不再静默误编译)
+  - 未定义符号诊断: 链接后仍未解析的重定位报错退出 (原 8051 调用未定义函数静默
+    跳转地址 0 挂起)
+
+当前基线 (2026-12-29):
+  - 8051 (c51cc) suite (源码 EXPECT + sim8051): 131/131 全部通过
+  - 8051 (c51cc) test/execute: 103 PASS / 2 TIMEOUT / 2 未定义符号 (原 98/9;
+    剩余: 0025-string/0041-queen 缺 libc, 0042-prime 慢, 0091-fptr 间接调用链待修)
+  - C251 (c251cc) suite 与 sim251 functional (103/0) 保持不变
+
+version: 0.2.9 (8051/C251 缺口逐项修复第 2 批: 指针/递归/控制流/寄存器压力/解析器/诊断, 2026-12-29)
+说明: 按 docs/2026-12-29-8051-c251-gaps-plan.md 继续逐项实现; 两后端正确性显著提升。
+
+8051 (c51cc) 修复:
+  - 间接调用 (函数指针) 返回指针空间推断: 沿函数指针值目标函数返回值空间推断
+    (0091-fptr 链式调用不再挂起)
+  - 16 位 +=1 提前返回路径同步 value_to_reg (RET 取错寄存器: 局部结构体指针字段
+    + *s.p 等场景返回错误值)
+  - 递归栈帧槽位步长按递归函数数量自适应 (<=3: 0x4000, <=6: 0x2000, <=12: 0x1000),
+    不再与 0xFC00 软件返回栈重叠 (帧 64B/深度上限仍在)
+  - _at_ 绝对地址全局变量 (DATA 绝对地址, 走 SFR/MMIO 同路径)
+  - 结构体成员多声明符 (int a, b; / int *a, b;) 与指定/部分数组初始化 ({[2]=7}、
+    未列元素补 0) 解析支持
+  - 函数返回函数指针声明 int (*f(void))(void) 解析支持
+  - 变参函数明确报错 "Variadic functions (...) are not supported"
+
+C251 (c251cc) 修复:
+  - 寄存器分配安全: 极端压力下临时寄存器不再强制溢出 pinned 活值 (会破坏已发射
+    前驱/回边代码), 改为 PUSH/POP 保护借用 + 已落槽跨块非 pinned 值寄存器缓存复用
+    (修复 60_bubble_sort 返回 9; suite 131/131)
+  - pinned 值在非支配使用块 (if/else 汇合后的 select 真分支) 补 def-spill 槽
+    (修复互递归+三元 select 报错)
+  - execute_runner.py 的 c251_libc.c 重试分支移到早退之前 (0025-string 通过;
+    test/execute 106/106)
+  - c251_sim.py 期望值解析仅取同一行 return 注释且排除 <=/>=/== 误匹配
+    (105/107 误报消除, suite 131 OK / 0 FAIL)
+  - 解析器: 结构体多声明符 / 指定数组初始化 / 返回函数指针声明支持
+  - _at_ 全局变量明确报错 (c251 暂不支持)
+  - 变参明确报错
+
+共享 SSA:
+  - switch 检查链不再提前密封进入块 (i==0): 修复 do-while 内嵌 switch 时循环变量
+    不完整 phi 被折叠成初值 (c51 挂死 / c251 错值)
+
+当前基线 (2026-12-29):
+  - 8051 (c51cc) suite (源码 EXPECT + sim8051): 131/131 全部通过
+  - 8051 (c51cc) test/execute: 104 PASS / 1 TIMEOUT / 2 未定义符号
+    (原 98/9; 剩余: 0025-string/0041-queen 缺 libc, 0042-prime 慢)
+  - C251 (c251cc) suite: 131 OK / 0 FAIL (105/107 runner 解析与 60_bubble_sort 已修)
+  - C251 (c251cc) test/execute: 106/106 PASS
+  - sim251 functional: 103 PASS / 0 FAIL
+  - C251 尺寸 (106 可比用例): Keil 13838B -> cc 10794B (78.0%);
+    超标 2 个: 130_xdata_spill_ops (250 vs 190), 60_bubble_sort (167 vs 161)
+
+
+version: 0.3.0 (内置标准头/运行时库 + 同 TU 指针空间推断 + 溢出/调用/控制流加固, 2026-12-29)
+特性:
+  - 内置标准头 (intrins.h/stdio.h/stdlib.h/string.h/stdarg.h/stddef.h/stdint.h) 优先于系统 include
+  - 内置 libc 按需自动补链 (strlen/strcmp/strcpy/strcat/memcpy/memset/memcmp/malloc/calloc/
+    printf/sprintf), 并与用户源码合并到同一 SSA 单元编译, 使跨函数指针目标空间推断可见调用点
+    (sprintf 的 dst、memcpy 的 src、strcmp 的 DATA 缓冲/CODE 字面量等)
+  - 变参函数 (c51/c251): 额外实参打包到 0xF000, va_start/va_arg 支持 (0085/0086 通过)
+  - malloc/calloc 堆 (__libc_heap) 在 c51 走 XDATA 并带 guard 偏移避免返回地址 0
+
+8051 (c51cc) 修复:
+  - select 内联常量 (imm1=/imm2=) 未解析导致选错分支 (printf %d 输出 0 根因)
+  - XDATA 溢出操作数装载保护 A 并轮转 4 个 IDATA scratch 槽, 同指令多操作数不再互相覆盖
+  - emit_add/emit_sub 延迟解析 src1_lo, 避免 XDATA 装载覆盖已预载的 B
+  - 符号比较 (emit_signed_cmp8_branch) 支持 ins 内联立即数
+  - 局部变量符号按函数修饰 __loc_<fn>_<var> (SSA 层), 同名局部数组/全局不再共享符号
+  - taken_addr 按函数重置, 避免其它函数同名全局变量取地址记录误判局部变量走内存
+  - XDATA 死存储消除仅限函数私有 __spill_/__phi_ 槽, 不再误删 __libc_* 跨函数共享静态量
+  - 调用参数准备支持立即数/操作数源 RegMove 并延后到寄存器搬运之后执行 (3 参数 memcmp 等)
+  - 未知空间指针默认按 DATA 处理 (C51 small 模型), 变参 va_arg 显式使用 xdata 指针
+  - 指针符号 STORE 扫描扩展到整个 SSA 单元 (全局指针跨函数赋值/解引用)
+
+C251 (c251cc) 修复:
+  - 分支边 phi 拷贝改到条件跳转之后按路径执行, 修复循环退出边拷贝覆盖另一路径活跃寄存器
+    (strcat/strcmp 等 libc 循环)
+  - 局部变量 __loc_ 符号直接复用, 不再二次修饰
+  - 内置头/libc 与变参同上
+
+当前基线 (2026-12-29):
+  - 8051 (c51cc) suite: 131/131
+  - 8051 (c51cc) test/execute: 除慢基线 0041/0042 外 103 PASS (0025-string 通过;
+    0039-sizeof/0106-bnot 为 c51 已知不适用项: int=2、64 位字面量)
+  - C251 (c251cc) suite: 131 OK / 0 FAIL
+  - C251 (c251cc) test/execute: 106/106 PASS
+  - sim251 functional: 103 PASS / 0 FAIL

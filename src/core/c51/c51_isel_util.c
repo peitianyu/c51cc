@@ -122,6 +122,11 @@ int alloc_temp_reg(ISelContext* isel, ValueName val, int size) {
                 isel->reg_busy[r + j] = true;
                 isel->reg_val[r + j] = val;
             }
+            if (isel->temp_alloc_count < 32) {
+                isel->temp_alloc_regs[isel->temp_alloc_count] = r;
+                isel->temp_alloc_sizes[isel->temp_alloc_count] = size;
+                isel->temp_alloc_count++;
+            }
             return r;
         }
     }
@@ -581,6 +586,7 @@ void emit_parallel_reg_moves(ISelContext* isel, RegMove* moves, int n, Instr* in
     if (!isel || !moves || n <= 0) return;
 
     bool done[64] = {0};
+    bool deferred[64] = {0};
     int remaining = n;
 
     while (remaining > 0) {
@@ -588,6 +594,16 @@ void emit_parallel_reg_moves(ISelContext* isel, RegMove* moves, int n, Instr* in
 
         for (int i = 0; i < n; i++) {
             if (done[i]) continue;
+
+            /* 立即数/操作数字符串源不读寄存器, 推迟到所有寄存器搬运之后执行,
+             * 避免提前覆盖仍被其他参数搬运读取的源寄存器 (memcmp 3 参数等)。 */
+            if (moves[i].src == IMM_REG || moves[i].src == OPND_REG) {
+                deferred[i] = true;
+                done[i] = true;
+                remaining--;
+                progressed = true;
+                continue;
+            }
 
             if (moves[i].dst == moves[i].src) {
                 done[i] = true;
@@ -635,6 +651,18 @@ void emit_parallel_reg_moves(ISelContext* isel, RegMove* moves, int n, Instr* in
             }
         }
     }
+
+    for (int i = 0; i < n; i++) {
+        if (!deferred[i]) continue;
+        const char* dst = isel_reg_name(moves[i].dst);
+        if (moves[i].src == IMM_REG) {
+            char imm[32];
+            snprintf(imm, sizeof(imm), "#%d", moves[i].imm & 0xFF);
+            emit_mov(isel, dst, imm, ins);
+        } else {
+            emit_mov(isel, dst, moves[i].opnd, ins);
+        }
+    }
 }
 
 int get_value_size(ISelContext* isel, ValueName val) {
@@ -644,6 +672,24 @@ int get_value_size(ISelContext* isel, ValueName val) {
     free(key);
     if (type) return c51_abi_type_size(type);
     return 1;
+}
+
+/* XDATA 溢出槽字节: MOVX 读入 A 后存入轮转 IDATA scratch (12..15), 返回操作数。
+ * 每指令复位轮转计数, 避免同指令内多个操作数相互覆盖。 */
+const char* c51_xdata_byte_operand(ISelContext* isel, const char* sym, int byte_idx) {
+    if (!isel || !sym) return "#0";
+    c51_long_ensure_scratch(isel);
+    static char refs[8][64];
+    static int ref_idx = 0;
+    int slot = 12 + (isel->xdata_scratch_next++ & 3);
+    char* ref = refs[ref_idx++ & 7];
+    c51_long_scratch_ref(slot, ref, 64);
+    /* 保护 A: 调用方可能已把另一个操作数装入 A 并等待后续使用 */
+    isel_emit(isel, "PUSH", "ACC", NULL, NULL);
+    emit_load_symbol_byte(isel, sym, byte_idx, "A", NULL);
+    isel_emit(isel, "MOV", ref, "A", NULL);
+    isel_emit(isel, "POP", "ACC", NULL, NULL);
+    return ref;
 }
 
 /* 解析值的一个字节为 8051 操作数 (寄存器/直接内存/立即数), 不发射代码。
@@ -681,6 +727,11 @@ void resolve_value_byte_operand(ISelContext* isel, ValueName v, int byte_idx,
     }
     if (!sym) sym = lookup_value_addr_symbol(isel, v);
     if (sym) {
+        if (isel && get_symbol_section_kind(isel, sym) == SEC_XDATA) {
+            /* XDATA 溢出槽不能直接寻址: 用 MOVX 读入 IDATA scratch 再作为操作数 */
+            snprintf(out, n, "%s", c51_xdata_byte_operand(isel, sym, byte_idx));
+            return;
+        }
         if (byte_idx == 0) snprintf(out, n, "%s", sym);
         else snprintf(out, n, "(%s + %d)", sym, byte_idx);
         return;
@@ -712,8 +763,9 @@ const char* isel_get_extended_lo_reg(ISelContext* isel, ValueName val, int width
         {
             const char* sym = lookup_value_addr_symbol(isel, val);
             if (sym) {
-                emit_load_symbol_byte(isel, sym, 0, "A", NULL);
-                return "A";
+                if (get_symbol_section_kind(isel, sym) == SEC_XDATA)
+                    return c51_xdata_byte_operand(isel, sym, 0);
+                return sym;
             }
         }
         return "A";
@@ -757,8 +809,13 @@ const char* isel_get_extended_hi_reg(ISelContext* isel, ValueName val, int width
         {
             const char* sym = lookup_value_addr_symbol(isel, val);
             if (sym) {
-                emit_load_symbol_byte(isel, sym, 1, "A", NULL);
-                return "A";
+                if (get_symbol_section_kind(isel, sym) == SEC_XDATA)
+                    return c51_xdata_byte_operand(isel, sym, 1);
+                static char hi_bufs2[4][128];
+                static int hi_buf_idx2 = 0;
+                char* buf = hi_bufs2[hi_buf_idx2++ & 3];
+                snprintf(buf, 128, "(%s + 1)", sym);
+                return buf;
             }
         }
         return "A";

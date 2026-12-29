@@ -67,6 +67,9 @@ typedef struct Instr {
             List *relocs;   /* InitReloc* 列表（指针字段地址重定位） */
         } blob; // 数组/结构/联合等初始化字节序列
     } imm;
+    /* 变参调用: 前 fixed_params 个实参走正常 ABI, 其余打包到 varargs 缓冲区 */
+    bool is_variadic;
+    int  fixed_params;
 } Instr;
 
 typedef struct Block {
@@ -94,6 +97,8 @@ typedef struct Func {
     bool        is_interrupt;
     int         interrupt_id;
     int         bank_id;
+    bool        is_variadic;
+    bool        from_builtin_libc;
 } Func;
 
 // 全局变量信息（用于C51代码生成）

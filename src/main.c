@@ -98,6 +98,87 @@ static char *replace_extension(const char *path, const char *ext)
     return out;
 }
 
+extern const char *c51_builtin_libc_src;
+
+/* 内置 libc 导出的标准函数名 (自动按需补链) */
+static const char *g_builtin_libc_funcs[] = {
+    "strlen", "strcmp", "strcpy", "strcat", "memcpy", "memset", "memcmp",
+    "calloc", "malloc", "printf", "sprintf", NULL
+};
+
+static bool unit_has_func_named(SSAUnit *unit, const char *name) {
+    if (!unit || !unit->funcs || !name) return false;
+    for (Iter it = list_iter(unit->funcs); !iter_end(it);) {
+        Func *f = iter_next(&it);
+        if (f && f->name && strcmp(f->name, name) == 0) return true;
+    }
+    return false;
+}
+
+static bool unit_references_name(SSAUnit *unit, const char *name) {
+    if (!unit || !unit->funcs || !name) return false;
+    for (Iter it = list_iter(unit->funcs); !iter_end(it);) {
+        Func *f = iter_next(&it);
+        if (!f || !f->blocks) continue;
+        for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+            Block *blk = iter_next(&bit);
+            if (!blk || !blk->instrs) continue;
+            for (Iter iit = list_iter(blk->instrs); !iter_end(iit);) {
+                Instr *ins = iter_next(&iit);
+                if (!ins || !ins->labels || ins->labels->len == 0) continue;
+                if (ins->op != IROP_CALL && ins->op != IROP_ADDR) continue;
+                const char *lbl = (const char*)list_get(ins->labels, 0);
+                if (!lbl) continue;
+                if (lbl[0] == '@') lbl++;
+                if (strcmp(lbl, name) == 0) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* 检测 SSA 单元是否需要内置 libc (调用/取地址但本单元未定义) */
+static int unit_needs_builtin_libc(SSAUnit *unit, char *defs, size_t n) {
+    if (!unit || !defs || n == 0) return 0;
+    defs[0] = '\0';
+    int found = 0;
+    for (int k = 0; g_builtin_libc_funcs[k]; k++) {
+        const char *nm = g_builtin_libc_funcs[k];
+        if (unit_has_func_named(unit, nm)) continue;
+        if (!unit_references_name(unit, nm)) continue;
+        char line[64];
+        snprintf(line, sizeof(line), "#define NEED_%s 1\n", nm);
+        size_t cur = strlen(defs);
+        if (cur + strlen(line) + 1 < n) strcat(defs, line);
+        found = 1;
+    }
+    return found;
+}
+
+/* 解析内置 libc 源码为 toplevels (临时文件, 带 NEED_* 开关) */
+static List *parse_builtin_libc_toplevels(const char *need_defs) {
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir) tmpdir = getenv("TEMP");
+    if (!tmpdir || !*tmpdir) tmpdir = ".";
+    static int seq = 0;
+    char path[600];
+    snprintf(path, sizeof(path), "%s/c51cc_libc_%d.c", tmpdir, seq++);
+    FILE *fp = fopen(path, "w");
+    if (!fp) return NULL;
+    fputs(need_defs ? need_defs : "", fp);
+    fputs("#include <stdarg.h>\n", fp);
+    fputs(c51_builtin_libc_src, fp);
+    fclose(fp);
+    List *tl = NULL;
+    if (pp_preprocess_to_stdin(path)) {
+        set_current_filename(path);
+        parser_reset();
+        tl = read_toplevels();
+    }
+    remove(path);
+    return tl;
+}
+
 int main(int argc, char **argv) {
     int opt_ast = 0;
     int opt_ssa = 0;
@@ -237,6 +318,7 @@ int main(int argc, char **argv) {
     /* ---- 支持多文件编译/链接 ---- */
     List *objs = make_list();
     const char *first_input = NULL;
+    bool libc_embedded = false;
 
     for (Iter it = list_iter(input_paths); !iter_end(it);) {
         char *path = iter_next(&it);
@@ -291,6 +373,29 @@ int main(int argc, char **argv) {
             list_free(strings);
             list_free(ctypes);
             continue; /* next input file */
+        }
+
+        /* 按需把内置 libc 嵌入同一 SSA 单元: 使跨函数指针目标空间推断
+         * (如 sprintf 的 dst / memcpy 的 src) 能看到用户调用点。 */
+        if (!libc_embedded) {
+            char needs[1024];
+            if (unit_needs_builtin_libc(b->unit, needs, sizeof(needs))) {
+                List *lt = parse_builtin_libc_toplevels(needs);
+                if (lt) {
+                    int before = b->unit->funcs ? b->unit->funcs->len : 0;
+                    for (Iter li = list_iter(lt); !iter_end(li);) {
+                        Ast *lv = iter_next(&li);
+                        if (lv) ast_to_ssa(b, lv);
+                    }
+                    if (b->unit->funcs) {
+                        for (int fi = before; fi < b->unit->funcs->len; fi++) {
+                            Func *lf = (Func*)list_get(b->unit->funcs, fi);
+                            if (lf) lf->from_builtin_libc = true;
+                        }
+                    }
+                    libc_embedded = true;
+                }
+            }
         }
 
         /* 优化 */
@@ -412,6 +517,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "error: linking objects failed\n");
             goto fail_cleanup;
         }
+        out->is_linked = 1;
         /* 释放原始对象列表（obj_link 不会释放输入对象） */
         for (Iter it2 = list_iter(objs); !iter_end(it2);) {
             ObjFile *o = iter_next(&it2);
@@ -424,6 +530,54 @@ int main(int argc, char **argv) {
     if (linked_obj && linked_obj != out) {
         obj_free(out);
         out = linked_obj;
+    }
+
+    /* 未定义符号诊断: 链接后仍有无法解析的重定位 → 报错退出, 避免静默调用地址 0 */
+    {
+        int unresolved = 0;
+        if (out && out->relocs) {
+            for (Iter rit = list_iter(out->relocs); !iter_end(rit);) {
+                Reloc *rel = iter_next(&rit);
+                if (!rel || !rel->symbol) continue;
+                bool defined = false;
+                for (Iter sit = list_iter(out->symbols); !iter_end(sit);) {
+                    Symbol *sym = iter_next(&sit);
+                    if (sym && sym->name && strcmp(sym->name, rel->symbol) == 0 &&
+                        sym->section >= 0) { defined = true; break; }
+                }
+                if (!defined && rel->symbol[0] == '_') {
+                    for (Iter sit = list_iter(out->symbols); !iter_end(sit);) {
+                        Symbol *sym = iter_next(&sit);
+                        if (sym && sym->name && sym->kind == SYM_FUNC &&
+                            strcmp(sym->name, rel->symbol + 1) == 0 && sym->section >= 0) {
+                            defined = true; break;
+                        }
+                    }
+                }
+                if (!defined) {
+                    const char *nm = rel->symbol;
+                    if (nm[0] == '_') nm++;
+                    fprintf(stderr, "error: undefined symbol '%s'", nm);
+                    fprintf(stderr, "\n");
+                    unresolved++;
+                    if (unresolved >= 8) break;
+                }
+            }
+        }
+        if (unresolved > 0) {
+            if (out) obj_free(out);
+            if (asm_fp != stdout) fclose(asm_fp);
+            if (hex_fp != stdout && hex_fp != asm_fp) fclose(hex_fp);
+            if (asm_path) remove(asm_path);
+            if (hex_path && hex_path != asm_path) remove(hex_path);
+            free(asm_path);
+            free(hex_path);
+            for (Iter it5 = list_iter(input_paths); !iter_end(it5);) free(iter_next(&it5));
+            free(input_paths);
+            free(objs);
+            pp_global_free();
+            return 1;
+        }
     }
 
     /* 输出 */

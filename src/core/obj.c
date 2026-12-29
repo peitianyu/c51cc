@@ -289,6 +289,13 @@ static int apply_reloc(Reloc *rel, Section *sec, Symbol *sym)
             sec->bytes[offset + 1] = (unsigned char)(sym_addr & 0xFF);
             break;
             
+        case RELOC_ABS16_LE:
+            /* 数据区指针初值: 8051 内存布局为小端 (低字节在前) */
+            if (offset + 2 > sec->bytes_len) return -1;
+            sec->bytes[offset] = (unsigned char)(sym_addr & 0xFF);
+            sec->bytes[offset + 1] = (unsigned char)((sym_addr >> 8) & 0xFF);
+            break;
+
         case RELOC_REL8:
             if (offset + 1 > sec->bytes_len) return -1;
             sec->bytes[offset] = (unsigned char)((sym_addr - offset - 1) & 0xFF);
@@ -327,9 +334,8 @@ static int apply_relocs(ObjFile *out)
             int is_runtime = sname && (sname[0] == '?' ||
                                        (sname[0] == '_' && sname[1] != '_'));
             if (is_runtime) continue; /* leave for later resolution */
-            fprintf(stderr, "obj: undefined symbol '%s' for relocation\n",
-                    rel->symbol ? rel->symbol : "(null)");
-            return -1;
+            /* 保留未解析重定位 (由 main 链接后统一诊断/自动补链 libc 解析) */
+            continue;
         }
         
         if (apply_reloc(rel, sec, sym) != 0) return -1;
@@ -358,9 +364,11 @@ ObjFile *obj_link(List *objs)
      * 0x00-0x2F 保留给寄存器组/栈/运行时 helper scratch，
      * DATA 从 0x30 开始，IDATA 紧随 DATA 之后，避免两类对象重叠。 */
     int total_data = 0;
+    bool any_linked = false;
     for (Iter oit = list_iter(objs); !iter_end(oit);) {
         ObjFile *obj = iter_next(&oit);
         if (!obj) continue;
+        if (obj->is_linked) { any_linked = true; continue; }
         for (Iter sit = list_iter(obj->sections); !iter_end(sit);) {
             Section *in = iter_next(&sit);
             if (!in) continue;
@@ -370,8 +378,9 @@ ObjFile *obj_link(List *objs)
             }
         }
     }
-    int data_iram_base = 0x30;
-    int idata_iram_base = data_iram_base + total_data;
+    if (getenv("OBJ_DBG_LINK")) fprintf(stderr, "[link] total_data=%d\n", total_data);
+    int data_iram_base = any_linked ? 0 : 0x30;
+    int idata_iram_base = any_linked ? 0 : (0x30 + total_data);
     int data_base_applied = 0;
     int idata_base_applied = 0;
     
@@ -386,10 +395,10 @@ ObjFile *obj_link(List *objs)
             if (!in) continue;
             
             Section *out_sec = ensure_out_section(out, in->kind);
-            if (in->kind == SEC_DATA && !data_base_applied && data_iram_base > 0) {
+            if (!obj->is_linked && in->kind == SEC_DATA && !data_base_applied && data_iram_base > 0) {
                 section_append_zeros(out_sec, data_iram_base);
                 data_base_applied = 1;
-            } else if (in->kind == SEC_IDATA && !idata_base_applied && idata_iram_base > 0) {
+            } else if (!obj->is_linked && in->kind == SEC_IDATA && !idata_base_applied && idata_iram_base > 0) {
                 section_append_zeros(out_sec, idata_iram_base);
                 idata_base_applied = 1;
             }

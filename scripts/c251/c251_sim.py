@@ -34,18 +34,18 @@ def parse_expected(src_text):
     """
     def nums_in_comment(comment):
         # 注释内所有 `= N` (排除十六进制 0x.., 取最后一个)
-        nums = re.findall(r"=\s*(?!0[xX])(-?\d+)", comment)
+        nums = re.findall(r"(?<![<>=!])=\s*(?!0[xX])(-?\d+)", comment)
         return int(nums[-1]) if nums else None
 
     m = re.search(r"/\*\s*EXPECT\s+(-?\d+)\s*\*/", src_text)
     if m:
         return int(m.group(1))
-    # return 行后紧跟的纯数字注释
-    m = re.search(r"return\s+[^;]*;\s*/\*\s*(-?\d+)\s*\*/", src_text)
+    # return 行后紧跟的纯数字注释 (必须同一行, 避免跨行误取后续注释)
+    m = re.search(r"return[ \t]+[^;\n]*;[ \t]*/\*[ \t]*(-?\d+)[ \t]*\*/", src_text)
     if m:
         return int(m.group(1))
-    # return 行后紧跟的 `... = N` 注释
-    for cm in re.finditer(r"return\s+[^;]*;\s*/\*(.*?)\*/", src_text, re.S):
+    # return 行后紧跟的 = N 注释 (同一行)
+    for cm in re.finditer(r"return[ \t]+[^;\n]*;[ \t]*/\*([^\n]*?)\*/", src_text):
         v = nums_in_comment(cm.group(1))
         if v is not None:
             return v

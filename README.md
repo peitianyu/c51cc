@@ -2,7 +2,7 @@
 
 `c51cc` 是一个用 C 语言编写的开源 **8051 / MCS-251 (Intel 251 Source Mode)** C 编译器，包含完整前端、SSA 中间表示与优化器、两个代码生成后端（`c51cc` 8051 后端、`c251cc` MCS-251 后端）、对象文件链接、Intel HEX 输出，以及配套的独立 MCS-251 指令级仿真器 `sim251`。
 
-项目以 **可执行语义正确性** 为最高优先级：`sim251` 的行为断言是唯一真值；Keil C251 (`OPTIMIZE(9,SIZE)`) 的代码尺寸仅用于优化对标。当前 `c251cc` 在全部 103 个可比用例上代码尺寸均不超过 Keil C251，合计 **10178B vs Keil 13072B (77.9%)**，0 个超标用例。
+项目以 **可执行语义正确性** 为最高优先级：`sim251` 的行为断言是唯一真值；Keil C251 (`OPTIMIZE(9,SIZE)`) 的代码尺寸仅用于优化对标。当前 `c251cc` 在 106 个可比用例上合计 **10794B vs Keil 13838B (78.0%)**，其中 2 个用例略超标（`130_xdata_spill_ops` / `60_bubble_sort`）。
 
 ## 特性
 
@@ -32,9 +32,9 @@
 | 项目 | 结果 |
 |------|------|
 | `test/suite` 回归 | **131 OK / 0 FAIL** |
-| `test/execute` 功能测试 | **106 PASS / 1 FAIL**（仅既有 `0041-queen` 超时基线） |
-| 尺寸对比（103 个可与 Keil 比较的用例） | Keil 13072B → `c251cc -O1` **10178B (77.9%)**，**0 个超标** |
-| 最紧用例 | `112_long_stress` 619B vs Keil 617B |
+| `test/execute` 功能测试 | **106/106 PASS**（C251 侧，含系统库自动补链） |
+| 尺寸对比（106 个可与 Keil 比较的用例） | Keil 13838B → `c251cc -O1` **10794B (78.0%)**，2 个超标（+60 / +6B） |
+| 8051 后端 | `test/suite` 131/131；`test/execute` 104 通过 / 1 超时 / 2 缺 libc |
 
 > 尺寸与测试数据基线见 [version.txt](version.txt)，各轮优化与设计记录见 [docs/2026-08-18-c251-long-32bit-support.md](docs/2026-08-18-c251-long-32bit-support.md)。
 
@@ -212,3 +212,7 @@ python scripts/regress8051.py                       # 8051 回归辅助
 - `c251cc` 的 32 位库例程为对象内本地定义（与 Keil `?C?` 同名），与 Keil C 库混链可能重复定义
 - 部分寄存器分配策略比 Keil 保守；普通 `bit` 全局变量超过 128 位会报错
 - 默认 sparse HEX 跳过向量表间隙（烧录真实硬件时使用 `C251_HEX_FILL_GAPS=1` 或 `C251_VECTOR_SAFE=1`）
+- 内置标准头与按需 libc（`stdio.h`/`stdlib.h`/`string.h`/`stdarg.h`/`stdint.h`/`stddef.h`/`intrins.h`；`printf`/`sprintf` 需用户提供 `putchar`）；c51 指针为 2 字节，无法在运行时区分 DATA/CODE/XDATA，同一函数参数在程序内同时接收 DATA 与 CODE 指针时空间推断会回退 DATA
+- 不支持 float/double（明确报错）、结构体按值返回/赋值、`far` 非常量指针
+- `long long` 按 32 位 `long` 处理（C251 无 64 位）
+- c51cc 递归帧 64 字节/深度上限（槽位按递归函数数自适应，避免与软件返回栈重叠）

@@ -523,9 +523,16 @@ static bool interval_crosses_call(Func* func, int start, int end) {
     return false;
 }
 
+/* 内置 libc 函数: 溢出槽/参数影子槽走 XDATA, 避免与主程序共享 80B IRAM */
+static bool c51_func_is_libc(C51GenContext* genctx) {
+    return genctx && genctx->current_func && genctx->current_func->from_builtin_libc;
+}
+
 static const char* ensure_local_value_symbol(C51GenContext* genctx, const char* name, int size, SectionKind use_kind) {
     if (!genctx || !genctx->obj || !name || size <= 0) return NULL;
 
+    if (c51_func_is_libc(genctx) && (use_kind == SEC_DATA || use_kind == SEC_IDATA))
+        use_kind = SEC_XDATA;
     if ((use_kind == SEC_DATA || use_kind == SEC_IDATA) &&
         c51_iram_used(genctx) + size > 80) {
         use_kind = SEC_XDATA;
@@ -1367,6 +1374,8 @@ static void spill_param_to_memory(C51GenContext* gen, Func* f,
     if (gen->obj) {
         SectionKind use_kind = gen->spill_section;
         if (gen->spill_use_xdata_for_large && size > 1) use_kind = SEC_XDATA;
+        if (c51_func_is_libc(gen) && (use_kind == SEC_DATA || use_kind == SEC_IDATA))
+            use_kind = SEC_XDATA;
         if ((use_kind == SEC_DATA || use_kind == SEC_IDATA) &&
             c51_iram_used(gen) + size > 80) {
             use_kind = SEC_XDATA;

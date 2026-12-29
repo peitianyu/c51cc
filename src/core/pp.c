@@ -301,8 +301,11 @@ static bool is_predefined_macro(const char *name)
            strcmp(name, "__STDC__") == 0 ||
            strcmp(name, "__STDC_VERSION__") == 0 ||
            strcmp(name, "__STDC_HOSTED__") == 0 ||
-           strcmp(name, "__C251__") == 0 ||
+#ifdef C251CC_BUILD
+           strcmp(name, "__C251__") == 0;
+#else
            strcmp(name, "__C51__") == 0;
+#endif
 }
 
 static void pp_init_date_time(PPContext *ctx)
@@ -393,12 +396,16 @@ static char *pp_predefined_macro_expansion(PPContext *ctx, const char *name)
     if (strcmp(name, "__STDC_HOSTED__") == 0) {
         return strdup("0");
     }
+#ifdef C251CC_BUILD
     if (strcmp(name, "__C251__") == 0) {
         return strdup("1");
     }
+#endif
+#ifndef C251CC_BUILD
     if (strcmp(name, "__C51__") == 0) {
         return strdup("1");
     }
+#endif
 
     return NULL;
 }
@@ -963,6 +970,88 @@ static long pp_eval_if_expr(PPContext *ctx, const char *args)
     return v;
 }
 
+typedef struct { const char *name; const char *body; } BuiltinHeader;
+static const BuiltinHeader g_builtin_headers[] = {
+    { "intrins.h",
+"#ifndef __INTRINS_H__\n"
+"#define __INTRINS_H__\n"
+"#define _nop_() __asm__(\"NOP\")\n"
+"#define _irq_() __asm__(\"NOP\")\n"
+"#define _push_(b) ((void)0)\n"
+"#define _pop_(b) ((void)0)\n"
+"#endif\n" },
+    { "stdio.h",
+"#ifndef __STDIO_H__\n"
+"#define __STDIO_H__\n"
+"int printf(char *fmt, ...);\n"
+"int sprintf(char *dst, char *fmt, ...);\n"
+"int putchar(char c);\n"
+"#endif\n" },
+    { "stdlib.h",
+"#ifndef __STDLIB_H__\n"
+"#define __STDLIB_H__\n"
+"int *calloc(int n, int size);\n"
+"char *malloc(int size);\n"
+"#endif\n" },
+    { "string.h",
+"#ifndef __STRING_H__\n"
+"#define __STRING_H__\n"
+"int strlen(char *s);\n"
+"int strcmp(char *a, char *b);\n"
+"char *strcpy(char *dst, char *src);\n"
+"char *strcat(char *dst, char *src);\n"
+"char *memcpy(char *d, char *s, int n);\n"
+"char *memset(char *d, int c, int n);\n"
+"int memcmp(char *a, char *b, int n);\n"
+"#endif\n" },
+    { "stdarg.h",
+"#ifndef __STDARG_H__\n"
+"#define __STDARG_H__\n"
+"typedef unsigned int va_list;\n"
+"#define va_start(ap, last) ((ap) = 0)\n"
+"#define va_end(ap) ((ap) = (ap))\n"
+"#ifdef __C51__\n"
+"#define va_arg(ap, type) (*(type xdata *)(0xF000 + ((ap) += sizeof(type)) - sizeof(type)))\n"
+"#else\n"
+"#define va_arg(ap, type) (*(type *)(0xF000 + ((ap) += sizeof(type)) - sizeof(type)))\n"
+"#endif\n"
+"#endif\n" },
+    { "stddef.h",
+"#ifndef __STDDEF_H__\n"
+"#define __STDDEF_H__\n"
+"typedef unsigned int size_t;\n"
+"#define NULL ((void *)0)\n"
+"#endif\n" },
+    { "stdint.h",
+"#ifndef __STDINT_H__\n"
+"#define __STDINT_H__\n"
+"typedef signed char int8_t;\n"
+"typedef unsigned char uint8_t;\n"
+"typedef int int16_t;\n"
+"typedef unsigned int uint16_t;\n"
+"typedef long int32_t;\n"
+"typedef unsigned long uint32_t;\n"
+"#endif\n" },
+};
+static FILE *open_builtin_header(const char *filename, char **fullpath)
+{
+    if (!filename) return NULL;
+    for (unsigned i = 0; i < sizeof(g_builtin_headers) / sizeof(g_builtin_headers[0]); i++) {
+        if (strcmp(g_builtin_headers[i].name, filename) != 0) continue;
+        FILE *fp = tmpfile();
+        if (!fp) return NULL;
+        fputs(g_builtin_headers[i].body, fp);
+        rewind(fp);
+        if (fullpath) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "<builtin:%s>", filename);
+            *fullpath = strdup(buf);
+        }
+        return fp;
+    }
+    return NULL;
+}
+
 static FILE *open_include_file(PPContext *ctx, const char *filename, char **fullpath)
 {
     FILE *fp = NULL;
@@ -974,7 +1063,14 @@ static FILE *open_include_file(PPContext *ctx, const char *filename, char **full
         *fullpath = resolved ? resolved : strdup(filename);
         return fp;
     }
-    
+
+    /* 内置标准头 (intrins.h/stdio.h/stdlib.h/string.h/stdarg.h/stdint.h/stddef.h)
+     * 优先于系统 include 路径 (避免误用宿主 glibc 头) */
+    {
+        FILE *bfp = open_builtin_header(filename, fullpath);
+        if (bfp) return bfp;
+    }
+
     for (Iter i = list_iter(ctx->include_paths); !iter_end(i);) {
         char *path = iter_next(&i);
         char buf[1024];

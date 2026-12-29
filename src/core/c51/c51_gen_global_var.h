@@ -21,7 +21,7 @@ bool handle_extern_global_var(C51GenContext* ctx, GlobalVar* g);
 void handle_normal_global_var(C51GenContext* ctx, GlobalVar* g);
 
 /* 辅助函数 */
-void append_init_bytes_safe(Section* sec, GlobalVar* g);
+void append_init_bytes_safe(C51GenContext* ctx, int sec_idx, int sym_off, Section* sec, GlobalVar* g);
 void add_data_symbol(C51GenContext* ctx, const char* name,
                      int sec_idx, unsigned int addr_or_offset,
                      int size, int flags);

@@ -187,6 +187,8 @@ static Ast *ast_gvar(Ctype *ctype, char *name, bool filelocal)
     r->varname = name;
     r->glabel = filelocal ? make_label() : name;
     dict_put(globalenv, name, r);
+    r->has_at = 0;
+    r->at_addr = 0;
     return r;
 }
 
@@ -206,6 +208,8 @@ static Ast *ast_funcall(Ctype *ctype, char *fname, List *args, Ast *fnexpr)
 {
     Ast *r = malloc(sizeof(Ast));
     r->type = AST_FUNCALL;
+    r->is_variadic = 0;
+    r->fixed_params = 0;
     r->ctype = ctype;
     r->fname = fname;
     r->args = args;
@@ -231,6 +235,8 @@ static Ast *ast_func_def(Ctype *rettype,
 {
     Ast *r = malloc(sizeof(Ast));
     r->type = AST_FUNC_DEF;
+    r->is_variadic = 0;
+    r->fixed_params = 0;
     r->ctype = rettype;
     r->fname = fname;
     r->params = params;
@@ -244,6 +250,8 @@ static Ast *ast_func_decl(Ctype *rettype, char *fname, List *params)
 {
     Ast *r = malloc(sizeof(Ast));
     r->type = AST_FUNC_DECL;
+    r->is_variadic = 0;
+    r->fixed_params = 0;
     r->ctype = rettype;
     r->fname = fname;
     r->params = params;
@@ -928,7 +936,10 @@ static Ast *read_func_args(char *fname, Ast *func_ptr)
     Ast *func = dict_get(functionenv, fname);
     if(!func) error("Undecl function: %s", fname);
     
-    return ast_funcall(func->ctype, fname, args, NULL);
+    Ast *call = ast_funcall(func->ctype, fname, args, NULL);
+    call->is_variadic = func->is_variadic;
+    call->fixed_params = func->params ? (int)list_len(func->params) : 0;
+    return call;
 }
 
 static Ast *read_ident_or_func(char *name)
@@ -1552,7 +1563,7 @@ static bool is_type_keyword(const Token tok)
     bool is_keyword = get_ctype(tok) || is_ident(tok, "struct") || is_ident(tok, "union") || is_ident(tok, "enum") || 
         is_ident(tok, "const") || is_ident(tok, "volatile") || is_ident(tok, "restrict") ||
         is_ident(tok, "static") || is_ident(tok, "extern") || is_ident(tok, "unsigned")|| 
-        is_ident(tok, "register") || is_ident(tok, "typedef") || is_ident(tok, "inline") || 
+        is_ident(tok, "register") || is_ident(tok, "typedef") || is_ident(tok, "inline") || is_ident(tok, "signed") || 
         is_ident(tok, "noreturn") || is_ident(tok, "short") || is_ident(tok, "data") || is_ident(tok, "idata") || 
         is_ident(tok, "pdata") || is_ident(tok, "xdata") || is_ident(tok, "edata") || 
         is_ident(tok, "code") || is_ident(tok, "sfr") || is_ident(tok, "sbit") || 
@@ -1635,7 +1646,14 @@ static Ast *read_decl_array_init_recurse(Ctype *ctype)
 
     expect('}');
 
-    if (expect_rows != -1 && actual_rows != expect_rows)
+    /* C 语义: 未显式初始化的尾部元素补 0 (支持部分初始化/指定初始化 [i]=v) */
+    if (expect_rows != -1 && actual_rows < expect_rows) {
+        while (actual_rows < expect_rows) {
+            list_push(row_list, ast_inttype(ctype->ptr, 0));
+            actual_rows++;
+        }
+    }
+    if (expect_rows != -1 && actual_rows > expect_rows)
         error("Array row count mismatch: expect %d, got %d",
               expect_rows, actual_rows);
 
@@ -1777,73 +1795,91 @@ static Dict *read_struct_union_fields(bool is_struct_type)
             break;
         
         // 读取类型说明符
-        Ctype *ctype = read_decl_spec();
-        Token name = read_token();
-        
-        /* 匿名 struct/union (非递归): 无名成员透传到父层
-         *   匿名 struct (0047-anonexport): 顺序布局
-         *   匿名 union   (0051-inits):   成员共享同一偏移 (重叠) */
-        if (is_punct(name, ';') && ctype->type == CTYPE_STRUCT) {
-            Dict *inner = ctype->fields;
-            /* 匿名 union: 整个组一个组号 (每个成员 bit_offset 相同) */
-            int ugid = ctype->is_union ? -(++anon_union_group_seq) : 0;
-            if (inner) {
-                for (Iter fi = list_iter(inner->list); !iter_end(fi);) {
-                    DictEntry *e = iter_next(&fi);
-                    Ctype *field = dict_get(inner, e->key);
-                    if (field) {
-                        Ctype *fcopy = malloc(sizeof(Ctype));
-                        memcpy(fcopy, field, sizeof(Ctype));
-                        if (ctype->is_union) {
-                            fcopy->offset = 0;
-                            fcopy->bit_offset = ugid;  /* 布局循环同组共享偏移 */
-                        }
-                        dict_put(r, e->key, fcopy);
-                    }
+        Ctype *decl_base = read_decl_spec();
+        /* 后续逗号分隔声明符的基类型: 去掉首个声明符上的指针层 */
+        Ctype *plain_base = decl_base;
+        while (plain_base && plain_base->type == CTYPE_PTR) plain_base = plain_base->ptr;
+        Ctype *ctype = decl_base;
+        int first_decl = 1;
+        while (1) {
+            if (!first_decl) {
+                /* 逗号后: 先消费可选的 '*' 指针层 */
+                ctype = plain_base;
+                while (is_punct(peek_token(), '*')) {
+                    read_token();
+                    ctype = make_ptr_type(ctype);
                 }
             }
-            bit_offset += ctype->size;
-            continue;  /* 已消费 ';' */
-        }
+            first_decl = 0;
+            Token name = read_token();
 
-        // 检查是否是函数指针语法: type (*name)(params)
-        if (is_punct(name, '(')) {
-            Token next_tok = read_token();
-            if (is_punct(next_tok, '*')) {
-                // 函数指针: type (*name)(params)
-                name = read_token();
-                if (get_ttype(name) != TTYPE_IDENT)
-                    error("Identifier expected in function pointer, but got %s", token_to_string(name));
-                expect(')');
-                expect('(');
-                // 读取参数列表
-                read_func_ptr_params();
-                // 创建函数指针类型
-                ctype = make_ptr_type(ctype);
-            } else {
-                unget_token(next_tok);
+            /* 匿名 struct/union (非递归): 无名成员透传到父层
+             *   匿名 struct (0047-anonexport): 顺序布局
+             *   匿名 union   (0051-inits):   成员共享同一偏移 (重叠) */
+            if (is_punct(name, ';') && ctype->type == CTYPE_STRUCT) {
+                Dict *inner = ctype->fields;
+                int ugid = ctype->is_union ? -(++anon_union_group_seq) : 0;
+                if (inner) {
+                    for (Iter fi = list_iter(inner->list); !iter_end(fi);) {
+                        DictEntry *e = iter_next(&fi);
+                        Ctype *field = dict_get(inner, e->key);
+                        if (field) {
+                            Ctype *fcopy = malloc(sizeof(Ctype));
+                            memcpy(fcopy, field, sizeof(Ctype));
+                            if (ctype->is_union) {
+                                fcopy->offset = 0;
+                                fcopy->bit_offset = ugid;
+                            }
+                            dict_put(r, e->key, fcopy);
+                        }
+                    }
+                }
+                bit_offset += ctype->size;
+                break;  /* 匿名成员以 ';' 结束, 无后续逗号 */
+            }
+
+            // 检查是否是函数指针语法: type (*name)(params)
+            if (is_punct(name, '(')) {
+                Token next_tok = read_token();
+                if (is_punct(next_tok, '*')) {
+                    name = read_token();
+                    if (get_ttype(name) != TTYPE_IDENT)
+                        error("Identifier expected in function pointer, but got %s", token_to_string(name));
+                    expect(')');
+                    expect('(');
+                    read_func_ptr_params();
+                    ctype = make_ptr_type(ctype);
+                } else {
+                    unget_token(next_tok);
+                    error("Identifier expected, but got %s", token_to_string(name));
+                }
+            } else if (get_ttype(name) != TTYPE_IDENT) {
                 error("Identifier expected, but got %s", token_to_string(name));
             }
-        } else if (get_ttype(name) != TTYPE_IDENT) {
-            error("Identifier expected, but got %s", token_to_string(name));
-        }
-        
-        // 读取数组维度
-        ctype = read_array_dimensions(ctype);
-        
-        int bit_size = 0;
-        Token tok = peek_token();
-        if(is_struct_type && is_punct(tok, ':')) {
-            read_token();
-            Ast* bit_ast = read_expr();
-            if(!is_inttype(bit_ast->ctype))
-                error("Bit field need int type, but got %s", ctype_to_string(bit_ast->ctype));
-            bit_size = eval_intexpr(bit_ast);
-        }
 
-        dict_put(r, get_ident(name), make_struct_field_type(ctype, 0, bit_offset, bit_size));
-        bit_offset += bit_size;
-        expect(';');
+            // 读取数组维度
+            ctype = read_array_dimensions(ctype);
+
+            int bit_size = 0;
+            Token tok = peek_token();
+            if (is_struct_type && is_punct(tok, ':')) {
+                read_token();
+                Ast* bit_ast = read_expr();
+                if (!is_inttype(bit_ast->ctype))
+                    error("Bit field need int type, but got %s", ctype_to_string(bit_ast->ctype));
+                bit_size = eval_intexpr(bit_ast);
+            }
+
+            dict_put(r, get_ident(name), make_struct_field_type(ctype, 0, bit_offset, bit_size));
+            bit_offset += bit_size;
+
+            if (is_punct(peek_token(), ',')) {
+                read_token();
+                continue;
+            }
+            expect(';');
+            break;
+        }
     }
     expect('}');
     return r;
@@ -2040,6 +2076,7 @@ static int read_decl_ctype_attr(Token tok, int *attr_out) {
     else if (is_ident(tok, "static"))   { attr.c_attr.ctype_static = 1; }
     else if (is_ident(tok, "extern"))   { attr.c_attr.ctype_extern = 1; }
     else if (is_ident(tok, "unsigned")) { attr.c_attr.ctype_unsigned = 1; }
+    else if (is_ident(tok, "signed"))   { return 1; /* 默认有符号: 消费关键字 */ }
     else if (is_ident(tok, "register")) { attr.c_attr.ctype_register = 1; }
     else if (is_ident(tok, "typedef"))  { attr.c_attr.ctype_typedef = 1; }
     else if (is_ident(tok, "inline"))   { attr.c_attr.ctype_inline = 1; }
@@ -2709,15 +2746,30 @@ static Ast *read_compound_stmt(void)
     return ast_compound_stmt(list);
 }
 
+static int last_params_variadic = 0;
+
 static List *read_params(void)
 {
     List *params = make_list();
     static int anon_param_seq = 0;
+    last_params_variadic = 0;
     Token tok = read_token();
+
+    if (is_punct(tok, PUNCT_ELLIPSIS)) {
+        last_params_variadic = 1;
+        expect(')');
+        return params;
+    }
     if (is_punct(tok, ')'))
         return params;
     unget_token(tok);
     while (1) {
+        if (is_punct(peek_token(), PUNCT_ELLIPSIS)) {
+            read_token();
+            last_params_variadic = 1;
+            expect(')');
+            break;
+        }
         Ctype *ctype = read_decl_spec();
         tok = read_token();
         
@@ -2853,6 +2905,7 @@ static Ast *read_func_def(Ctype *rettype, char *fname)
     expect('(');
     localenv = make_dict(globalenv);
     List *params = read_params();
+    int fn_variadic = last_params_variadic;
 
     /* C51 标准中断语法: void f(void) interrupt N [using M] { } — 参数后后缀 */
     int isr_id = -1;
@@ -2878,6 +2931,7 @@ static Ast *read_func_def(Ctype *rettype, char *fname)
         /* 中断函数: 构建 AST_INTERRUPT_DEF 而非普通函数 */
         if (isr_id >= 0) {
             Ast *func_decl = ast_func_decl(rettype, fname, params);
+                func_decl->is_variadic = fn_variadic;
             dict_put(functionenv, fname, func_decl);
             localenv = make_dict(localenv);
             localvars = make_list();
@@ -2892,6 +2946,7 @@ static Ast *read_func_def(Ctype *rettype, char *fname)
         }
         // 先创建函数声明并添加到符号表，支持递归调用
         Ast *func_decl = ast_func_decl(rettype, fname, params);
+                func_decl->is_variadic = fn_variadic;
         dict_put(functionenv, fname, func_decl);
         
         localenv = make_dict(localenv);
@@ -2899,6 +2954,7 @@ static Ast *read_func_def(Ctype *rettype, char *fname)
         labels = make_list();
         Ast *body = read_compound_stmt();
         Ast *r = ast_func_def(rettype, fname, params, body, localvars, labels);
+        r->is_variadic = fn_variadic;
         localenv = dict_parent(localenv);
         localvars = NULL;
         labels = NULL;
@@ -2908,6 +2964,7 @@ static Ast *read_func_def(Ctype *rettype, char *fname)
         return r;
     }else if (is_punct(tok, ';')) {
         Ast *r = ast_func_decl(rettype, fname, params);
+        r->is_variadic = fn_variadic;
         dict_put(functionenv, fname, r);
         return r;
     }
@@ -3003,6 +3060,42 @@ static Ast *read_decl_or_func_def(void)
             if (get_ttype(name_tok) != TTYPE_IDENT)
                 error("Identifier expected in function pointer, but got %s", token_to_string(name_tok));
             ident = get_ident(name_tok);
+            /* 函数返回函数指针: T (*name(params))(params2) [body|;] */
+            if (is_punct(peek_token(), '(')) {
+                expect('(');
+                List *params = read_params();
+                int fptr_fn_variadic = last_params_variadic;
+                expect(')');
+                expect('(');
+                read_func_ptr_params();
+                Ctype *fnptr_ret = make_ptr_type(ctype);
+                if (have_redefine_func(ident))
+                    error("Redeclaration function: %s", ident);
+                Token t = read_token();
+                if (is_punct(t, ';')) {
+                    Ast *r = ast_func_decl(fnptr_ret, ident, params);
+                    r->is_variadic = fptr_fn_variadic;
+                    dict_put(functionenv, ident, r);
+                    return r;
+                }
+                if (!is_punct(t, '{'))
+                    error("Expected '{' or ';' after function returning function pointer");
+                localenv = make_dict(globalenv);
+                Ast *func_decl = ast_func_decl(fnptr_ret, ident, params);
+                func_decl->is_variadic = fptr_fn_variadic;
+                dict_put(functionenv, ident, func_decl);
+                localenv = make_dict(localenv);
+                localvars = make_list();
+                labels = make_list();
+                Ast *body = read_compound_stmt();
+                Ast *r = ast_func_def(fnptr_ret, ident, params, body, localvars, labels);
+                r->is_variadic = fptr_fn_variadic;
+                localenv = dict_parent(localenv);
+                localvars = NULL;
+                labels = NULL;
+                dict_put(functionenv, ident, r);
+                return r;
+            }
             expect(')');
             expect('(');
             read_func_ptr_params();
@@ -3040,6 +3133,35 @@ static Ast *read_decl_or_func_def(void)
     if (ctype->type == CTYPE_VOID)
         error("Storage size of '%s' is not known", token_to_string(tok1));
     ctype = read_array_dimensions(ctype);
+    {
+        /* Keil _at_ 绝对地址: int x _at_ 0x30; */
+        Token at_tok = peek_token();
+        if (is_ident(at_tok, "_at_")) {
+            read_token();
+            Ast *at_expr = read_expr();
+            long at_addr = eval_intexpr(at_expr);
+            tok = peek_token();
+            if (is_punct(tok, '=') || ctype->type == CTYPE_ARRAY) {
+                Ast *var = ast_gvar(ctype, ident, false);
+                var->has_at = 1;
+                var->at_addr = at_addr;
+                return read_decl_init(var);
+            }
+            if (is_punct(tok, ';')) {
+                if (get_attr(ctype->attr).ctype_typedef) {
+                    dict_put(typedefenv, ident, ctype);
+                    read_token();
+                    return ast_typedef(ctype, ident);
+                }
+                read_token();
+                Ast *var = ast_gvar(ctype, ident, false);
+                var->has_at = 1;
+                var->at_addr = at_addr;
+                return ast_decl(var, NULL);
+            }
+            error("Unexpected token after _at_ address");
+        }
+    }
     if (is_punct(tok, '=') || ctype->type == CTYPE_ARRAY) {
         Ast *var = ast_gvar(ctype, ident, false);
         return read_decl_init(var);

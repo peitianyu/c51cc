@@ -3187,6 +3187,9 @@ static void eliminate_dead_xdata_stores(List* instrs) {
         size_t sym_len = end - s;
         if (!sym_len || sym_len >= 128) continue;
         char sym[128]; memcpy(sym, s, sym_len); sym[sym_len] = '\0';
+        /* 仅函数内私有暂存槽 (__spill_N/__phi_N) 可判定为死存储:
+         * __libc_* 等文件级静态跨函数共享, 其它函数可能读取, 不能只看本节. */
+        if (strncmp(sym, "__spill_", 8) != 0 && strncmp(sym, "__phi_", 6) != 0) continue;
         bool dup = false;
         for (int j = 0; j < loaded_cnt; j++) if (strcmp(loaded[j], sym)==0) { dup=true; break; }
         if (!dup) { strncpy(loaded[loaded_cnt], sym, 127); loaded[loaded_cnt++][127]='\0'; }
@@ -3221,6 +3224,8 @@ static void eliminate_dead_xdata_stores(List* instrs) {
             size_t sym_len = end - s;
             if (!sym_len || sym_len >= 128) continue;
             char sym[128]; memcpy(sym, s, sym_len); sym[sym_len] = '\0';
+            /* 仅函数内私有暂存槽可判定为死存储; 文件级 __libc_* 静态跨函数共享 */
+            if (strncmp(sym, "__spill_", 8) != 0 && strncmp(sym, "__phi_", 6) != 0) continue;
 
             bool is_loaded = false;
             for (int j = 0; j < loaded_cnt; j++)

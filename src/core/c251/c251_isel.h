@@ -55,6 +55,12 @@ typedef struct ISelContext {
     /* save_live_regs_stack 实际压栈的槽位掩码 (restore 对称 POP, 按活跃过滤) */
     unsigned live_save_mask;
 
+    /* 临时寄存器 PUSH/POP 保护: 极端寄存器压力下借用 pinned/活值 WR,
+     * 本 SSA 指令结束后 POP 恢复 (避免强制溢出改变绑定破坏已发射前驱/回边代码) */
+    int temp_protect[8];
+    int temp_protect_cnt;
+    unsigned char temp_busy[8];
+
     /* Keil C251 ABI 参数寄存器分配状态（每函数重置）：
      * 被调函数侧: isel_function 预计算全部参数的 ABI 寄存器表（param_abi_*），
      *   PARAM 指令按声明序查表消费；物化目标避开其他参数的 ABI 槽（防覆写）。

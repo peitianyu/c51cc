@@ -1950,7 +1950,18 @@ static void emit_signed_cmp8_branch(ISelContext* isel, Instr* ins, ValueName lhs
      *   GT (a >  b): SETB C; A = (a^80)-(b^80)-1; JNC true
      */
     const char* llo = isel_get_lo_reg(isel, lhs);
-    const char* rlo_raw = isel_get_lo_reg(isel, rhs);
+    /* rhs 可能以内联立即数编码 (ins->labels "imm" + ins->imm.ival, 此时 rhs<=0) */
+    int64_t rhs_const = 0;
+    bool rhs_is_imm = is_imm_operand(ins, &rhs_const)
+                      || (rhs > 0 && try_get_value_const(isel, rhs, &rhs_const));
+    char rlo_imm_buf[16];
+    const char* rlo_raw;
+    if (rhs_is_imm) {
+        snprintf(rlo_imm_buf, sizeof(rlo_imm_buf), "#%d", (int)((uint8_t)rhs_const));
+        rlo_raw = rlo_imm_buf;
+    } else {
+        rlo_raw = isel_get_lo_reg(isel, rhs);
+    }
 
     bool set_carry = (cmp_type == SIGNED_CMP_LE || cmp_type == SIGNED_CMP_GT);
     isel_emit(isel, set_carry ? "SETB" : "CLR", "C", NULL, NULL);
@@ -2486,6 +2497,7 @@ void emit_cmp_le_ge(ISelContext* isel, Instr* ins, Instr* next, bool is_ge) {
     int64_t lhs_imm_val = is_ge ? 0 : imm_val;
     bool rhs_is_imm = is_ge && orig_b_is_imm;
     bool lhs_is_imm = !is_ge && orig_b_is_imm;
+
 
     int size = ins && ins->type ? c51_abi_type_size(ins->type) : get_value_size(isel, ins->dest);
     if (size < 1) size = 1;

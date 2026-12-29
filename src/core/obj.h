@@ -7,7 +7,7 @@
 
 typedef enum { SEC_CODE, SEC_DATA, SEC_IDATA, SEC_XDATA, SEC_BIT, SEC_BDATA, SEC_PDATA, SEC_EDATA } SectionKind;
 typedef enum { SYM_FUNC, SYM_DATA, SYM_LABEL } SymbolKind;
-typedef enum { RELOC_ABS8, RELOC_ABS16, RELOC_REL8, RELOC_REL16 } RelocKind;
+typedef enum { RELOC_ABS8, RELOC_ABS16, RELOC_REL8, RELOC_REL16, RELOC_ABS16_LE } RelocKind;
 
 enum {
 	SYM_FLAG_GLOBAL = 1 << 0,
@@ -56,6 +56,7 @@ typedef struct {
 
 typedef struct {
 	List *sections, *symbols, *relocs; /* List<Section*>, List<Symbol*>, List<Reloc*> */ 
+	int is_linked;   /* 已经过 obj_link (DATA/IDATA 基址已施加, 二次链接不重复加) */
 } ObjFile;
 
 ObjFile *obj_new(void);

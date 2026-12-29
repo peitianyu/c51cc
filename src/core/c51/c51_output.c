@@ -279,6 +279,7 @@ int c51_write_asm(FILE *fp, const ObjFile *obj)
                 case RELOC_ABS16: kind_str = "ABS16"; break;
                 case RELOC_REL8:  kind_str = "REL8"; break;
                 case RELOC_REL16: kind_str = "REL16"; break;
+                case RELOC_ABS16_LE: kind_str = "ABS16_LE"; break;
             }
             
             fprintf(fp, "; sec=%d, off=%d, kind=%s, sym=%s, addend=%d\n",

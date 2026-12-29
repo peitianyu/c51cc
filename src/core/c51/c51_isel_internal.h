@@ -9,6 +9,8 @@
 /* 特殊寄存器编号约定（非真实寄存器索引） */
 #define ACC_REG   (-2)  /* 值当前在累加器 A 中 */
 #define SPILL_REG (-3)  /* 值已溢出到内存 */
+#define IMM_REG   (-4)  /* RegMove 立即数源 (值在 imm) */
+#define OPND_REG  (-5)  /* RegMove 操作数字符串源 (在 opnd) */
 
 typedef struct BrBitInfo {
     char *bit;
@@ -17,7 +19,9 @@ typedef struct BrBitInfo {
 
 typedef struct {
     int dst;
-    int src; /* -2 表示 A */
+    int src; /* -2 表示 A, -4 立即数 imm, -5 操作数字符串 opnd */
+    int imm;
+    char opnd[64];
 } RegMove;
 
 void free_br_bitinfo(void* p);
@@ -70,9 +74,17 @@ int count_value_uses(Instr** instrs, int n, ValueName v);
 bool find_const_in_block(Instr** instrs, int n, ValueName v, int64_t* out_val);
 bool ne_is_compare_zero(Instr** instrs, int n, Instr* ne, ValueName* out_other);
 Instr* find_def_instr_in_func(Func* f, ValueName v);
+
+/* 指针目标空间推断 (c51_isel_mem.c): 1=DATA 2=IDATA 3=PDATA 4=XDATA 6=CODE, 0=未知 */
+int c51_infer_ptr_space(C51GenContext* ctx, Func* func, ValueName v, int depth);
+int c51_space_from_sym_name(C51GenContext* ctx, const char* sym);
+/* 互递归/返回指针空间细化预扫描 (c51_isel.c) */
+void c51_refine_pointer_spaces(C51GenContext* ctx);
 bool try_get_value_const(ISelContext* isel, ValueName val, int64_t* out_val);
 bool offset_imm_const(ISelContext* isel, Instr* def, int64_t* out_val);
 void resolve_value_byte_operand(ISelContext* isel, ValueName v, int byte_idx, char* out, size_t n);
+/* XDATA 溢出槽字节 -> IDATA scratch (轮转 4 槽, 每指令复位), 返回可直接使用的操作数 */
+const char* c51_xdata_byte_operand(ISelContext* isel, const char* sym, int byte_idx);
 bool is_const_zero_def(Func* f, ValueName v);
 bool ne_is_compare_zero_def(Func* f, Instr* ne, ValueName* out_other);
 
@@ -83,6 +95,7 @@ void block_label_name(char* out, size_t out_len, int id);
 int c51_iram_used(C51GenContext* ctx);
 void c51_long_reserve_scratch(C51GenContext* ctx);
 void c51_long_ensure_scratch(ISelContext* isel);
+void c51_long_copy_imm_to_dest(ISelContext* isel, Instr* ins, Instr* next, int64_t imm, int width);
 void c51_long_scratch_ref(int offset, char* out, size_t n);
 void c51_long_read_byte_a(ISelContext* isel, ValueName v, int byte_idx, int width, Instr* ins);
 void c51_long_store_a_to_loc(ISelContext* isel, ValueName dest, int width, int byte_idx, Instr* ins);

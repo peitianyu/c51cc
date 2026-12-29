@@ -676,6 +676,7 @@ static Func* ssa_build_function(SSABuild *b, const char *name, Ctype *ret) {
     f->stack_size = 0;
     f->is_inline = false;
     f->is_noreturn = false;
+    f->is_variadic = false;
     
     list_push(b->unit->funcs, f);
     b->cur_func = f;
@@ -945,7 +946,7 @@ static ValueName gen_logical_short_circuit(SSABuild *b, Ast *ast, bool is_and) {
     return ssa_build_read(b, tmp_name);
 }
 
-static ValueName ssa_build_addr_typed(SSABuild *b, const char *var, Ctype *result_type, Ctype *mem_type, int sync_value) {
+static ValueName ssa_build_addr_typed_label(SSABuild *b, const char *var, Ctype *result_type, Ctype *mem_type, int sync_value, const char *label) {
     /* 标记已取地址：值可被指针写改变，后续 read 走内存 load */
     if (b && b->taken_addr && var) {
         if (!dict_get(b->taken_addr, (char*)var)) {
@@ -964,7 +965,7 @@ static ValueName ssa_build_addr_typed(SSABuild *b, const char *var, Ctype *resul
             addr->dest = ssa_new_value(b);
             addr->type = result_type ? result_type : ctype_ptr;
             addr->mem_type = mem_type;
-            ssa_add_label(addr, var);
+            ssa_add_label(addr, label);
             ssa_emit(b, addr);
             ssa_build_store(b, addr->dest, *pv, mem_type);
             return addr->dest;
@@ -974,9 +975,36 @@ static ValueName ssa_build_addr_typed(SSABuild *b, const char *var, Ctype *resul
     i->dest = ssa_new_value(b);
     i->type = result_type ? result_type : ctype_ptr;
     i->mem_type = mem_type;
-    ssa_add_label(i, var);
+    ssa_add_label(i, label);
     ssa_emit(b, i);
     return i->dest;
+}
+
+static ValueName ssa_build_addr_typed(SSABuild *b, const char *var, Ctype *result_type, Ctype *mem_type, int sync_value) {
+    return ssa_build_addr_typed_label(b, var, result_type, mem_type, sync_value, var);
+}
+
+static Ctype *make_pointer_type_for_mem(Ctype *mem_type);
+
+/* 局部变量符号名按函数作用域修饰, 避免同 TU 内不同函数/全局同名变量共享符号 */
+static const char* mangle_local_name(SSABuild *b, const char *var) {
+    if (!b || !b->cur_func || !b->cur_func->name || !var) return var;
+    if (strncmp(var, "__loc_", 6) == 0) return var;
+    char buf[256];
+    snprintf(buf, sizeof(buf), "__loc_%s_%s", b->cur_func->name, var);
+    return ssa_strdup(buf);
+}
+
+static ValueName ssa_build_local_addr(SSABuild *b, const char *var, Ctype *mem_type) {
+    Ctype *result_type = make_pointer_type_for_mem(mem_type);
+    return ssa_build_addr_typed_label(b, var, result_type, mem_type, 1,
+                                      mangle_local_name(b, var));
+}
+
+static ValueName ssa_build_local_addr_read(SSABuild *b, const char *var, Ctype *mem_type) {
+    Ctype *result_type = make_pointer_type_for_mem(mem_type);
+    return ssa_build_addr_typed_label(b, var, result_type, mem_type, 0,
+                                      mangle_local_name(b, var));
 }
 
 static Ctype *make_pointer_type_for_mem(Ctype *mem_type) {
@@ -1222,7 +1250,7 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
         
     case AST_LVAR: {
         if (ast->ctype && ast->ctype->type == CTYPE_ARRAY) {
-            return ssa_build_addr(b, ast->varname, ast->ctype);
+            return ssa_build_local_addr(b, ast->varname, ast->ctype);
         }
         /* 数组衰减: parser 将 `int *p = arr` 的节点降级为指针类型,
          * 但变量本身是数组 (stack_offsets 只登记数组/结构) — 取地址而非读值
@@ -1230,18 +1258,18 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
         if (ast->ctype && ast->ctype->type == CTYPE_PTR &&
             b->cur_func && b->cur_func->stack_offsets &&
             dict_get(b->cur_func->stack_offsets, (char*)ast->varname)) {
-            return ssa_build_addr(b, ast->varname, ast->ctype);
+            return ssa_build_local_addr(b, ast->varname, ast->ctype);
         }
         /* volatile 局部变量: 每次读取强制走内存 (IROP_LOAD),
          * 不能走 var_map 的 SSA 值 (会被常量折叠/寄存器化, 违反 volatile 语义) */
         if (ast->ctype && get_attr(ast->ctype->attr).ctype_volatile) {
-            ValueName vaddr = ssa_build_addr(b, ast->varname, ast->ctype);
+            ValueName vaddr = ssa_build_local_addr(b, ast->varname, ast->ctype);
             return ssa_build_load(b, vaddr, ast->ctype, ast->ctype);
         }
         /* 已取地址变量：值可被指针写改变，读必须走内存 load（非 var_map 值）
          * (0005-ifstmt: x=0; p=&x; **pp=1; if(x) — x 读槽非旧 SSA 值) */
         if (b->taken_addr && dict_get(b->taken_addr, (char*)ast->varname)) {
-            ValueName vaddr = ssa_build_addr_read(b, ast->varname, ast->ctype);
+            ValueName vaddr = ssa_build_local_addr_read(b, ast->varname, ast->ctype);
             return ssa_build_load(b, vaddr, ast->ctype, ast->ctype);
         }
         return ssa_build_read(b, ast->varname);
@@ -1275,7 +1303,7 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
     case AST_ADDR: {
         // &var
         if (ast->operand && ast->operand->type == AST_LVAR) {
-            return ssa_build_addr(b, ast->operand->varname, ast->operand->ctype);
+            return ssa_build_local_addr(b, ast->operand->varname, ast->operand->ctype);
         }
         if (ast->operand && ast->operand->type == AST_GVAR) {
             return ssa_build_addr(b, ast->operand->varname, ast->operand->ctype);
@@ -1309,6 +1337,8 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
         // 注意：args内存未释放，简化处理
         Instr *i = ssa_make_instr(b, IROP_CALL);
         i->type = ast->ctype;
+        i->is_variadic = ast->is_variadic ? true : false;
+        i->fixed_params = ast->fixed_params;
         if (ast->ctype && ast->ctype->type != CTYPE_VOID) {
             i->dest = ssa_new_value(b);
         } else {
@@ -1528,11 +1558,11 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
             // 可能需要类型转换
             val = gen_type_cast(b, val, expr_value_type(ast->right), ast->left->ctype);
             if (ast->left->ctype && get_attr(ast->left->ctype->attr).ctype_volatile) {
-                ValueName vaddr = ssa_build_addr(b, ast->left->varname, ast->left->ctype);
+                ValueName vaddr = ssa_build_local_addr(b, ast->left->varname, ast->left->ctype);
                 ssa_build_store(b, vaddr, val, ast->left->ctype);
             } else if (b->taken_addr && dict_get(b->taken_addr, (char*)ast->left->varname)) {
                 /* 已取地址变量：写须同步到内存槽（指针可读），不能只写 var_map */
-                ValueName vaddr = ssa_build_addr(b, ast->left->varname, ast->left->ctype);
+                ValueName vaddr = ssa_build_local_addr(b, ast->left->varname, ast->left->ctype);
                 ssa_build_store(b, vaddr, val, ast->left->ctype);
                 ssa_build_write(b, ast->left->varname, val);
             } else {
@@ -1557,7 +1587,10 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
             ValueName base;
             Ctype *struct_type;
 
-            if (ref->struc->type == AST_LVAR || ref->struc->type == AST_GVAR) {
+            if (ref->struc->type == AST_LVAR) {
+                base = ssa_build_local_addr(b, ref->struc->varname, ref->struc->ctype);
+                struct_type = ref->struc->ctype;
+            } else if (ref->struc->type == AST_GVAR) {
                 base = ssa_build_addr(b, ref->struc->varname, ref->struc->ctype);
                 struct_type = ref->struc->ctype;
             } else if (ref->struc->type == AST_DEREF) {
@@ -1649,7 +1682,7 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
             Ctype *struct_type;
 
             if (ref->struc->type == AST_LVAR) {
-                base = ssa_build_addr(b, ref->struc->varname, ref->struc->ctype);
+                base = ssa_build_local_addr(b, ref->struc->varname, ref->struc->ctype);
                 struct_type = ref->struc->ctype;
             } else if (ref->struc->type == AST_DEREF) {
                 base = gen_expr(b, ref->struc->operand);
@@ -1730,7 +1763,7 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
         /* 先执行匿名变量的初始化, 再返回其值/地址 */
         gen_stmt(b, ast->left);
         if (ast->ctype && ast->ctype->type == CTYPE_PTR)
-            return ssa_build_addr(b, ast->operand->varname, ast->operand->ctype);
+            return ssa_build_local_addr(b, ast->operand->varname, ast->operand->ctype);
         return ssa_build_read(b, ast->operand->varname);
     }
     
@@ -1739,7 +1772,10 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
         ValueName base;
         Ctype *struct_type;
         
-        if (ast->struc->type == AST_LVAR || ast->struc->type == AST_GVAR) {
+        if (ast->struc->type == AST_LVAR) {
+            base = ssa_build_local_addr(b, ast->struc->varname, ast->struc->ctype);
+            struct_type = ast->struc->ctype;
+        } else if (ast->struc->type == AST_GVAR) {
             // s.field -> (&s)->field (全局 struct 同理, 必须取地址不能 load)
             base = ssa_build_addr(b, ast->struc->varname, ast->struc->ctype);
             struct_type = ast->struc->ctype;
@@ -1774,7 +1810,7 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
     case AST_BIT_REF: {
         ValueName base;
         if (ast->struc->type == AST_LVAR) {
-            base = ssa_build_addr(b, ast->struc->varname, ast->struc->ctype);
+            base = ssa_build_local_addr(b, ast->struc->varname, ast->struc->ctype);
         } else if (ast->struc->type == AST_DEREF) {
             base = gen_expr(b, ast->struc->operand);
         } else if (ast->struc->type == AST_GVAR) {
@@ -1885,7 +1921,7 @@ static void gen_stmt(SSABuild *b, Ast *ast) {
             (void)0;
             if (var->ctype && (var->ctype->type == CTYPE_STRUCT || var->ctype->type == CTYPE_ARRAY)) {
                 if (ast->declinit) {
-                    ValueName base = ssa_build_addr(b, var->varname, var->ctype);
+                    ValueName base = ssa_build_local_addr(b, var->varname, var->ctype);
                     if (var->ctype->type == CTYPE_STRUCT)
                         emit_struct_init_runtime(b, base, var->ctype, ast->declinit);
                     else
@@ -1927,14 +1963,14 @@ static void gen_stmt(SSABuild *b, Ast *ast) {
                     val = gen_type_cast(b, val, expr_value_type(ast->declinit), var->ctype);
                     if (var->ctype && get_attr(var->ctype->attr).ctype_volatile) {
                         /* volatile 局部变量初始化: 写入内存 */
-                        ValueName vaddr = ssa_build_addr(b, var->varname, var->ctype);
+                        ValueName vaddr = ssa_build_local_addr(b, var->varname, var->ctype);
                         ssa_build_store(b, vaddr, val, var->ctype);
                     } else {
                         ssa_build_write(b, var->varname, val);
                     }
                 } else {
                     if (var->ctype && get_attr(var->ctype->attr).ctype_volatile) {
-                        ValueName vaddr = ssa_build_addr(b, var->varname, var->ctype);
+                        ValueName vaddr = ssa_build_local_addr(b, var->varname, var->ctype);
                         ValueName zero = ssa_build_const(b, 0);
                         ssa_build_store(b, vaddr, zero, var->ctype);
                     } else {
@@ -2012,7 +2048,10 @@ static void gen_stmt(SSABuild *b, Ast *ast) {
 
                 Block *false_tgt = (i + 1 < n) ? list_get(checks, i + 1) : default_b;
                 ssa_build_br(b, cmp, case_b, false_tgt);
-                ssa_build_seal(b, chk);
+                /* 仅密封本 switch 新建的检查块 (i>0); 进入块 (i==0, 可能是
+                 * do-while 头部等尚未写完回边的块) 不能在此提前密封, 否则
+                 * 不完整 phi 会因自环前驱尚未写入而被折叠成初值 */
+                if (i > 0) ssa_build_seal(b, chk);
             }
 
             ssa_build_push_cf(b, exit, NULL);
@@ -2132,7 +2171,7 @@ static void gen_stmt(SSABuild *b, Ast *ast) {
             Block *case_b = list_get(cases, i);
             Block *false_tgt = (i + 1 < n) ? list_get(checks, i + 1) : (ast->default_stmt ? default_b : exit);
             ssa_build_br(b, cmp, case_b, false_tgt);
-            ssa_build_seal(b, chk);
+            if (i > 0) ssa_build_seal(b, chk);
         }
 
         /* Generate case bodies; break should jump to exit */
@@ -2353,7 +2392,11 @@ static void gen_func(SSABuild *b, Ast *ast) {
 
     Ctype *ret = ast->ctype;
     Func *f = ssa_build_function(b, ast->fname, ret);
+    f->is_variadic = ast->is_variadic ? true : false;
     current_label_blocks = make_dict(NULL);
+    /* taken_addr 仅用于判断函数内局部变量是否被取地址; 按函数重置, 避免
+     * 其他函数中同名全局变量的取地址记录误判本函数局部变量。 */
+    b->taken_addr = make_dict(NULL);
     if (ast->ctype) {
         CtypeAttr attr = get_attr(ast->ctype->attr);
         f->is_inline = attr.ctype_inline;
@@ -2533,6 +2576,12 @@ void ast_to_ssa(SSABuild *b, Ast *ast) {
                         has_init = true;
                     }
                 }
+            }
+            if (var->has_at) {
+                Instr *ai = ssa_make_instr(b, IROP_INTTOPTR);
+                ai->imm.ival = var->at_addr;
+                init_instr = ai;
+                has_init = true;
             }
             CtypeAttr attr = get_attr(var->ctype->attr);
             if (attr.ctype_extern && !has_init) break;

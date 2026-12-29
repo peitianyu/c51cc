@@ -1451,6 +1451,26 @@ static void resolve_abs_fixups(EncodeState *st) {
         Symbol *s = c251_find_symbol(st->obj, fx->symbol);
         if (!s || s->section < 0) {
             if (!g_partial_encode) c251_error("c251_encode: unknown abs target: %s\n", fx->symbol);
+            /* 生成阶段未解析外部函数 (如 libc printf/strlen): 登记重定位,
+             * 链接阶段由 obj_link/自动补链 libc 解析, 避免静默填 0 */
+            if (g_partial_encode && st->obj && st->sec && st->sec->bytes) {
+                int sec_idx = -1, k = 0;
+                for (Iter sit = list_iter(st->obj->sections); !iter_end(sit); k++) {
+                    Section *ss = iter_next(&sit);
+                    if (ss == st->sec) { sec_idx = k; break; }
+                }
+                if (sec_idx >= 0) {
+                    int dup = 0;
+                    for (Iter rit = list_iter(st->obj->relocs); !iter_end(rit);) {
+                        Reloc *rr = iter_next(&rit);
+                        if (rr && rr->section == sec_idx && rr->offset == fx->offset + 1 &&
+                            rr->symbol && strcmp(rr->symbol, fx->symbol) == 0) { dup = 1; break; }
+                    }
+                    if (!dup)
+                        obj_add_reloc((ObjFile*)st->obj, sec_idx, fx->offset + 1,
+                                      RELOC_ABS16, fx->symbol, 0);
+                }
+            }
             continue;
         }
         unsigned addr = (unsigned)s->value;
@@ -2502,6 +2522,14 @@ static void peephole_call_saves(Section *sec) {
         if (!ai || !ai->op || !ai->op[0] || ai->op[0] != '_') continue;
         int L = (int)strlen(ai->op);
         if (L < 2 || ai->op[L - 1] != ':') continue;
+        /* 局部标签 <fn>_L<digits>: 不是函数入口 (以下划线开头的函数名如 __libc_*
+         * 其局部标签也以下划线开头, 不能当函数边界) */
+        {
+            int k = L - 2;
+            int d = 0;
+            while (k >= 0 && isdigit((unsigned char)ai->op[k])) { k--; d++; }
+            if (d > 0 && k >= 0 && ai->op[k] == 'L' && k > 0 && ai->op[k - 1] == '_') continue;
+        }
         fstart[nf] = i;
         fname[nf] = strdup(ai->op + 1);
         fname[nf][L - 2] = '\0';

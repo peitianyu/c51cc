@@ -264,6 +264,12 @@ typedef struct __Ast {
         /* asm block (as raw text) */
         char *asm_text;
     };
+    /* Keil _at_ 绝对地址声明 (int x _at_ 0x30;) */
+    int has_at;
+    long at_addr;
+    /* 变参声明/调用: is_variadic=1; fixed_params=具名形参个数 */
+    int is_variadic;
+    int fixed_params;
 } Ast;
 
 typedef struct {

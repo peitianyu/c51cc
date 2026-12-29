@@ -133,8 +133,9 @@ const char* isel_get_lo_reg(ISelContext* isel, ValueName val) {
             }
             if (!sym) sym = lookup_value_addr_symbol(isel, val);
             if (sym) {
-                emit_load_symbol_byte(isel, sym, 0, "A", NULL);
-                return "A";
+                if (get_symbol_section_kind(isel, sym) == SEC_XDATA)
+                    return c51_xdata_byte_operand(isel, sym, 0);
+                return sym;
             }
             return "A";
         }
@@ -183,8 +184,15 @@ const char* isel_get_hi_reg(ISelContext* isel, ValueName val) {
         }
         if (!sym) sym = lookup_value_addr_symbol(isel, val);
         if (sym) {
-            emit_load_symbol_byte(isel, sym, size == 2 ? 1 : 0, "A", NULL);
-            return "A";
+            int b = (size == 2) ? 1 : 0;
+            if (get_symbol_section_kind(isel, sym) == SEC_XDATA)
+                return c51_xdata_byte_operand(isel, sym, b);
+            if (b == 0) return sym;
+            static char hi_bufs[4][128];
+            static int hi_buf_idx = 0;
+            char* buf = hi_bufs[hi_buf_idx++ & 3];
+            snprintf(buf, 128, "(%s + %d)", sym, b);
+            return buf;
         }
         return "A";
     }
@@ -666,14 +674,32 @@ static Ctype* find_call_arg_type(Func* caller, ValueName value) {
     return NULL;
 }
 
+static Ctype* ptr_type_set_space(Ctype* base, int space) {
+    if (!base) return NULL;
+    CtypeAttr a = get_attr(base->attr);
+    a.ctype_data = (unsigned)space;
+    int newattr = *(int*)&a;
+    return clone_type_with_attr_for_isel(base, newattr);
+}
+
+static bool call_arg_is_null_constant(Func* caller, ValueName v) {
+    Instr* def = find_def_instr_in_func(caller, v);
+    if (!def) return false;
+    if (def->op == IROP_CONST && def->imm.ival == 0) return true;
+    if (def->op == IROP_INTTOPTR && def->imm.ival == 0) return true;
+    return false;
+}
+
 static void refine_param_pointer_spaces(C51GenContext* ctx, Func* func) {
     if (!ctx || !ctx->unit || !func || !func->params || !func->param_types) return;
 
     for (int param_index = 0; param_index < func->param_types->len; param_index++) {
         Ctype* declared = list_get(func->param_types, param_index);
         if (!declared || declared->type != CTYPE_PTR) continue;
+        /* 显式存储空间限定 (如 int xdata *p) 不覆盖 */
+        if (get_mem_space(declared) != 0) continue;
 
-        int inferred_attr = -1;
+        int inferred_space = 0;
         bool found_call = false;
         bool conflict = false;
 
@@ -686,36 +712,25 @@ static void refine_param_pointer_spaces(C51GenContext* ctx, Func* func) {
                 for (Iter iit = list_iter(block->instrs); !iter_end(iit) && !conflict;) {
                     Instr* ins = iter_next(&iit);
                     if (!ins || ins->op != IROP_CALL || !ins->labels || ins->labels->len < 1) continue;
-                    const char* callee = list_get(ins->labels, 0);
-                    bool indirect = ins->labels->len > 1 && strcmp((const char*)list_get(ins->labels, 1), "indirect") == 0;
+                    const char* callee = (const char*)list_get(ins->labels, 0);
+                    bool indirect = ins->labels->len > 1 &&
+                                    strcmp((const char*)list_get(ins->labels, 1), "indirect") == 0;
                     if (indirect || !callee || strcmp(callee, func->name) != 0) continue;
 
                     int arg_index = param_index;
                     if (!ins->args || arg_index >= ins->args->len) continue;
                     ValueName actual = *(ValueName*)list_get(ins->args, arg_index);
-                    Ctype* actual_type = find_call_arg_type(caller, actual);
-                    if (!actual_type || actual_type->type != CTYPE_PTR) {
-                        conflict = true;
-                        break;
-                    }
-
-                    int actual_attr = actual_type->attr;
-                    if (!found_call) {
-                        inferred_attr = actual_attr;
-                        found_call = true;
-                    } else if (inferred_attr != actual_attr) {
-                        conflict = true;
-                        break;
-                    }
+                    if (call_arg_is_null_constant(caller, actual)) continue;
+                    int sp = c51_infer_ptr_space(ctx, caller, actual, 0);
+                    if (sp == 0) { conflict = true; break; }
+                    if (!found_call) { inferred_space = sp; found_call = true; }
+                    else if (inferred_space != sp) { conflict = true; break; }
                 }
             }
         }
-
-        if (!found_call || conflict || inferred_attr < 0 || inferred_attr == declared->attr) {
-            continue;
-        }
-
-        Ctype* refined = clone_type_with_attr_for_isel(declared, inferred_attr);
+        if (!found_call || conflict || inferred_space == 0) continue;
+        Ctype* refined = ptr_type_set_space(declared, inferred_space);
+        if (!refined) continue;
         list_set(func->param_types, param_index, refined);
         if (func->entry && func->entry->instrs) {
             int seen = 0;
@@ -728,6 +743,73 @@ static void refine_param_pointer_spaces(C51GenContext* ctx, Func* func) {
                 }
                 seen++;
             }
+        }
+    }
+}
+
+static void refine_return_pointer_spaces(C51GenContext* ctx, Func* func) {
+    if (!ctx || !ctx->unit || !func || !func->ret_type) return;
+    if (func->ret_type->type != CTYPE_PTR) return;
+    if (get_mem_space(func->ret_type) != 0) return;
+
+    int space = 0;
+    bool found = false;
+    bool conflict = false;
+    for (Iter bit = list_iter(func->blocks); !iter_end(bit) && !conflict;) {
+        Block* blk = iter_next(&bit);
+        if (!blk || !blk->instrs) continue;
+        for (Iter iit = list_iter(blk->instrs); !iter_end(iit) && !conflict;) {
+            Instr* ins = iter_next(&iit);
+            if (!ins || ins->op != IROP_RET) continue;
+            if (!ins->args || ins->args->len < 1) continue;
+            ValueName rv = *(ValueName*)list_get(ins->args, 0);
+            int sp = c51_infer_ptr_space(ctx, func, rv, 0);
+            if (sp == 0) { conflict = true; break; }
+            if (!found) { space = sp; found = true; }
+            else if (space != sp) { conflict = true; break; }
+        }
+    }
+    if (!found || conflict || space == 0) return;
+
+    /* 就地更新返回类型 attr (call 指令 type 通常与该对象共享) */
+    CtypeAttr a = get_attr(func->ret_type->attr);
+    a.ctype_data = (unsigned)space;
+    func->ret_type->attr = *(int*)&a;
+    /* 前向声明等导致 call 指令 type 与 ret_type 不同对象时, 同步更新 */
+    for (Iter fit = list_iter(ctx->unit->funcs); !iter_end(fit);) {
+        Func* caller = iter_next(&fit);
+        if (!caller || !caller->blocks) continue;
+        for (Iter bit = list_iter(caller->blocks); !iter_end(bit);) {
+            Block* blk = iter_next(&bit);
+            if (!blk || !blk->instrs) continue;
+            for (Iter iit = list_iter(blk->instrs); !iter_end(iit);) {
+                Instr* ins = iter_next(&iit);
+                if (!ins || ins->op != IROP_CALL || !ins->type || ins->type->type != CTYPE_PTR) continue;
+                if (!ins->labels || ins->labels->len < 1) continue;
+                const char* callee = (const char*)list_get(ins->labels, 0);
+                bool indirect = ins->labels->len > 1 &&
+                                strcmp((const char*)list_get(ins->labels, 1), "indirect") == 0;
+                if (indirect || !callee || strcmp(callee, func->name) != 0) continue;
+                if (ins->type == func->ret_type) continue;
+                CtypeAttr ca = get_attr(ins->type->attr);
+                ca.ctype_data = (unsigned)space;
+                ins->type->attr = *(int*)&ca;
+            }
+        }
+    }
+}
+
+/* 预扫描: 多轮迭代细化指针参数/返回值的目标存储空间 */
+void c51_refine_pointer_spaces(C51GenContext* ctx) {
+    if (!ctx || !ctx->unit) return;
+    for (int round = 0; round < 4; round++) {
+        for (Iter fit = list_iter(ctx->unit->funcs); !iter_end(fit);) {
+            Func* f = iter_next(&fit);
+            if (f) refine_return_pointer_spaces(ctx, f);
+        }
+        for (Iter fit = list_iter(ctx->unit->funcs); !iter_end(fit);) {
+            Func* f = iter_next(&fit);
+            if (f) refine_param_pointer_spaces(ctx, f);
         }
     }
 }
@@ -951,6 +1033,12 @@ void isel_block(ISelContext* isel, Block* block) {
         isel->lookahead_next3 = next3;
         isel->lookahead_next4 = next4;
         isel_instr(isel, instrs[i], next);
+        /* 释放本指令期间分配的临时寄存器 (含溢出重载/XDATA 操作数装载),
+         * 防止块内临时寄存器泄漏导致后续只能用 A 回退并相互覆盖。 */
+        for (int t = 0; t < isel->temp_alloc_count; t++)
+            free_temp_reg(isel, isel->temp_alloc_regs[t], isel->temp_alloc_sizes[t]);
+        isel->temp_alloc_count = 0;
+        isel->xdata_scratch_next = 0;
     }
 
     isel->block_instrs = NULL;
@@ -958,6 +1046,56 @@ void isel_block(ISelContext* isel, Block* block) {
     isel->block_instr_pos = 0;
 
     free(instrs);
+}
+
+/* 判断符号名是否为全局/函数/字符串标签 (非函数内局部变量) */
+static bool c51_name_is_global_or_func(C51GenContext* ctx, const char* name) {
+    if (!ctx || !name || !name[0]) return true;
+    if (name[0] == '.') return true; /* 字符串/常量标签 */
+    if (ctx->unit) {
+        if (ctx->unit->globals) {
+            for (Iter it = list_iter(ctx->unit->globals); !iter_end(it);) {
+                GlobalVar* g = iter_next(&it);
+                if (g && g->name && strcmp(g->name, name) == 0) return true;
+            }
+        }
+        if (ctx->unit->funcs) {
+            for (Iter it = list_iter(ctx->unit->funcs); !iter_end(it);) {
+                Func* f = iter_next(&it);
+                if (f && f->name && strcmp(f->name, name) == 0) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* 局部变量符号名按函数作用域修饰 (__loc_<fn>_<name>), 避免同 TU 内不同函数的
+ * 同名局部数组/结构体/取地址标量共享同一符号 (内置 libc 与用户代码合并编译时必需)。 */
+static void c51_mangle_local_labels(C51GenContext* ctx, Func* func) {
+    if (!ctx || !func || !func->name || !func->blocks) return;
+    for (Iter bit = list_iter(func->blocks); !iter_end(bit);) {
+        Block* blk = iter_next(&bit);
+        if (!blk || !blk->instrs) continue;
+        for (Iter iit = list_iter(blk->instrs); !iter_end(iit);) {
+            Instr* ins = iter_next(&iit);
+            if (!ins || !ins->labels || ins->labels->len == 0) continue;
+            const char* lbl = (const char*)list_get(ins->labels, 0);
+            if (!lbl || !lbl[0]) continue;
+            if (ins->op != IROP_ADDR) {
+                /* 仅优化后的直接符号访问 store @sym/load @sym 需要同样修饰 */
+                if ((ins->op != IROP_STORE && ins->op != IROP_LOAD) || lbl[0] != '@')
+                    continue;
+            }
+            bool at = (lbl[0] == '@');
+            const char* raw = at ? lbl + 1 : lbl;
+            if (!raw[0] || raw[0] == '.') continue;
+            if (strncmp(raw, "__loc_", 6) == 0) continue;
+            if (c51_name_is_global_or_func(ctx, raw)) continue;
+            char buf[256];
+            snprintf(buf, sizeof(buf), "%s__loc_%s_%s", at ? "@" : "", func->name, raw);
+            list_set(ins->labels, 0, strdup(buf));
+        }
+    }
 }
 
 void isel_function(C51GenContext* ctx, Func* func) {
@@ -975,6 +1113,7 @@ void isel_function(C51GenContext* ctx, Func* func) {
     obj_add_symbol(ctx->obj, func->name, SYM_FUNC, sec_idx, sec->size, 0, flags);
 
     ctx->current_func = func;
+    c51_mangle_local_labels(ctx, func);
 
     ISelContext isel = {0};
     isel.ctx = ctx;
