@@ -1,0 +1,207 @@
+# c51cc — 8051 / MCS-251 C 编译器
+
+`c51cc` 是一个用 C 语言编写的开源 **8051 / MCS-251 (Intel 251 Source Mode)** C 编译器，包含完整前端、SSA 中间表示与优化器、两个代码生成后端（`c51cc` 8051 后端、`c251cc` MCS-251 后端）、对象文件链接、Intel HEX 输出，以及配套的独立 MCS-251 指令级仿真器 `sim251`。
+
+项目以 **可执行语义正确性** 为最高优先级：`sim251` 的行为断言是唯一真值；Keil C251 (`OPTIMIZE(9,SIZE)`) 的代码尺寸仅用于优化对标。当前 `c251cc` 在全部 103 个可比用例上代码尺寸均不超过 Keil C251，合计 **10178B vs Keil 13072B (77.9%)**，0 个超标用例。
+
+## 特性
+
+- **双后端共用一套前端与 SSA 优化流水线**
+  - `c51cc`：8051 后端（`-DC251CC_BUILD` 未定义）
+  - `c251cc`：MCS-251 Source Mode 后端（`-DC251CC_BUILD`），语法兼容 Keil C251（`sfr`/`sbit`、`interrupt N`、存储类型限定符、`far` 指针等）
+- **完整编译流水线**：预处理器 → 词法/语法分析 → AST → SSA 构造 → SSA 优化 → 指令选择与寄存器分配 → 窥孔优化 → 汇编/目标文件/链接 → Intel HEX
+- **SSA 优化**：常量折叠/传播、全局值编号 (GVN/CSE)、phi 折叠与 phi-store 下沉、循环旋转、地址计算下沉、跨块 load CSE、DFS 块布局、死代码/死溢出槽删除等
+- **C251 后端**
+  - long (32 位) 全链路：`DR0/DR4/DR8/DR12` 寄存器对、`?C?LMUL`/`?C?SLDIV`/`?C?ULDIV` 库例程、long ABI 对齐 Keil C251
+  - 跨块固定寄存器分配 (pinned WR/DR) 与寄存器延续，按 callee clobber 裁剪调用保存集
+  - 完整中断支持：按实际写入寄存器集合保存/恢复、向量表、ISR 标志保存
+  - 存储模型：`data`/`idata`/`xdata`/`edata`/`far`，`sfr`/`sbit` 与普通 `bit` 全局变量
+  - 丰富的编码器与窥孔优化：SFR 直接寻址 RMW、位操作链抑制、分支/尾合并、far 地址重载消除等
+- **输出格式**：AST、SSA IR、汇编、Intel HEX；支持多文件编译与链接
+- **独立仿真器 `sim251`**：零依赖纯 C99 MCS-251 解释器，支持定时器/中断/UART/端口，用于回归测试（详见 [sim251/README.md](sim251/README.md)）
+
+## 当前状态
+
+| 项目 | 结果 |
+|------|------|
+| `test/suite` 回归 | **126 OK / 0 FAIL** |
+| `test/execute` 功能测试 | **106 PASS / 1 FAIL**（仅既有 `0041-queen` 超时基线） |
+| 尺寸对比（103 个可与 Keil 比较的用例） | Keil 13072B → `c251cc -O1` **10178B (77.9%)**，**0 个超标** |
+| 最紧用例 | `112_long_stress` 619B vs Keil 617B |
+
+> 尺寸与测试数据基线见 [version.txt](version.txt)，各轮优化与设计记录见 [docs/2026-08-18-c251-long-32bit-support.md](docs/2026-08-18-c251-long-32bit-support.md)。
+
+## 目录结构
+
+```
+src/
+  main.c                 CLI 入口：预处理、解析、SSA、优化、后端、链接、输出
+  core/
+    pp.c                 C 预处理器 (#include/#define/条件编译等)
+    lexer.c parser.c     词法与语法分析、类型系统、AST
+    ssa.c ssa.h          AST → SSA 构造
+    ssa_pass.c           SSA 优化 pass 流水线
+    obj.c obj.h          段/符号/重定位/对象链接（含 vector gap 记录）
+    c51/                 8051 后端（isel / 编码 / 窥孔 / 全局变量 / 目标输出）
+    c251/                MCS-251 后端（isel / 编码 / 窥孔 / 库例程 / 启动与 HEX）
+  minitest_end.c, core/minitest.h   内置单元测试框架
+sim251/                  独立 MCS-251 指令级仿真器（C99，零依赖）
+test/
+  suite/                 126 个 C 语言回归用例（返回值断言）
+  execute/               107 个 C 功能测试（main 返回 0 = 通过）
+  ssa/                   多文件/SSA 专项测试
+  stc32g/                STC32G 硬件相关测试
+tests/c251/              内联检查脚本等
+scripts/
+  build_compiler.bat     Windows 构建脚本（TCC）
+  build.sh               Linux 构建脚本（TCC）
+  c251/                  C251 测试运行器与 Keil 尺寸对比
+  run_suite.py suite_check.py sim8051.py   C51 回归脚本与仿真
+docs/                    设计文档、Keil golden 记录、寄存器分配参考
+version.txt              版本与各轮优化记录
+```
+
+## 构建
+
+编译器本体只依赖标准 C99 库，没有第三方依赖。
+
+### Windows（TCC）
+
+```bat
+scripts\build_compiler.bat c251cc.exe
+scripts\build_compiler.bat c51cc.exe
+```
+
+> 后端分支按输出文件名判定：含 `c251cc.exe` 时链接 C251 后端，其他（如 `c51cc.exe`）链接 8051 后端。
+
+### Linux（gcc）
+
+```bash
+# C251 编译器
+gcc -O1 -DC251CC_BUILD -Isrc/core -o c251cc \
+    src/main.c src/core/*.c $(ls src/core/c251/*.c | grep -v c251_libc.c)
+
+# 8051 编译器
+gcc -O1 -Isrc/core -o c51cc \
+    src/main.c src/core/*.c src/core/c51/*.c
+```
+
+> `src/core/c251/c251_libc.c` 是供编译器编译消费的 C251 系统库源码，不链接进编译器二进制。
+
+### 仿真器 sim251
+
+```bash
+cd sim251
+make            # 生成 ./mcs251（也支持 make CC=gcc）
+```
+
+## 快速开始
+
+编写一个 C 文件 `main.c`：
+
+```c
+typedef unsigned char u8;
+sfr P0 = 0x80;
+
+int main(void) {
+    P0 = 0x5A;
+    return 42;   /* EXPECT 42 */
+}
+```
+
+编译并生成 Intel HEX：
+
+```bash
+c251cc -O1 -hex -o app.hex main.c          # 默认 -O1
+c251cc -O1 -asm -hex -o out/main.c         # 同时输出 out/main.asm 与 out/main.hex
+c251cc -O1 -asm main.c                     # 汇编打印到 stdout
+c251cc -ssa main.c                         # 优化前后 SSA
+c251cc -ast main.c                         # AST
+c251cc -O0 -O1 -O2 ...                     # 优化级别（默认 O1）
+c251cc -Iinclude -O1 -hex -o app.hex main.c util.c   # 多文件编译与链接
+```
+
+运行 HEX 并查看 CPU 状态：
+
+```bash
+sim251/mcs251 -bios app.hex -d cpu -D dump.log --cycles 5000000
+```
+
+其他选项：
+
+- `-reg`：向 stderr 打印寄存器分配调试信息
+- `-I<path>`：添加头文件搜索路径
+- 不带输出模式参数时默认等价于 `-hex`；`-asm` 为显式汇编输出
+
+## 测试
+
+### C251 回归套件
+
+`test/suite` 的期望值约定：源码注释 `/* EXPECT N */` 或 `return EXPR; /* N */`，返回寄存器默认为 WR6 (`R6:R7` 大端)，硬件测试风格默认期望返回 0。
+
+```bash
+# 全量 suite（需要先构建 c251cc 和 sim251；可用 C251CC / MCS251 环境变量指定路径）
+python scripts/c251/c251_sim.py
+python scripts/c251/c251_sim.py test/suite/112_long_stress.c
+python scripts/c251/c251_sim.py --filter "1[0-2]"
+python scripts/c251/c251_sim.py --ret-reg A     # 断言 8 位返回值 (A)
+```
+
+### C251 功能测试
+
+`test/execute` 中每个测试 `main` 返回 0 表示通过：
+
+```bash
+python scripts/c251/execute_runner.py            # 全量
+python scripts/c251/execute_runner.py 0001       # 前缀过滤
+python scripts/c251/execute_runner.py --O0       # 指定优化级别
+python scripts/c251/execute_runner.py --limit 20
+```
+
+> `scripts/c251/*.py` 默认指向 Windows 下的 `scripts/c251cc.exe` 与 `sim251/mcs251.exe`，其他平台请通过环境变量指定。
+
+### Keil 尺寸对比
+
+需要本机安装 Keil C251（`C251.EXE`、`L251.EXE`），可用 `KEIL_C251` / `KEIL_L251` 覆盖路径；Keil 不可用时脚本会优雅跳过：
+
+```bash
+python scripts/c251/keil_size_compare.py          # suite + execute
+python scripts/c251/keil_size_compare.py suite
+python scripts/c251/keil_size_compare.py --limit 20
+```
+
+### 8051 后端 / 其它测试
+
+```bash
+python scripts/suite_check.py scripts/c51cc_clang   # suite 返回值快速检查
+python scripts/run_suite.py --suite-only            # 8051 完整回归（含 Keil/sim8051 对比）
+python scripts/regress8051.py                       # 8051 回归辅助
+```
+
+`sim251` 自身测试见 [sim251/README.md](sim251/README.md)（`make test` / `make stc32g`）。
+
+## 可选：硬件安全与启动模式
+
+以下模式默认关闭，不影响代码尺寸，通过环境变量按需启用：
+
+| 环境变量 | 作用 |
+|----------|------|
+| `C251_SFR_STRICT=port` / `=1` | SFR 直接寻址 RMW 严格模式：`port` 只保留端口 SFR (P0-P7) 的读-改-写序列；`1` 全部 SFR 禁用折叠 |
+| `C251_STARTUP_INIT=1` | 生成 `?C?INIT` 启动初始化：清零并初始化 IRAM 位区、用 `DB`/`MOVC` 表把 EDATA 全局初值拷入 RAM、`LJMP main`；真实硬件不依赖 HEX EDATA 记录 |
+| `C251_VECTOR_SAFE=1` | 未使用的中断向量槽填 `RETI` 并补齐标准 32 个向量槽（至 0x0100），防止跑飞 |
+| `C251_HEX_FILL_GAPS=1` | HEX 输出填满向量表间隙字节（默认稀疏跳过，与 Keil L251 `code=` 口径一致） |
+
+## 文档
+
+- [docs/2026-08-18-c251-long-32bit-support.md](docs/2026-08-18-c251-long-32bit-support.md) — C251 32 位 (long) 全链路设计、第 2-13 轮尺寸优化与风险加固记录
+- [docs/keil-c251-long-golden.md](docs/keil-c251-long-golden.md) — Keil C251 32 位指令/ABI golden 核对
+- [docs/c251-寄存器分配参考-keil.md](docs/c251-寄存器分配参考-keil.md) — 寄存器分配与 Keil 参考
+- [version.txt](version.txt) — 各版本特性与优化记录
+- [sim251/README.md](sim251/README.md) — MCS-251 仿真器说明
+
+## 已知限制
+
+- `test/execute/0041-queen` 超出默认周期预算，为既有超时基线（与优化无关）
+- `c251cc` 的 32 位库例程为对象内本地定义（与 Keil `?C?` 同名），与 Keil C 库混链可能重复定义
+- 部分寄存器分配策略比 Keil 保守；普通 `bit` 全局变量超过 128 位会报错
+- 默认 sparse HEX 跳过向量表间隙（烧录真实硬件时使用 `C251_HEX_FILL_GAPS=1` 或 `C251_VECTOR_SAFE=1`）
