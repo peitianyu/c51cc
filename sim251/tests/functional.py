@@ -26,7 +26,7 @@ sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 ROOT = os.environ.get('TCC_C251_ROOT',
                       (r'd:\work\tinycc_c251' if os.name == 'nt'
                        else '/data/data/com.termux/files/home/ws/tcc_c251'))
-_SIM = os.path.join(ROOT, 'sim251', 'mcs251.exe' if os.name == 'nt' else 'mcs251')
+_SIM = os.environ.get('MCS251', os.path.join(ROOT, 'sim251', 'mcs251.exe' if os.name == 'nt' else 'mcs251'))
 TMP = os.path.join(ROOT, 'tmp')
 os.makedirs(TMP, exist_ok=True)
 
