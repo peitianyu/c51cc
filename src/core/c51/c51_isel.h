@@ -60,6 +60,10 @@ typedef struct ISelContext {
 
     /* 记录 sbit = !sbit 模式的 STORE 指令对应的 bit 名（用于优化 CPL） */
     Dict* sbit_cpl_stores; /* key: Instr* ptr string, value: char* (bit name) */
+
+    /* 递归函数参数/溢出槽保存 (重入): 符号范围 + XDATA 深度计数符号 */
+    int rec_sym_start, rec_sym_end;
+    const char* rec_depth_sym;
 } ISelContext;
 
 /* 指令选择主入口 */

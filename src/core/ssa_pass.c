@@ -158,7 +158,31 @@ static void replace_phi_pred_label(Block *blk, int old_id, int new_id) {
             }
         }
     }
+}/* 复制 phi 的某前驱 arm 给新前驱 (jump_threading 保留 t 的其他前驱时用) */
+static void phi_clone_arm_label(Block *blk, int old_id, int new_id) {
+    if (!blk || !blk->phis) return;
+    char oldlbl[32], newlbl[32];
+    snprintf(oldlbl, sizeof(oldlbl), "block%d", old_id);
+    snprintf(newlbl, sizeof(newlbl), "block%d", new_id);
+    for (Iter it = list_iter(blk->phis); !iter_end(it);) {
+        Instr *phi = iter_next(&it);
+        if (!phi || phi->op != IROP_PHI || !phi->args || !phi->labels) continue;
+        int n = phi->labels->len;
+        for (int i = 0; i < n && i < phi->args->len; i++) {
+            char *lbl = (char *)list_get(phi->labels, i);
+            if (!lbl || strcmp(lbl, oldlbl) != 0) continue;
+            ValueName *src = (ValueName *)list_get(phi->args, i);
+            ValueName *dup = pass_alloc(sizeof(ValueName));
+            *dup = src ? *src : 0;
+            char *nl = pass_alloc(strlen(newlbl) + 1);
+            strcpy(nl, newlbl);
+            list_push(phi->args, dup);
+            list_push(phi->labels, nl);
+            break;
+        }
+    }
 }
+
 
 static void replace_label_all(Func *f, int old_id, int new_id) {
     if (!f || !f->blocks) return;
@@ -4949,7 +4973,12 @@ static bool pass_jump_threading(Func *f, Stats *s) {
         Block *sblk = find_block_by_id(f, sid);
         if (sblk) {
             list_unique_push(sblk->preds, b, block_ptr_eq);
-            replace_phi_pred_label(sblk, t->id, b->id);
+            if (t->preds && t->preds->len > 0) {
+                /* t 仍有其他前驱: 为 b 新建同值 arm, 保留 t 的 arm */
+                phi_clone_arm_label(sblk, (int)t->id, (int)b->id);
+            } else {
+                replace_phi_pred_label(sblk, t->id, b->id);
+            }
         }
         changed = true; s->fold++;
     }

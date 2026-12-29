@@ -93,25 +93,26 @@ bool handle_mmio_global_var(C51GenContext *ctx, GlobalVar *g)
 {
     CtypeAttr attr = get_attr(g->type->attr);
 
-    bool has_abs_addr = (g->init_instr && g->init_instr->op == IROP_INTTOPTR) || (attr.ctype_register);
-    if (!has_abs_addr) return false;
-
-    unsigned int abs_addr = 0;
-    if (g->init_instr && g->init_instr->op == IROP_INTTOPTR) {
-        abs_addr = (unsigned int)g->init_instr->imm.ival;
-    }
-    if (attr.ctype_register && abs_addr == 0) {
-        abs_addr = (unsigned int)g->init_value;
-    }
-
     if (attr.ctype_register) {
-        int flags = SYM_FLAG_GLOBAL;
-        if (g->type->type == CTYPE_BOOL) flags |= SYM_FLAG_BIT;
-        add_data_symbol(ctx, g->name, -1, abs_addr, g->type->size, flags);
-        return true;
+        int bit_off = g->type ? g->type->bit_offset : -1;
+        int bit_sz  = g->type ? g->type->bit_size : 0;
+        if (bit_off >= 0) {
+            unsigned int abs_addr = (unsigned int)(bit_off & 0xFF);
+            int flags = SYM_FLAG_GLOBAL;
+            /* sbit: bit_size>=0 => 8051 位地址 = SFR 地址 + 位号 */
+            if (bit_sz >= 0) {
+                abs_addr = (unsigned int)((bit_off & 0xFF) + (bit_sz & 7));
+                flags |= SYM_FLAG_BIT;
+            }
+            add_data_symbol(ctx, g->name, -1, abs_addr, g->type->size, flags);
+            return true;
+        }
+        /* 普通 bit 变量 (bit_offset<0): 退化为普通 DATA 字节变量 (0/1) */
+        return false;
     }
 
-    if (abs_addr > 0) {
+    if (g->init_instr && g->init_instr->op == IROP_INTTOPTR) {
+        unsigned int abs_addr = (unsigned int)g->init_instr->imm.ival;
         int flags = SYM_FLAG_GLOBAL;
         if (g->is_extern) flags |= SYM_FLAG_EXTERN;
         if (g->type->type == CTYPE_BOOL) flags |= SYM_FLAG_BIT;
@@ -131,6 +132,17 @@ bool handle_extern_global_var(C51GenContext *ctx, GlobalVar *g)
 }
 
 /* 处理普通全局变量 */
+static int c51_total_iram_bytes(C51GenContext *ctx)
+{
+    int total = 0;
+    if (!ctx || !ctx->obj) return 0;
+    for (Iter it = list_iter(ctx->obj->sections); !iter_end(it);) {
+        Section *s = iter_next(&it);
+        if (s && (s->kind == SEC_DATA || s->kind == SEC_IDATA)) total += s->size;
+    }
+    return total;
+}
+
 void handle_normal_global_var(C51GenContext *ctx, GlobalVar *g)
 {
     CtypeAttr attr = get_attr(g->type->attr);
@@ -138,25 +150,19 @@ void handle_normal_global_var(C51GenContext *ctx, GlobalVar *g)
     SectionKind kind;
     const char *prefix;
     select_section_kind_and_prefix(attr, g, &kind, &prefix);
-    
-    int sec_idx = obj_add_section(ctx->obj, prefix, kind, 0, 1);
+
+    /* 8051 IRAM 可用直接寻址区 0x00-0x7F; 0x00-0x2F 保留给寄存器组/栈/
+     * 运行时 helper scratch，DATA 与 IDATA 共享 0x30..0x7F (80 字节)。
+     * 超出时自动改用 XDATA (MOVX)，避免地址落入 SFR 区或相互重叠。 */
+    if ((kind == SEC_DATA || kind == SEC_IDATA) && g->type &&
+        c51_total_iram_bytes(ctx) + (int)g->type->size > 80) {
+        kind = SEC_XDATA;
+        prefix = "?XD?";
+    }
+
+    int sec_idx = obj_find_or_add_section(ctx->obj, prefix, kind, 1);
     Section *sec = obj_get_section(ctx->obj, sec_idx);
-
-    /* 8051 IRAM 0x00-0x07 are occupied by register bank 0 (R0-R7).
-     * 0x08-0x0F are used by the call stack (SP starts at 0x07).
-     * Reserve the first 16 bytes so no IDATA variable aliases a register
-     * or a stack frame pushed by LCALL. */
-    if (kind == SEC_IDATA && sec && sec->size < 16) {
-        section_append_zeros(sec, 16 - sec->size);
-    }
-
-    /* SEC_DATA variables are direct-addressed (MOV addr) and share the
-     * IRAM 0x00-0x7F space with the register bank and the stack.  Reserve
-     * the first 16 bytes (registers 0x00-0x07 + stack 0x08-0x0F) so a data
-     * variable never aliases R0-R7 or a pushed stack frame. */
-    if (kind == SEC_DATA && sec && sec->size < 16) {
-        section_append_zeros(sec, 16 - sec->size);
-    }
+    if (!sec) return;
 
     unsigned int offset = sec->size;
     

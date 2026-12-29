@@ -87,13 +87,32 @@ void emit_const(ISelContext* isel, Instr* ins, Instr* next) {
     int size = get_value_size(isel, ins->dest);
     if (size <= 0) size = ins->type ? c51_abi_type_size(ins->type) : 1;
     int val = (int)(ins->imm.ival & 0xFFFF);
+    uint32_t val32 = (uint32_t)ins->imm.ival;
 
-    if (isel && isel->last_const_reg != -100 && isel->last_const_size == size && isel->last_const_val == val) {
-        if (isel->ctx && isel->ctx->value_to_reg) {
-            int* reg_num = malloc(sizeof(int));
-            *reg_num = isel->last_const_reg;
-            char* k = int_to_key(ins->dest);
-            dict_put(isel->ctx->value_to_reg, k, reg_num);
+    if (size == 4) {
+        if (isel_value_is_spilled(isel, ins->dest)) {
+            const char* dsym = lookup_value_addr_symbol(isel, ins->dest);
+            if (dsym) {
+                for (int i = 0; i < 4; i++)
+                    emit_store_symbol_imm_byte(isel, dsym, i, (int)((val32 >> (8 * i)) & 0xFF),
+                                               (i == 0) ? ins : NULL);
+            }
+            return;
+        }
+        int dreg = alloc_dest_reg(isel, ins, next, size, true);
+        if (dreg == -1) return;
+        if (dreg < 0 || dreg + size - 1 > 7) dreg = 0;
+        int phys_reg = dreg;
+        for (int i = 0; i < 4; i++) {
+            char imm_str[16];
+            snprintf(imm_str, sizeof(imm_str), "#%d", (int)((val32 >> (8 * i)) & 0xFF));
+            emit_mov(isel, isel_reg_name(phys_reg + i), imm_str, (i == 0) ? ins : NULL);
+        }
+        store_spilled_dest_if_needed(isel, ins->dest, phys_reg, size, ins);
+        if (isel) {
+            isel->last_const_reg = dreg;
+            isel->last_const_val = val;
+            isel->last_const_size = size;
         }
         return;
     }
@@ -134,6 +153,10 @@ void emit_add(ISelContext* isel, Instr* ins, Instr* next) {
     ValueName src1 = get_src1_value(ins);
     Ctype* src1_type = get_value_type(isel, src1);
     int size = ins->type ? c51_abi_type_size(ins->type) : 1;
+    if (size == 4) {
+        c51_long_emit_binop(isel, ins, next, C51_LONG_OP_ADD);
+        return;
+    }
     int src1_size = get_value_size(isel, src1);
     int64_t imm_val;
     bool src2_is_imm = is_imm_operand(ins, &imm_val);
@@ -309,7 +332,9 @@ void emit_add(ISelContext* isel, Instr* ins, Instr* next) {
 
     /* 16-bit += 1 optimization: use INC Rlo; CJNE Rlo, #0, skip; INC Rhi
      * This avoids loading through A and saves 3 instructions vs ADD+ADDC path. */
-    if (size == 2 && src1_size == 2 && src2_is_imm && imm_val == 1 && !src1_hi_preserved) {
+    if (size == 2 && src1_size == 2 && src2_is_imm && imm_val == 1 &&
+        !src1_hi_preserved && !direct_spill_write && phys_dst_reg >= 0 &&
+        phys_dst_reg + 1 <= 7) {
         int src1_base_reg2 = isel_get_value_reg(isel, src1);
         const char* s1_hi = (src1_base_reg2 >= 0) ? isel_reg_name(src1_base_reg2) : NULL;
         const char* s1_lo = (src1_base_reg2 >= 0) ? isel_reg_name(src1_base_reg2 + 1) : NULL;
@@ -580,6 +605,10 @@ static bool shift_is_rotate8_part(ISelContext* isel, Instr* ins) {
 void emit_neg(ISelContext* isel, Instr* ins) {
     ValueName src = get_src1_value(ins);
     int size = ins->type ? c51_abi_type_size(ins->type) : 1;
+    if (size == 4) {
+        c51_long_emit_neg(isel, ins, NULL);
+        return;
+    }
     int dst_reg = alloc_reg_for_value(isel, ins->dest, size);
     const char* dst_lo = isel_reg_name(dst_reg + (size == 2 ? 1 : 0));
     const char* src_lo = isel_get_lo_reg(isel, src);
@@ -603,6 +632,10 @@ void emit_neg(ISelContext* isel, Instr* ins) {
 void emit_shift(ISelContext* isel, Instr* ins, Instr* next, bool is_shr) {
     ValueName src = get_src1_value(ins);
     int size = ins->type ? c51_abi_type_size(ins->type) : 1;
+    if (size == 4) {
+        c51_long_emit_shift(isel, ins, next, is_shr);
+        return;
+    }
     int dst_reg = alloc_dest_reg(isel, ins, next, size, true);
 
     /* 如果这个 shift 是 rotate8 idiom 的一部分（由 ORL 统一处理），跳过代码生成 */
@@ -968,18 +1001,32 @@ void emit_mul(ISelContext* isel, Instr* ins, Instr* next) {
     ValueName b = get_src2_value(ins);
     int size = ins->type ? c51_abi_type_size(ins->type) : 1;
 
+    if (size == 4) {
+        c51_long_emit_mul(isel, ins, next);
+        return;
+    }
+
     if (size == 1) {
         int dst_reg = alloc_dest_reg(isel, ins, next, size, true);
         const char* dst_lo = isel_reg_name(dst_reg);
         emit_mov(isel, dst_lo, "#0", ins);
-        int t = alloc_temp_reg(isel, -1, 1);
-        const char* t_lo = (t >= 0) ? isel_reg_name(t) : "B";
-        if (t >= 0) {
-            emit_mov(isel, t_lo, isel_get_lo_reg(isel, b), NULL);
-            emit_mov(isel, "B", t_lo, NULL);
-            free_temp_reg(isel, t, 1);
+        int64_t imm_b = 0;
+        bool b_inline_imm = is_imm_operand(ins, &imm_b);
+        if (!b_inline_imm && b > 0) b_inline_imm = try_get_value_const(isel, b, &imm_b);
+        if (b_inline_imm) {
+            char imm_buf[16];
+            snprintf(imm_buf, sizeof(imm_buf), "#%d", (int)(imm_b & 0xFF));
+            emit_mov(isel, "B", imm_buf, ins);
         } else {
-            emit_mov(isel, "B", isel_get_lo_reg(isel, b), NULL);
+            int t = alloc_temp_reg(isel, -1, 1);
+            const char* t_lo = (t >= 0) ? isel_reg_name(t) : "B";
+            if (t >= 0) {
+                emit_mov(isel, t_lo, isel_get_lo_reg(isel, b), NULL);
+                emit_mov(isel, "B", t_lo, NULL);
+                free_temp_reg(isel, t, 1);
+            } else {
+                emit_mov(isel, "B", isel_get_lo_reg(isel, b), NULL);
+            }
         }
         emit_mov(isel, "A", isel_get_lo_reg(isel, a), ins);
         isel_emit(isel, "MUL", "AB", NULL, NULL);
@@ -1014,32 +1061,32 @@ void emit_mul(ISelContext* isel, Instr* ins, Instr* next) {
         // alloc_dest_reg may return a single-byte reg index; ensure it's the hi byte of a pair
         if (dst_reg > 6) dst_reg = 6;  // clamp to valid 16-bit pair start
 
+        /* 两个参数源统一并行搬运到 ABI 寄存器 (R6:R7 / R4:R5),
+         * 避免先搬一个覆盖另一个的源 (62_power b 重载到 R6 后被 a 覆盖)。 */
+        RegMove mulmoves[4];
+        int nmv = 0;
+        if (!a_is_const) {
+            mulmoves[nmv++] = (RegMove){.dst = 6, .src = a_reg};
+            mulmoves[nmv++] = (RegMove){.dst = 7, .src = a_reg + 1};
+        }
+        if (!b_is_const) {
+            mulmoves[nmv++] = (RegMove){.dst = 4, .src = b_reg};
+            mulmoves[nmv++] = (RegMove){.dst = 5, .src = b_reg + 1};
+        }
+        if (nmv > 0) emit_parallel_reg_moves(isel, mulmoves, nmv, ins);
         if (a_is_const) {
             char imm_hi[20], imm_lo[20];
             snprintf(imm_hi, sizeof(imm_hi), "#%d", (int)((a_imm >> 8) & 0xFF));
             snprintf(imm_lo, sizeof(imm_lo), "#%d", (int)(a_imm & 0xFF));
             emit_mov(isel, "R6", imm_hi, ins);
             emit_mov(isel, "R7", imm_lo, NULL);
-        } else {
-            RegMove amoves[2] = {
-                {.dst = 6, .src = a_reg},
-                {.dst = 7, .src = a_reg + 1},
-            };
-            emit_parallel_reg_moves(isel, amoves, 2, ins);
         }
-
         if (b_is_const) {
             char imm_hi[20], imm_lo[20];
             snprintf(imm_hi, sizeof(imm_hi), "#%d", (int)((b_imm >> 8) & 0xFF));
             snprintf(imm_lo, sizeof(imm_lo), "#%d", (int)(b_imm & 0xFF));
             emit_mov(isel, "R4", imm_hi, NULL);
             emit_mov(isel, "R5", imm_lo, NULL);
-        } else {
-            RegMove bmoves[2] = {
-                {.dst = 4, .src = b_reg},
-                {.dst = 5, .src = b_reg + 1},
-            };
-            emit_parallel_reg_moves(isel, bmoves, 2, NULL);
         }
 
         isel_emit(isel, "LCALL", "?C?IMUL", NULL, instr_to_ssa_str(ins));
@@ -1058,6 +1105,15 @@ void emit_div_mod(ISelContext* isel, Instr* ins, bool want_mod) {
     ValueName num = get_src1_value(ins);
     ValueName den = get_src2_value(ins);
     int size = ins->type ? c51_abi_type_size(ins->type) : 1;
+    if (size == 4) {
+        bool is_unsigned = ins->type ? get_attr(ins->type->attr).ctype_unsigned : false;
+        Ctype* tn = get_value_type(isel, num);
+        Ctype* td = get_value_type(isel, den);
+        if (tn && tn->type != CTYPE_PTR && get_attr(tn->attr).ctype_unsigned) is_unsigned = true;
+        if (td && td->type != CTYPE_PTR && get_attr(td->attr).ctype_unsigned) is_unsigned = true;
+        c51_long_emit_divmod(isel, ins, NULL, want_mod, is_unsigned);
+        return;
+    }
 
     int dst_reg = alloc_reg_for_value(isel, ins->dest, size);
     const char* dst_lo = isel_reg_name(dst_reg + (size == 2 ? 1 : 0));
@@ -1317,6 +1373,48 @@ void emit_select(ISelContext* isel, Instr* ins, Instr* next) {
     if (tv_size > size) size = tv_size;
     if (fv_size > size) size = fv_size;
     if (size < 1) size = 1;
+    if (size == 4) {
+        c51_long_ensure_scratch(isel);
+        c51_long_prepare_dest(isel, ins, next);
+        /* 条件测试: 4 字节按位或 */
+        int cond_size = get_value_size(isel, cond);
+        if (cond_size == 4) {
+            c51_long_read_byte_a(isel, cond, 0, 4, ins);
+            c51_long_scratch_ref(12, NULL, 0);
+            isel_emit(isel, "MOV", "(" "__c51_lscr" " + 12)", "A", NULL);
+            for (int i = 1; i < 4; i++) {
+                c51_long_read_byte_a(isel, cond, i, 4, NULL);
+                isel_emit(isel, "ORL", "A", "(" "__c51_lscr" " + 12)", NULL);
+                isel_emit(isel, "MOV", "(" "__c51_lscr" " + 12)", "A", NULL);
+            }
+            isel_emit(isel, "MOV", "A", "(" "__c51_lscr" " + 12)", NULL);
+        } else if (cond_size == 2) {
+            const char* lo = isel_get_lo_reg(isel, cond);
+            const char* hi = isel_get_hi_reg(isel, cond);
+            if (hi && strcmp(hi, "A") != 0) {
+                emit_mov(isel, "A", hi, NULL);
+            }
+            if (lo) isel_emit(isel, "ORL", "A", lo, NULL);
+        } else {
+            isel_ensure_in_acc(isel, cond);
+        }
+        char* l_true = isel_new_label(isel, "Llsel_true");
+        char* l_end = isel_new_label(isel, "Llsel_end");
+        char lb_true[64], lb_end[64];
+        snprintf(lb_true, sizeof(lb_true), "%s:", l_true);
+        snprintf(lb_end, sizeof(lb_end), "%s:", l_end);
+        isel_emit(isel, "JNZ", l_true, NULL, NULL);
+        /* false: dst = fv */
+        c51_long_copy_to_dest(isel, ins, next, fv, 4);
+        isel_emit(isel, "SJMP", l_end, NULL, NULL);
+        isel_emit(isel, lb_true, NULL, NULL, NULL);
+        /* true: dst = tv */
+        c51_long_copy_to_dest(isel, ins, next, tv, 4);
+        isel_emit(isel, lb_end, NULL, NULL, NULL);
+        free(l_true);
+        free(l_end);
+        return;
+    }
     int dst_reg = alloc_reg_for_value(isel, ins->dest, size);
     int phys_dst_reg = dst_reg;
     bool temp_result = false;
@@ -1447,10 +1545,36 @@ void emit_select(ISelContext* isel, Instr* ins, Instr* next) {
     free(l_true); free(l_end);
 }
 
+static void emit_long_cast(ISelContext* isel, Instr* ins, ValueName src,
+                           int src_size, int dst_size, bool sign_extend) {
+    (void)sign_extend;
+    if (dst_size > 4) dst_size = 4;
+    if (dst_size < 1) dst_size = 1;
+    c51_long_ensure_scratch(isel);
+    for (int i = 0; i < dst_size; i++) {
+        c51_long_read_byte_a(isel, src, i, dst_size, (i == 0) ? ins : NULL);
+        char ref[64];
+        c51_long_scratch_ref(i, ref, sizeof(ref));
+        isel_emit(isel, "MOV", ref, "A", NULL);
+    }
+    c51_long_prepare_dest_width(isel, ins, NULL, dst_size);
+    for (int i = 0; i < dst_size; i++) {
+        char ref[64];
+        c51_long_scratch_ref(i, ref, sizeof(ref));
+        isel_emit(isel, "MOV", "A", ref, NULL);
+        c51_long_store_a_to_loc(isel, ins->dest, dst_size, i, NULL);
+    }
+    (void)src_size;
+}
+
 void emit_simple_cast(ISelContext* isel, Instr* ins, bool sign_extend) {
     ValueName src = get_src1_value(ins);
     int src_size = get_value_size(isel, src);
     int dst_size = ins->type ? c51_abi_type_size(ins->type) : src_size;
+    if (dst_size == 4 || src_size == 4) {
+        emit_long_cast(isel, ins, src, src_size, dst_size, sign_extend);
+        return;
+    }
     int assigned = get_raw_assigned_dest_reg(isel, ins->dest);
     int dst_reg = -1;
     if (assigned >= 0 && assigned + dst_size - 1 < 8) {
@@ -1618,6 +1742,10 @@ void emit_simple_cast(ISelContext* isel, Instr* ins, bool sign_extend) {
 void emit_sub(ISelContext* isel, Instr* ins, Instr* next) {
     ValueName src1 = get_src1_value(ins);
     int size = ins->type ? c51_abi_type_size(ins->type) : 1;
+    if (size == 4) {
+        c51_long_emit_binop(isel, ins, next, C51_LONG_OP_SUB);
+        return;
+    }
     int src1_size = get_value_size(isel, src1);
     int64_t imm_val;
     bool src2_is_imm = is_imm_operand(ins, &imm_val);
@@ -1694,12 +1822,15 @@ void emit_sub(ISelContext* isel, Instr* ins, Instr* next) {
     /* 16-bit sub-1 special case: use DEC Rlo; JNZ skip; DEC Rhi; skip:
      * This matches the compact pattern keil generates and avoids CLR C + SUBB pair. */
     if (!direct_spill_write && size == 2 && src2_is_imm && imm_val == 1 && src1_size == 2 && !src2_spilled_mem) {
-        const char* src1_hi = src1_hi_preserved ? src1_hi_preserved : isel_get_hi_reg(isel, src1);
+        char s1lo_buf[192], s1hi_buf[192];
+        resolve_value_byte_operand(isel, src1, 0, s1lo_buf, sizeof(s1lo_buf));
+        resolve_value_byte_operand(isel, src1, 1, s1hi_buf, sizeof(s1hi_buf));
+        const char* src1_hi = src1_hi_preserved ? src1_hi_preserved : s1hi_buf;
         const char* dst_hi = isel_reg_name(phys_dst_reg);
 
         /* Copy src to dst first (in-place DEC is safe when dst == src) */
-        if (strcmp(dst_lo, src1_lo) != 0) {
-            emit_mov(isel, dst_lo, src1_lo, ins);
+        if (strcmp(dst_lo, s1lo_buf) != 0) {
+            emit_mov(isel, dst_lo, s1lo_buf, ins);
         }
         if (strcmp(dst_hi, src1_hi) != 0) {
             emit_mov(isel, dst_hi, src1_hi, ins);
@@ -1959,8 +2090,48 @@ void emit_trunc(ISelContext* isel, Instr* ins) {
         }
     }
 
+    if (src_size == 4 || src_size == 3) {
+        int dst_size = ins->type ? c51_abi_type_size(ins->type) : get_value_size(isel, ins->dest);
+        if (dst_size <= 0 || dst_size > 4) dst_size = 1;
+        if (dst_size < src_size) {
+            c51_long_ensure_scratch(isel);
+            for (int i = 0; i < dst_size; i++) {
+                c51_long_read_byte_a(isel, src, i, src_size, (i == 0) ? ins : NULL);
+                char ref[64];
+                c51_long_scratch_ref(i, ref, sizeof(ref));
+                isel_emit(isel, "MOV", ref, "A", NULL);
+            }
+            c51_long_prepare_dest_width(isel, ins, NULL, dst_size);
+            for (int i = 0; i < dst_size; i++) {
+                char ref[64];
+                c51_long_scratch_ref(i, ref, sizeof(ref));
+                isel_emit(isel, "MOV", "A", ref, NULL);
+                c51_long_store_a_to_loc(isel, ins->dest, dst_size, i, NULL);
+            }
+            return;
+        }
+    }
+
     if (src_size == 2) {
         int src_base = isel_get_value_reg(isel, src);
+        /* 目标溢出且源溢出/寄存器: 直接把低字节写入目标槽 (避免原路径静默无代码) */
+        if (isel_value_is_spilled(isel, ins->dest)) {
+            const char* dsym = lookup_value_addr_symbol(isel, ins->dest);
+            if (dsym) {
+                if (src_base == SPILL_REG) {
+                    const char* ssym = lookup_value_addr_symbol(isel, src);
+                    if (ssym) {
+                        emit_load_symbol_byte(isel, ssym, 0, "A", ins);
+                        emit_store_symbol_byte(isel, dsym, 0, "A", ins);
+                        return;
+                    }
+                }
+                if (src_base >= 0 && src_base + 1 < 8) {
+                    emit_store_symbol_byte(isel, dsym, 0, isel_reg_name(src_base + 1), ins);
+                    return;
+                }
+            }
+        }
         int dst_reg = get_raw_assigned_dest_reg(isel, ins->dest);
         if (dst_reg < 0) dst_reg = safe_alloc_reg_for_value(isel, ins->dest, 1);
         if (dst_reg >= 0 && dst_reg < 8) {

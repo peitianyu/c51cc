@@ -526,6 +526,10 @@ static bool interval_crosses_call(Func* func, int start, int end) {
 static const char* ensure_local_value_symbol(C51GenContext* genctx, const char* name, int size, SectionKind use_kind) {
     if (!genctx || !genctx->obj || !name || size <= 0) return NULL;
 
+    if ((use_kind == SEC_DATA || use_kind == SEC_IDATA) &&
+        c51_iram_used(genctx) + size > 80) {
+        use_kind = SEC_XDATA;
+    }
     const char* sec_name = "?DT?";
     if (use_kind == SEC_IDATA) sec_name = "?ID?";
     else if (use_kind == SEC_XDATA) sec_name = "?XD?";
@@ -690,7 +694,7 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
         /* 参数值：它们已经被预先分配到参数约定的寄存器 */
         if (interval->is_param) {
             bool crosses_call = false;
-            if (genctx && genctx->current_func && interval->size <= 2) {
+            if (genctx && genctx->current_func) {
                 crosses_call = interval_crosses_call(genctx->current_func, interval->start, interval->end);
             }
 
@@ -742,7 +746,7 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
         // TODO: 可根据函数返回类型进一步保护R7/R6/R5/R4�?
 
         bool crosses_call = false;
-        if (genctx && genctx->current_func && interval->size <= 2) {
+        if (genctx && genctx->current_func) {
             crosses_call = interval_crosses_call(genctx->current_func, interval->start, interval->end);
         }
         /* Values that cross a call must be spilled: all R0-R7 are clobbered
@@ -1363,6 +1367,10 @@ static void spill_param_to_memory(C51GenContext* gen, Func* f,
     if (gen->obj) {
         SectionKind use_kind = gen->spill_section;
         if (gen->spill_use_xdata_for_large && size > 1) use_kind = SEC_XDATA;
+        if ((use_kind == SEC_DATA || use_kind == SEC_IDATA) &&
+            c51_iram_used(gen) + size > 80) {
+            use_kind = SEC_XDATA;
+        }
         const char* sec_name = "?DT?";
         if (use_kind == SEC_IDATA) sec_name = "?ID?";
         else if (use_kind == SEC_XDATA) sec_name = "?XD?";
@@ -1559,6 +1567,51 @@ void alloc_param_regs(ISelContext* isel, Func* f) {
                     char* key = int_to_key(param_ins->dest);
                     dict_put(isel->ctx->value_to_reg, key, reg_num);
                 }
+            } else if (size == 4 && isel && isel->ctx && reg_count == 4) {
+                C51GenContext* gen = isel->ctx;
+                bool param_needs_addr = false;
+                if (f->blocks) {
+                    for (Iter bbit = list_iter(f->blocks); !iter_end(bbit) && !param_needs_addr;) {
+                        Block *blk = iter_next(&bbit);
+                        if (!blk || !blk->instrs) continue;
+                        for (Iter iit2 = list_iter(blk->instrs); !iter_end(iit2) && !param_needs_addr;) {
+                            Instr *ii = iter_next(&iit2);
+                            if (!ii || ii->op != IROP_ADDR || !ii->labels || ii->labels->len == 0) continue;
+                            const char *lbl = list_get(ii->labels, 0);
+                            if (!lbl) continue;
+                            const char *lbl_name = (lbl[0] == '@') ? lbl + 1 : lbl;
+                            if (strcmp(lbl_name, param_name) == 0) param_needs_addr = true;
+                        }
+                    }
+                }
+                if (param_needs_addr || func_has_call) {
+                    char buf[128];
+                    snprintf(buf, sizeof(buf), "__arg_%s_%d", f->name, param_pos);
+                    ensure_param_shadow_slot(gen, f, param_ins, param_pos, size, param_needs_addr);
+                    for (int bi = 0; bi < 4; bi++) {
+                        emit_store_symbol_byte(isel, buf, bi, isel_reg_name(expected_regs[bi]),
+                                               (bi == 0) ? NULL : NULL);
+                    }
+                    if (param_needs_addr) {
+                        int* reg_num = malloc(sizeof(int));
+                        *reg_num = SPILL_REG;
+                        char* key = int_to_key(param_ins->dest);
+                        dict_put(gen->value_to_reg, key, reg_num);
+                        goto param4_done;
+                    }
+                }
+                for (int j = 0; j < 4; j++) {
+                    int r = expected_regs[j];
+                    isel->reg_busy[r] = true;
+                    isel->reg_val[r] = param_ins->dest;
+                }
+                {
+                    int* reg_num = malloc(sizeof(int));
+                    *reg_num = expected_regs[0];
+                    char* key = int_to_key(param_ins->dest);
+                    dict_put(isel->ctx->value_to_reg, key, reg_num);
+                }
+            param4_done: ;
             }
         }
 

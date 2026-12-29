@@ -78,12 +78,16 @@ static const char* get_s16cmp_lo_operand(ISelContext* isel, ValueName val) {
         snprintf(buf, 20, "#%d", (int)(imm_val & 0xFF));
         return buf;
     }
+    int actual_size = get_value_size(isel, val);
     int base_reg = isel_get_value_reg(isel, val);
     if (base_reg == SPILL_REG) {
         const char* sym = lookup_value_addr_symbol(isel, val);
         if (sym) return sym;   /* direct IDATA address = lo byte */
     }
-    if (base_reg >= 0 && base_reg < 8) return isel_reg_name(base_reg + 1); /* lo */
+    if (base_reg >= 0 && base_reg < 8) {
+        if (actual_size <= 1) return isel_reg_name(base_reg);
+        return isel_reg_name(base_reg + 1); /* lo */
+    }
     if (base_reg == ACC_REG) return "A";
     return "R7"; /* fallback */
 }
@@ -332,6 +336,13 @@ void emit_bitwise(ISelContext* isel, Instr* ins, Instr* next, const char* op_mne
     ValueName src1 = get_src1_value(ins);
     int size = ins && ins->type ? c51_abi_type_size(ins->type) : get_value_size(isel, ins->dest);
     if (size < 1) size = 1;
+    if (size == 4) {
+        int op = C51_LONG_OP_AND;
+        if (strcmp(op_mnem, "ORL") == 0) op = C51_LONG_OP_OR;
+        else if (strcmp(op_mnem, "XRL") == 0) op = C51_LONG_OP_XOR;
+        c51_long_emit_binop(isel, ins, next, op);
+        return;
+    }
     int64_t imm_val;
     bool src2_is_imm = is_imm_operand(ins, &imm_val);
     ValueName src2 = get_src2_value(ins);
@@ -667,6 +678,10 @@ void emit_not(ISelContext* isel, Instr* ins, Instr* next) {
     ValueName src1 = get_src1_value(ins);
     int src_size = get_value_size(isel, src1);
     int dst_size = get_value_size(isel, ins->dest);
+    if (dst_size == 4 || src_size == 4) {
+        c51_long_emit_not(isel, ins, next);
+        return;
+    }
 
     int reg = alloc_dest_reg(isel, ins, next, dst_size, true);
     int phys_reg = reg;
@@ -730,6 +745,15 @@ void emit_ne(ISelContext* isel, Instr* ins, Instr* next) {
     ValueName src1 = get_src1_value(ins);
     int size = ins && ins->type ? c51_abi_type_size(ins->type) : get_value_size(isel, ins->dest);
     if (size < 1) size = 1;
+    {
+        ValueName ne_src2 = get_src2_value(ins);
+        int w1 = get_value_size(isel, src1);
+        int w2 = ne_src2 > 0 ? get_value_size(isel, ne_src2) : 0;
+        if (w1 == 4 || w2 == 4) {
+            c51_long_emit_cmp(isel, ins, next, src1, ne_src2, C51_LONG_CMP_NE, true);
+            return;
+        }
+    }
     int64_t imm_val;
     bool src2_is_imm = is_imm_operand(ins, &imm_val);
     ValueName src2 = get_src2_value(ins);
@@ -1116,7 +1140,11 @@ void emit_ne(ISelContext* isel, Instr* ins, Instr* next) {
     snprintf(lbuf_false, sizeof(lbuf_false), "%s:", l_false);
     snprintf(lbuf_end, sizeof(lbuf_end), "%s:", l_end);
 
-    if (size == 2) {
+    int ne_src1_size = get_value_size(isel, src1);
+    int ne_src2_size = src2_is_imm ? 0 : get_value_size(isel, src2);
+    bool ne_cmp16 = (ne_src1_size >= 2) || (!src2_is_imm && ne_src2_size >= 2)
+                    || (src2_is_imm && (imm_val > 0xFF || imm_val < 0));
+    if (ne_cmp16) {
         /* Use safe operand accessors: for spilled values these return the IDATA
          * symbol directly (e.g. "__spill_3") which can be used as a direct
          * address in "MOV A, direct" and "CJNE A, direct, rel" without
@@ -1407,6 +1435,14 @@ void emit_cmp_eq(ISelContext* isel, Instr* ins, Instr* next) {
     ValueName src2 = get_src2_value(ins);
     int size = ins && ins->type ? c51_abi_type_size(ins->type) : get_value_size(isel, ins->dest);
     if (size < 1) size = 1;
+    {
+        int w1 = get_value_size(isel, src1);
+        int w2 = src2 > 0 ? get_value_size(isel, src2) : 0;
+        if (w1 == 4 || w2 == 4) {
+            c51_long_emit_cmp(isel, ins, next, src1, src2, C51_LONG_CMP_EQ, true);
+            return;
+        }
+    }
     int dst_reg = alloc_reg_for_value(isel, ins->dest, size);
     bool temp_result = false;
     if (dst_reg < 0 || dst_reg + size - 1 > 7) {
@@ -1973,6 +2009,15 @@ void emit_cmp_lt_gt(ISelContext* isel, Instr* ins, Instr* next, bool is_gt) {
     ValueName lhs = a;
     ValueName rhs = b;
     bool unsigned_cmp = is_unsigned_compare(isel, lhs, rhs);
+    {
+        int w1 = lhs > 0 ? get_value_size(isel, lhs) : 0;
+        int w2 = rhs > 0 ? get_value_size(isel, rhs) : 0;
+        if (w1 == 4 || w2 == 4) {
+            c51_long_emit_cmp(isel, ins, next, lhs, rhs,
+                              is_gt ? C51_LONG_CMP_GT : C51_LONG_CMP_LT, unsigned_cmp);
+            return;
+        }
+    }
 
     /* Check if rhs is encoded as an inline immediate in the instruction */
     int64_t rhs_imm_val = 0;
@@ -2356,6 +2401,15 @@ void emit_cmp_le_ge(ISelContext* isel, Instr* ins, Instr* next, bool is_ge) {
     ValueName lhs = is_ge ? a : b;
     ValueName rhs = is_ge ? b : a;
     bool unsigned_cmp = is_unsigned_compare(isel, lhs, rhs);
+    {
+        int wa = a > 0 ? get_value_size(isel, a) : 0;
+        int wb = b > 0 ? get_value_size(isel, b) : 0;
+        if (wa == 4 || wb == 4) {
+            c51_long_emit_cmp(isel, ins, next, a, b,
+                              is_ge ? C51_LONG_CMP_GE : C51_LONG_CMP_LE, unsigned_cmp);
+            return;
+        }
+    }
 
     /* Check if rhs (original b) is encoded as an inline immediate in the instruction.
      * For LE (is_ge=false): lhs=b, rhs=a. If original b is imm, then lhs is imm.

@@ -226,15 +226,12 @@ static Section *ensure_out_section(ObjFile *out, SectionKind kind)
      * Reserve the first 16 bytes so that all symbols placed in IDATA
      * (spill slots, __param_ slots, idata globals) start at 0x10 or later,
      * avoiding aliasing with the register file and the call stack. */
-    if (kind == SEC_IDATA && sec && sec->bytes_len == 0) {
-        /* 8051 IRAM layout:
-         *   0x00-0x07: register bank 0 (R0-R7)
-         *   0x08-0x0F: stack area (SP starts at 7, LCALL uses 0x08+)
-         *   0x10-0x1F: available
-         *   0x20-0x27: DIV/MUL runtime helpers scratch (direct-addressed)
-         * Reserve 40 bytes (0x28) so all IDATA symbols start after this area. */
-        section_append_zeros(sec, 40);
-    }
+    /* IRAM 布局统一由 obj_link 按 DATA/IDATA 顺序分配:
+     *   0x00-0x07 寄存器组 0
+     *   0x08-0x0F 栈区 (SP 初始 0x07)
+     *   0x20-0x27 16/32 位 DIV/MUL 运行时 helper scratch
+     *   0x28-0x2F 32 位 ?C?LMUL 运行时 helper scratch
+     *   0x30..    DATA 全局/局部对象，随后紧接 IDATA 溢出槽/临时对象 */
     return sec;
 }
 
@@ -356,6 +353,27 @@ ObjFile *obj_link(List *objs)
     
     ObjFile *out = obj_new();
     List *maps = make_list();
+
+    /* 统计所有输入 DATA/IDATA 大小，统一分配 IRAM:
+     * 0x00-0x2F 保留给寄存器组/栈/运行时 helper scratch，
+     * DATA 从 0x30 开始，IDATA 紧随 DATA 之后，避免两类对象重叠。 */
+    int total_data = 0;
+    for (Iter oit = list_iter(objs); !iter_end(oit);) {
+        ObjFile *obj = iter_next(&oit);
+        if (!obj) continue;
+        for (Iter sit = list_iter(obj->sections); !iter_end(sit);) {
+            Section *in = iter_next(&sit);
+            if (!in) continue;
+            if (in->kind == SEC_DATA) {
+                int sz = in->bytes_len > 0 ? in->bytes_len : in->size;
+                total_data += sz;
+            }
+        }
+    }
+    int data_iram_base = 0x30;
+    int idata_iram_base = data_iram_base + total_data;
+    int data_base_applied = 0;
+    int idata_base_applied = 0;
     
     // 合并所有节
     for (Iter oit = list_iter(objs); !iter_end(oit);) {
@@ -368,6 +386,13 @@ ObjFile *obj_link(List *objs)
             if (!in) continue;
             
             Section *out_sec = ensure_out_section(out, in->kind);
+            if (in->kind == SEC_DATA && !data_base_applied && data_iram_base > 0) {
+                section_append_zeros(out_sec, data_iram_base);
+                data_base_applied = 1;
+            } else if (in->kind == SEC_IDATA && !idata_base_applied && idata_iram_base > 0) {
+                section_append_zeros(out_sec, idata_iram_base);
+                idata_base_applied = 1;
+            }
             int align = in->align > 0 ? in->align : 1;
             int base = align_up(out_sec->bytes_len, align);
             

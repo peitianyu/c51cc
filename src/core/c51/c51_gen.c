@@ -115,6 +115,11 @@ ObjFile *c51_gen(SSAUnit *unit) {
     if (!ctx) return NULL;
     ctx->unit = unit;
 
+    {
+        extern void c51_long_reserve_scratch(C51GenContext* ctx);
+        c51_long_reserve_scratch(ctx);
+    }
+
     for (Iter git = list_iter(unit->globals); !iter_end(git);) {
         GlobalVar *g = iter_next(&git);
         if (g) process_global_var(ctx, g);
@@ -127,6 +132,14 @@ ObjFile *c51_gen(SSAUnit *unit) {
         if (f) process_function(ctx, f);
     }
 
+    if (ctx->needs_icall_tramp) {
+        int tsec_idx = obj_add_section(ctx->obj, "?PR?", SEC_CODE, 0, 1);
+        Section* tsec = obj_get_section(ctx->obj, tsec_idx);
+        if (tsec) {
+            obj_add_symbol(ctx->obj, "icall_tramp", SYM_FUNC, tsec_idx, 0, 0, SYM_FLAG_GLOBAL);
+            c51_emit_asm_text(tsec, "_icall_tramp:\n    CLR A\n    JMP @A+DPTR\n");
+        }
+    }
     if (getenv("C51CC_REGDEBUG"))
         fprintf(stderr, "[c51_gen] C51CC_NO_OPT=%s\n", getenv("C51CC_NO_OPT") ? getenv("C51CC_NO_OPT") : "NULL");
     if (!getenv("C51CC_NO_OPT")) c51_optimize(ctx, ctx->obj);
@@ -686,6 +699,78 @@ static const char *k_imul =
     "MOV R7, R0\n"           /* R7 = lo byte */
     "RET\n";
 
+/* ?C?LMUL ??Unsigned/signed 32-bit multiply (low 32 bits)
+ * Entry:  R4:R5:R6:R7 = a (R4=MSB, R7=LSB)
+ *         R0:R1:R2:R3 = b (R0=MSB, R3=LSB)
+ * Exit:   R4:R5:R6:R7 = low 32 bits (R4=MSB, R7=LSB)
+ * Uses direct-addressed scratch 27H..2FH:
+ *   28H..2BH = multiplicand (28H=LSB..2BH=MSB)
+ *   2CH..2FH = result (2CH=LSB..2FH=MSB)
+ *   27H      = loop counter (32)
+ */
+static const char *k_lmul =
+    "?C?LMUL:\n"
+    "MOV 28H, R7\n"
+    "MOV 29H, R6\n"
+    "MOV 2AH, R5\n"
+    "MOV 2BH, R4\n"
+    "MOV 2CH, #0\n"
+    "MOV 2DH, #0\n"
+    "MOV 2EH, #0\n"
+    "MOV 2FH, #0\n"
+    "MOV 27H, #32\n"
+    "Llmul_loop:\n"
+    "MOV A, R3\n"
+    "ANL A, #1\n"
+    "JZ Llmul_noadd\n"
+    "CLR C\n"
+    "MOV A, 2CH\n"
+    "ADDC A, 28H\n"
+    "MOV 2CH, A\n"
+    "MOV A, 2DH\n"
+    "ADDC A, 29H\n"
+    "MOV 2DH, A\n"
+    "MOV A, 2EH\n"
+    "ADDC A, 2AH\n"
+    "MOV 2EH, A\n"
+    "MOV A, 2FH\n"
+    "ADDC A, 2BH\n"
+    "MOV 2FH, A\n"
+    "Llmul_noadd:\n"
+    "CLR C\n"
+    "MOV A, 28H\n"
+    "RLC A\n"
+    "MOV 28H, A\n"
+    "MOV A, 29H\n"
+    "RLC A\n"
+    "MOV 29H, A\n"
+    "MOV A, 2AH\n"
+    "RLC A\n"
+    "MOV 2AH, A\n"
+    "MOV A, 2BH\n"
+    "RLC A\n"
+    "MOV 2BH, A\n"
+    "CLR C\n"
+    "MOV A, R0\n"
+    "RRC A\n"
+    "MOV R0, A\n"
+    "MOV A, R1\n"
+    "RRC A\n"
+    "MOV R1, A\n"
+    "MOV A, R2\n"
+    "RRC A\n"
+    "MOV R2, A\n"
+    "MOV A, R3\n"
+    "RRC A\n"
+    "MOV R3, A\n"
+    "DJNZ 27H, Llmul_loop\n"
+    "MOV R7, 2CH\n"
+    "MOV R6, 2DH\n"
+    "MOV R5, 2EH\n"
+    "MOV R4, 2FH\n"
+    "RET\n"
+;
+
 /* ?C?ULDIV ??Unsigned 32-bit division / modulo
  * Entry:  R4:R5:R6:R7 = dividend (R4=MSB, R7=LSB)
  *         R0:R1:R2:R3 = divisor  (R0=MSB, R3=LSB)
@@ -877,6 +962,7 @@ static int inject_runtime_libs(const ObjFile *main_obj, List *objs)
         { "?C?UIDIV", k_uidiv    },
         { "?C?SIDIV", k_sidiv    },
         { "?C?IMUL",  k_imul     },
+        { "?C?LMUL",  k_lmul     },
         { "?C?ULDIV", k_uldiv    },
         { "?C?SLDIV", k_sldiv    },
     };
@@ -974,10 +1060,78 @@ ObjFile *c51_link_startup(const char *source_path, ObjFile *main_obj)
         }
     }
 
+    /* 中断向量表: 若 main_obj 中存在 ISR_N 函数, 在地址 0 生成向量区:
+     *   0x0000: LJMP ?C_STARTUP
+     *   0x0003 + N*8: LJMP ISR_N  (空档用 NOP 填充)
+     * 放在 startup 之前 (启动代码随其后), 使向量落点符合 8051 约定。 */
+    ObjFile *vec_obj = NULL;
+    {
+        int vec_ids[64];
+        int nvec = 0;
+        for (Iter sit = list_iter(main_obj->symbols); !iter_end(sit);) {
+            Symbol *s = iter_next(&sit);
+            if (s && s->name && strncmp(s->name, "ISR_", 4) == 0) {
+                char *endp = NULL;
+                long id = strtol(s->name + 4, &endp, 10);
+                if (endp && *endp == '\0' && id >= 0 && id < 64 && nvec < 64) {
+                    int dup = 0;
+                    for (int k = 0; k < nvec; k++) if (vec_ids[k] == (int)id) { dup = 1; break; }
+                    if (!dup) vec_ids[nvec++] = (int)id;
+                }
+            }
+        }
+        if (nvec > 0) {
+            for (int i = 1; i < nvec; i++) {
+                int v = vec_ids[i], j = i - 1;
+                while (j >= 0 && vec_ids[j] > v) { vec_ids[j + 1] = vec_ids[j]; j--; }
+                vec_ids[j + 1] = v;
+            }
+            if (startup_obj) {
+                bool has_sym = false;
+                for (Iter sit = list_iter(startup_obj->symbols); !iter_end(sit);) {
+                    Symbol *s = iter_next(&sit);
+                    if (s && s->name && strcmp(s->name, "?C_STARTUP") == 0) { has_sym = true; break; }
+                }
+                if (!has_sym) {
+                    /* 找到首个 CODE 段索引 */
+                    int idx = 0, found = -1;
+                    for (Iter sit = list_iter(startup_obj->sections); !iter_end(sit); idx++) {
+                        Section *ss = iter_next(&sit);
+                        if (ss && ss->kind == SEC_CODE) { found = idx; break; }
+                    }
+                    if (found >= 0)
+                        obj_add_symbol(startup_obj, "?C_STARTUP", SYM_FUNC, found, 0, 0, SYM_FLAG_GLOBAL);
+                }
+            }
+            vec_obj = obj_new();
+            int vsec = obj_add_section(vec_obj, "?VEC?", SEC_CODE, 0, 1);
+            Section *vs = obj_get_section(vec_obj, vsec);
+            if (vs) {
+                char buf[4096];
+                size_t used = 0;
+                used += (size_t)snprintf(buf + used, sizeof(buf) - used, "LJMP ?C_STARTUP\n");
+                int off = 3;
+                for (int k = 0; k < nvec && used + 64 < sizeof(buf); k++) {
+                    int vaddr = 3 + vec_ids[k] * 8;
+                    while (off < vaddr && used + 8 < sizeof(buf)) {
+                        used += (size_t)snprintf(buf + used, sizeof(buf) - used, "NOP\n");
+                        off++;
+                    }
+                    used += (size_t)snprintf(buf + used, sizeof(buf) - used,
+                                             "LJMP ISR_%d\n", vec_ids[k]);
+                    off += 3;
+                }
+                c51_emit_asm_text(vs, buf);
+                c51_encode(NULL, vec_obj);
+            }
+        }
+    }
+
     /* startup must come first so its code lands at address 0x0000,
      * then main, then runtime libs. */
     {
         List ordered = EMPTY_LIST;
+        if (vec_obj) list_push(&ordered, vec_obj);
         if (startup_obj) list_push(&ordered, startup_obj);
         list_push(&ordered, main_obj);
         /* append runtime libs that were collected in objs */

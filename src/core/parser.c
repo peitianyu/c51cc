@@ -2856,6 +2856,7 @@ static Ast *read_func_def(Ctype *rettype, char *fname)
 
     /* C51 标准中断语法: void f(void) interrupt N [using M] { } — 参数后后缀 */
     int isr_id = -1;
+    int bank_id = -1;
     Token nxt = peek_token();
     if (is_ident(nxt, "interrupt")) {
         read_token();
@@ -2865,7 +2866,9 @@ static Ast *read_func_def(Ctype *rettype, char *fname)
         if (is_ident(peek_token(), "using")) {
             read_token();
             Ast *bank_ast = read_expr();
-            (void)eval_intexpr(bank_ast);
+            bank_id = eval_intexpr(bank_ast);
+            if (bank_id < 0 || bank_id > 3)
+                error("Bank id must be 0-3, got %d", bank_id);
         }
     }
 
@@ -2880,7 +2883,7 @@ static Ast *read_func_def(Ctype *rettype, char *fname)
             localvars = make_list();
             labels = make_list();
             Ast *body = read_compound_stmt();
-            Ast *r = ast_interrupt_def(rettype, isr_id, 0, body, localvars, labels);
+            Ast *r = ast_interrupt_def(rettype, isr_id, bank_id, body, localvars, labels);
             localenv = dict_parent(localenv);
             localvars = NULL;
             labels = NULL;

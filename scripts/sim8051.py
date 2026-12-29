@@ -50,6 +50,84 @@ class CPU8051:
         # Initialise SP to 7
         self.sfr[self.SP_ADDR] = 0x07
 
+        # Timer / interrupt model state (minimal 8051 Timer0/1)
+        self.in_isr = False
+        self.t0_sub = 0
+        self.t1_sub = 0
+
+    # ---------- timers / interrupts ----------
+    def _timer_tick(self, which):
+        """Tick Timer 0/1 by one timer count (caller handles 1T/12T prescale)."""
+        tmod = self.sfr[0x89 - 0x80]
+        tcon = self.sfr[0x88 - 0x80]
+        if which == 0:
+            if not (tcon & 0x10):  # TR0
+                return
+            if tmod & 0x04:        # C/T0: counter mode (not modelled)
+                return
+            mode = tmod & 0x03
+            tl_addr, th_addr, tf_bit = 0x8A, 0x8C, 0x20
+        else:
+            if not (tcon & 0x40):  # TR1
+                return
+            if tmod & 0x40:        # C/T1
+                return
+            mode = (tmod >> 4) & 0x03
+            tl_addr, th_addr, tf_bit = 0x8B, 0x8D, 0x80
+        tl = self.sfr[tl_addr - 0x80]
+        th = self.sfr[th_addr - 0x80]
+        if mode == 3:
+            # 8-bit auto-reload (C51/8051 mode 2 value is 2; keep 3 unused)
+            pass
+        if mode == 2:
+            nv = (tl + 1) & 0xFF
+            if tl == 0xFF:
+                self.sfr[0x88 - 0x80] |= tf_bit
+                nv = th
+            self.sfr[tl_addr - 0x80] = nv
+        else:
+            cnt = ((th << 8) | tl) + 1
+            if cnt > 0xFFFF:
+                self.sfr[0x88 - 0x80] |= tf_bit
+                cnt &= 0xFFFF
+            self.sfr[th_addr - 0x80] = (cnt >> 8) & 0xFF
+            self.sfr[tl_addr - 0x80] = cnt & 0xFF
+
+    def _soc_tick(self):
+        if self.in_isr:
+            return
+        auxr = self.sfr[0x8E - 0x80]
+        self.t0_sub += 1
+        p0 = 1 if (auxr & 0x80) else 12
+        if self.t0_sub >= p0:
+            self.t0_sub = 0
+            self._timer_tick(0)
+        self.t1_sub += 1
+        p1 = 1 if (auxr & 0x40) else 12
+        if self.t1_sub >= p1:
+            self.t1_sub = 0
+            self._timer_tick(1)
+
+    def _check_interrupts(self):
+        if self.in_isr or self.halted:
+            return
+        ie = self.sfr[0xA8 - 0x80]
+        if not (ie & 0x80):  # EA
+            return
+        tcon = self.sfr[0x88 - 0x80]
+        vec = 0
+        if (ie & 0x02) and (tcon & 0x20):      # ET0 & TF0
+            vec = 0x000B
+            self.sfr[0x88 - 0x80] = tcon & ~0x20
+        elif (ie & 0x08) and (tcon & 0x80):    # ET1 & TF1
+            vec = 0x001B
+            self.sfr[0x88 - 0x80] = tcon & ~0x80
+        if vec == 0:
+            return
+        self._push16(self.pc)
+        self.pc = vec
+        self.in_isr = True
+
     # ---------- register bank helpers ----------
     def _bank_base(self):
         psw = self.sfr[self.PSW_ADDR]
@@ -360,8 +438,7 @@ class CPU8051:
 
         elif op == 0x32:  # RETI
             self.pc = self._pop16()
-            if self.sp < 7:
-                self.halted = True
+            self.in_isr = False
 
         elif op == 0x33:  # RLC A
             cy = self._get_cy()
@@ -913,6 +990,8 @@ class CPU8051:
             self.halted = True
 
         self._icount += 1
+        self._soc_tick()
+        self._check_interrupts()
         return not self.halted
 
     def run(self, max_steps=200_000):

@@ -585,6 +585,9 @@ static int peephole_drop_dead_mov_before_bit_branch(List* instrs, int start) {
     if (!is_immediate_operand(src1)) return 0;
     if (!(strcmp(ins2->op, "JNB") == 0 || strcmp(ins2->op, "JB") == 0 || strcmp(ins2->op, "JBC") == 0)) return 0;
     if (reg_used_in_instr(ins2, dst1)) return 0;
+    /* 该初值可能在分支后被读取 (如 sbit 布尔化 CLR+JNB+INC),
+     * 仅当分支后 Rx 在读取前被覆盖才安全删除。 */
+    if (reg_read_before_write_or_end(instrs, start + 2, dst1)) return 0;
 
     remove_instr(instrs, start);
     return 1;
@@ -622,11 +625,9 @@ static int peephole_add_addc_zero(List* instrs, int start) {
     if (!operands_equal(dst, "A")) return 0;
     if (strcmp(src, "#0") != 0) return 0;
 
-    /* ADD A, #0: 若下条是 ADDC，则 carry 被使用，不能删除 ADD（会清零 C） */
-    if (start + 1 < instrs->len) {
-        AsmInstr* next = (AsmInstr*)list_get(instrs, start + 1);
-        if (next && next->op && strcmp(next->op, "ADDC") == 0) return 0;
-    }
+    /* ADD A,#0 会清零 carry; 后续 MOV/MOVX 不改变 carry, 远处 ADDC 仍会使用它。
+     * 仅在确实没有任何后续指令读取标志 (函数末尾) 时删除, 否则保留。 */
+    if (start + 1 < instrs->len) return 0;
 
     remove_instr(instrs, start);
     return 1;
@@ -1910,7 +1911,8 @@ static bool reg_read_before_write_or_end(List* instrs, int start, const char* re
         if (!ins) continue;
 
         if (ins->op && strcmp(ins->op, "RET") == 0)
-            return operands_equal(reg, "R7") || operands_equal(reg, "R6");
+            return operands_equal(reg, "R7") || operands_equal(reg, "R6") ||
+                   operands_equal(reg, "R5") || operands_equal(reg, "R4");
 
         if (is_basic_block_barrier(ins)) return true;
         

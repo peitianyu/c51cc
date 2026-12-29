@@ -72,11 +72,58 @@ bool ne_is_compare_zero(Instr** instrs, int n, Instr* ne, ValueName* out_other);
 Instr* find_def_instr_in_func(Func* f, ValueName v);
 bool try_get_value_const(ISelContext* isel, ValueName val, int64_t* out_val);
 bool offset_imm_const(ISelContext* isel, Instr* def, int64_t* out_val);
+void resolve_value_byte_operand(ISelContext* isel, ValueName v, int byte_idx, char* out, size_t n);
 bool is_const_zero_def(Func* f, ValueName v);
 bool ne_is_compare_zero_def(Func* f, Instr* ne, ValueName* out_other);
 
 int parse_block_id(const char* label);
 void block_label_name(char* out, size_t out_len, int id);
+
+/* 32-bit long 支持 */
+int c51_iram_used(C51GenContext* ctx);
+void c51_long_reserve_scratch(C51GenContext* ctx);
+void c51_long_ensure_scratch(ISelContext* isel);
+void c51_long_scratch_ref(int offset, char* out, size_t n);
+void c51_long_read_byte_a(ISelContext* isel, ValueName v, int byte_idx, int width, Instr* ins);
+void c51_long_store_a_to_loc(ISelContext* isel, ValueName dest, int width, int byte_idx, Instr* ins);
+int c51_long_prepare_dest_width(ISelContext* isel, Instr* ins, Instr* next, int width);
+int c51_long_prepare_dest(ISelContext* isel, Instr* ins, Instr* next);
+void c51_long_stage_value(ISelContext* isel, ValueName v, int width, int scratch_base, Instr* ins);
+void c51_long_stage_imm(ISelContext* isel, int64_t imm, int width, int scratch_base, Instr* ins);
+void c51_long_stage_rhs(ISelContext* isel, Instr* ins, ValueName rhs, int width,
+                        int scratch_base, Instr* ann);
+void c51_long_store_scratch_to_dest(ISelContext* isel, ValueName dest, int width,
+                                    int scratch_base, Instr* ins);
+void c51_long_copy_to_dest(ISelContext* isel, Instr* ins, Instr* next, ValueName src, int width);
+void c51_long_store_value_to_symbol(ISelContext* isel, ValueName val, const char* sym,
+                                    int base_off, int size, Instr* ins);
+void c51_long_load_symbol_to_dest(ISelContext* isel, Instr* ins, Instr* next,
+                                  const char* sym, int base_off, int size);
+void c51_long_emit_binop(ISelContext* isel, Instr* ins, Instr* next, int op);
+void c51_long_emit_not(ISelContext* isel, Instr* ins, Instr* next);
+void c51_long_emit_neg(ISelContext* isel, Instr* ins, Instr* next);
+void c51_long_emit_shift(ISelContext* isel, Instr* ins, Instr* next, bool is_shr);
+void c51_long_emit_mul(ISelContext* isel, Instr* ins, Instr* next);
+void c51_long_emit_divmod(ISelContext* isel, Instr* ins, Instr* next, bool want_mod, bool is_unsigned);
+void c51_long_emit_cmp(ISelContext* isel, Instr* ins, Instr* next,
+                       ValueName lhs, ValueName rhs, int kind, bool is_unsigned);
+
+enum {
+    C51_LONG_OP_ADD = 0,
+    C51_LONG_OP_SUB,
+    C51_LONG_OP_AND,
+    C51_LONG_OP_OR,
+    C51_LONG_OP_XOR,
+};
+
+enum {
+    C51_LONG_CMP_EQ = 0,
+    C51_LONG_CMP_NE,
+    C51_LONG_CMP_LT,
+    C51_LONG_CMP_GT,
+    C51_LONG_CMP_LE,
+    C51_LONG_CMP_GE,
+};
 
 ValueName get_src1_value(Instr* ins);
 ValueName get_src2_value(Instr* ins);

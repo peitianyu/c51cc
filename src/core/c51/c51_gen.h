@@ -41,6 +41,7 @@ typedef struct C51GenContext {
      * 供临时寄存器分配 (alloc_temp_reg) 避开持久分配的活跃值 */
     int *linscan_iv_start, *linscan_iv_end, *linscan_iv_reg, *linscan_iv_size;
     int linscan_iv_count, linscan_iv_cap;
+    int needs_icall_tramp;  /* 使用过间接调用: 末尾生成 _icall_tramp */
 } C51GenContext;
 
 /* 主入口 */

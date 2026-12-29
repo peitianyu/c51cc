@@ -1007,6 +1007,12 @@ void isel_function(C51GenContext* ctx, Func* func) {
             snprintf(bank_imm, sizeof(bank_imm), "#%d", (func->bank_id & 0x3) << 3);
             isel_emit(&isel, "MOV", "PSW", bank_imm, NULL);
         }
+        /* 保存当前寄存器组的 R0-R7, 防止 ISR 破坏主程序活跃寄存器 */
+        for (int r = 0; r < 8; r++) {
+            char rbuf[8];
+            snprintf(rbuf, sizeof(rbuf), "%d", r);
+            isel_emit(&isel, "PUSH", rbuf, NULL, NULL);
+        }
     }
 
     refine_param_pointer_spaces(ctx, func);
@@ -1017,6 +1023,32 @@ void isel_function(C51GenContext* ctx, Func* func) {
     LinearScanContext* lsc = linscan_create();
     linscan_compute_intervals(lsc, func, ctx);
     linscan_allocate(lsc, ctx);
+
+    /* 递归函数重入支持: 记录本函数分配的局部符号区间, 检测直接自递归 */
+    isel.rec_sym_start = 0;
+    isel.rec_sym_end = (int)ctx->obj->symbols->len;
+    isel.rec_depth_sym = NULL;
+    {
+        bool self_rec = false;
+        for (Iter bit = list_iter(func->blocks); !iter_end(bit) && !self_rec;) {
+            Block* blk = iter_next(&bit);
+            if (!blk || !blk->instrs) continue;
+            for (Iter iit = list_iter(blk->instrs); !iter_end(iit);) {
+                Instr* ii = iter_next(&iit);
+                if (ii && ii->op == IROP_CALL && ii->labels && ii->labels->len > 0) {
+                    const char* callee = (const char*)list_get(ii->labels, 0);
+                    bool ind = ii->labels->len > 1 &&
+                               strcmp((const char*)list_get(ii->labels, 1), "indirect") == 0;
+                    if (!ind && callee && func->name && strcmp(callee, func->name) == 0) {
+                        self_rec = true; break;
+                    }
+                }
+            }
+        }
+        if (self_rec) isel.rec_depth_sym = isel_alloc_phi_temp_symbol(&isel, 1);
+    }
+    /* 过滤掉函数符号之前的所有符号: rec_sym_start 定位到函数符号之后 */
+    isel.rec_sym_start = 0;
 
     for (Iter it = list_iter(func->blocks); !iter_end(it);) {
         Block* block = iter_next(&it);

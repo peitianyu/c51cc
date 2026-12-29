@@ -400,3 +400,44 @@ sim251 正确性修复与覆盖:
   DJNZ dir8 循环 / XCHD A,@Ri / XCH A,dir / JBC bit 分支 / CPL bit+MOV C /
   MOVC A,@A+PC / MOVX @Ri / 寄存器组切换; 结果 103 PASS / 0 FAIL (原 83/8)
 - 回归: c251cc test/suite 126/0; test/execute 106 PASS / 1 FAIL (仅既有 0041-queen)
+
+
+version: 0.2.6 (8051 后端缺口补全: long 32 位全链路/SFR-SBIT/间接调用/递归/ISR + IRAM 布局, 2026-12-29)
+说明: 补齐 8051 (c51cc) 后端长期缺口；C251 与 sim251 基线保持不变。
+
+8051 (c51cc) 能力补全:
+- 32 位 long 全链路支持:
+  - 4 字节常量/全局与局部 load/store、算术 ADD/SUB/NEG/NOT、AND/OR/XOR、
+    32 位比较 (EQ/NE/LT/GT/LE/GE 有符号/无符号)、有符号/无符号移位 (含变量移位)、
+    乘法/除法/取模 (新增 ?C?LMUL 运行时 helper, 修复 ?C?ULDIV/?C?SLDIV 参数/结果映射,
+    div/mod 无符号性按操作数类型判定)、TRUNC/ZEXT/SEXT 转换、long 形参/返回值 ABI、
+    long 数组与指针动态索引 (含 4 字节元素 stride)、select/phi/调用返回/溢出槽读写;
+  - long 目标溢出、XDATA 存储与寄存器重叠安全暂存 (固定 __c51_lscr 暂存区)。
+- SFR/SBIT 解析表示适配: 新增 sbit 符号地址 = SFR 地址 + 位号 + BIT 标志,
+  is_sbit_type 按 bit_offset/bit_size 区分 sfr/sbit/普通 bit (修复 SFR/bit 用例)。
+- 函数指针/间接调用: 共享 _icall_tramp 跳板 (LCALL 压返回地址 + JMP @A+DPTR),
+  函数指针在参数搬移前装入 DPTR; 递归调用改走符号重定位。
+- 直接自递归重入: 在 XRAM 栈保存/恢复 __arg_/__spill_/__param_ 局部对象。
+- SSA: jump threading 目标块仍有其他前驱时克隆 phi arm (修复 60_bubble_sort=7)。
+- 窥孔安全修复: ADD A,#0 仅允许末尾删除 (保护 ADDC carry 链);
+  peephole_forward_copy_to_dest 遇中间指令引用目标寄存器/PUSH/POP 禁止前移;
+  drop_dead_mov_before_bit_branch 增加活性保护; RET 活跃寄存器扩展到 R4-R7。
+- IRAM 布局统一: 0x00-0x2F 固定保留给寄存器组/栈/运行时 helper scratch
+  (0x20-0x27 DIV/MUL, 0x28-0x2F LMUL), DATA 从 0x30 开始、IDATA 紧随其后;
+  全局对象/局部数组/spill/param/phi 临时超过 80B 容量自动降级到 XDATA,
+  修复 DATA/IDATA 重叠与落入 SFR 区问题。
+- C51 ISR: parser 解析 interrupt N using M 的 bank_id; ISR prologue/epilogue
+  保存/恢复 R0-R7 (按当前/using 寄存器组), 正确切换 PSW 寄存器组并 RETI;
+  中断向量表 0x0003+N*8 与 ?C_STARTUP 复位向量保持。
+- sim8051 测试模型新增最小 Timer0/Timer1 + IE/TCON 中断模型 (mode2 自动重装,
+  1T/12T, 向量 0x0B/0x1B, RETI 退出 ISR, ISR 内冻结计时保证确定性)。
+
+8051 (c51cc) 正确性 (源码 EXPECT + sim8051):
+- suite 126/126 全部通过 (上轮 88/126 -> 126/126; 覆盖 long 103-115/122/125/126、
+  SFR/SBIT、间接调用/函数指针表、递归、数组/指针/溢出、83 lvalue 地址保护、
+  6 个 Timer ISR 用例)
+- 103 个 Keil 对拍用例尺寸: cc 10180B / Keil 13072B = 77.9%
+
+C251 (c251cc) / sim251 回归:
+- test/suite 126/0; test/execute 106 PASS / 1 FAIL (仅既有 0041-queen SIM rc=2)
+- sim251 functional 103 PASS / 0 FAIL

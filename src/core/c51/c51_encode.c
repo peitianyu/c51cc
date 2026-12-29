@@ -606,7 +606,10 @@ static int eval_expr_internal(EncodeState *state, const char *text, ExprValue *o
 		free(expr);
 		return 1;
 	}
-	if (lookup_local_label(state, expr, &local_value)) {
+	/* 函数入口标签 (_func) 必须走符号重定位, 不能按函数内偏移解析:
+	 * 每个函数是独立 CODE 段, 链接时基址会移位; 递归 LCALL _self 若解析为
+	 * 段内偏移 0 会跳到地址 0 (23/62 递归挂起根因)。 */
+	if (expr[0] != '_' && lookup_local_label(state, expr, &local_value)) {
 		out->value = local_value;
 		free(expr);
 		return 1;
