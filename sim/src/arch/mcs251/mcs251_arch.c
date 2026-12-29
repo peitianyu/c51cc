@@ -3,15 +3,14 @@
  *
  * 把现有 sim251 实现包装成统一仿真内核的 SimArchOps：
  *   - 状态 = MCS251 (即 struct SimCpu)
- *   - 执行 = mcs251_execute_one + mcs251_soc_cycle
+ *   - 执行 = mcs251_execute_one (外设 tick 由机器设备表驱动)
  *   - 内存/加载/dump/返回值/终止判定 经 ops 暴露给 sim/core
- * 具体指令语义仍在 mem.c/alu.c/cpu.c/decode_impl.inc/soc.c 中，保持逐字节一致。
+ * 具体指令语义仍在 mem.c/alu.c/cpu.c/decode_impl.inc/stc32g_soc.c 中，保持逐字节一致。
  */
 #include "mcs251.h"
+#include "stc32g_soc.h"
 #include "sim.h"
 #include <string.h>
-
-void mcs251_soc_cycle(MCS251 *c);
 
 /* ------------------------------------------------------------------ */
 /* dump_state — byte-compatible with QEMU target/mcs251/cpu.c          */
@@ -81,10 +80,10 @@ static void write_dumpram(MCS251 *cpu, const char *dumpram)
     for (int i = 0; i < MCS251_SFR_SIZE; i++) {
         uint8_t v = cpu->sfr[i];
         switch (0x80 + i) {
-        case 0x99: v = cpu->uart_rx_sbuf[0]; break;
-        case 0x9B: v = cpu->uart_rx_sbuf[1]; break;
-        case 0xAD: v = cpu->uart_rx_sbuf[2]; break;
-        case 0xFE: v = cpu->uart_rx_sbuf[3]; break;
+        case 0x99: v = cpu->soc->uart.rx_sbuf[0]; break;
+        case 0x9B: v = cpu->soc->uart.rx_sbuf[1]; break;
+        case 0xAD: v = cpu->soc->uart.rx_sbuf[2]; break;
+        case 0xFE: v = cpu->soc->uart.rx_sbuf[3]; break;
         default: break;
         }
         fprintf(df, "%02X=%02X\n", 0x80 + i, v);
@@ -244,7 +243,7 @@ static void arch_tick(SimCpu *cpu, Sim *sim, uint32_t cycles)
     MCS251 *c = (MCS251 *)cpu;
     (void)sim;
     c->cycles = cycles;
-    mcs251_soc_cycle(c);
+    /* SoC 外设 tick 由机器设备 stc32g_soc 的 tick 回调驱动 (sim/core 分派) */
 }
 
 static int arch_poll_interrupt(SimCpu *cpu, Sim *sim)

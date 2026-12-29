@@ -12,9 +12,11 @@
 - **Phase 2 已完成**：`arch/8051` + `soc/plain8051`（C 实现）；与旧
   `scripts/sim8051.py` 差分测试：suite 133/133、execute 104/104（排除 c51
   已知不适用 `0106-bnot` 与慢基线 `0041/0042`）返回值/超时/全状态逐项一致。
-- **Phase 4（8051 部分）已完成**：`libc51sim.so` + `scripts/sim8051_native.py`
+- **Phase 4 已完成**：`libc51sim.so` + `scripts/sim8051_native.py`
   ctypes 兼容层；`scripts/sim8051.py` 保持原 API，自动优先原生后端
   （`SIM8051_BACKEND=python` 可回退）；2M 步耗时 0.039s vs 7.35s（~188x）。
+  `CPU8051` 兼容层补齐位/栈/取指/标志辅助方法；统一 CLI 增加 `--serial`
+  通用设备重定向（`sim_set_serial`）与 ELF 固件自动识别（`sim_load_elf`）。
 - **Phase 5（首版）已完成**：`sim/target/target.py` TargetModel（8051/mcs251/
   riscv32/riscv64）+ `sim/ir/irsim.py`（由 simssa 演进，支持 `--target`、
   `@xdata/@code`、`@mem=N` 内存宽度、SFR/sbit、端序/指针宽度参数化）；
@@ -26,19 +28,24 @@
     8051 240 用例 **0 差异**（oracle 曾暴露 c51 指针参数/结构体指针两处 bug，
     已修复：`c51_isel_mem.c` 仅对 load_size>=3 做 scratch 目标迁移；
     `c51_optimize.c` 识别 `PUSH/POP 0..7` 为 R0..R7 别名，避免误删 `MOV R0,A`）。
-- **Phase 3（进行中）**：`sim/src/devices/` 设备框架落地——core 机器设备表
+- **Phase 3（已完成）**：`sim/src/devices/` 设备框架落地——core 机器设备表
   (`sim_machine_add_device`/`find_device`/reset/tick 分派) +
   `devices/timer8051.c`（8051 T0/T1，接入 `plain8051`/`arch/8051`）+
-  `devices/stc32g_timer.c`（STC32G T0-T4，状态从 MCS251 移入设备，接入
-  `stc32g` 机器）；8051 差分 133/133、execute 104/104 与 251 回归全部保持不变。
-  其余 STC32G 外设仍在 `soc/stc32g/soc.c`，后续继续拆为通用设备。
-- **Phase 6（最小验证）**：新增 `sim/arch/riscv`（RV32I 基础整数指令：LUI/AUIPC/
-  JAL/JALR/BRANCH/LOAD/STORE/OP-IMM/OP/FENCE/ECALL/EBREAK；小端取指/访存、32 位
-  通用寄存器、无标志分支）+ `sim/soc/riscv_virt`（RAM @ 0x10000000，64KB，经
-  `SimBus` Region 注册）；`tests/test_riscv.py` 5 项接口验证全部通过
-  （ALU/循环/内存/函数调用/有符号无符号分支）。未实现 C 扩展/CSR/trap/MMU/ELF。
-- 后续：STC32G 外设拆分为 `sim/devices/`、完整 C API/CLI 兼容层（Phase 4 剩余）、
-  RISC-V 扩展（C 扩展/CSR/trap/MMU/ELF/设备）。
+  STC32G 外设全部拆为独立设备并接入 `stc32g` 机器：
+  `stc32g_timer`（T0-T4）、`stc32g_uart`（UART1-4）、`stc32g_wdt`、
+  `stc32g_adc`、`stc32g_spi`、`stc32g_i2c`、`stc32g_rtc`、
+  `stc32g_pwm`（PWMA/PWMB）、`stc32g_dma`、`stc32g_cmp`、`stc32g_iap`、
+  `stc32g_exti`（INT0/2/3 脉冲 + LVD）；各设备自带 reset/tick，按原
+  `mcs251_soc_cycle` 顺序注册到机器，行为与回归逐项一致（251 functional
+  103 PASS、suite 133 OK、execute 106 PASS；8051 差分 133/133、104/104）。
+  `devices/stc32g_soc.c` 仅保留机器胶水（设备绑定、XFR 写副作用、中断控制器）。
+- **Phase 6 已完成（最小验证 + 扩展）**：`sim/arch/riscv` 支持 RV32I 基础整数
+  指令、RV32C 压缩指令常用子集、Zicsr/CSR、M/S/U 特权级、trap/mret、
+  ECALL/EBREAK、Sv32 两级页表翻译；`sim/soc/riscv_virt` 挂接 RAM
+  @ 0x10000000、CLINT @ 0x02000000、UART16550 @ 0x20000000（经 `SimBus`
+  Region 注册）；core 新增 ELF32/ELF64 加载（`sim_load_elf`，`sim_load_firmware`
+  自动识别）；`tests/test_riscv.py` 14 项验证全部通过（含 CSR/trap/RVC/UART
+  loopback/CLINT 定时器中断/Sv32 MMU/ELF32/ELF64）。
 
 ## 构建
 
@@ -58,7 +65,8 @@ make test-riscv # RV32I 最小后端接口验证
 include/sim.h          公共 C API + SimArchOps/SimBus/SimDevice/SimMachineDesc
 src/core/              公共内核（sim/bus/device/load/trace）
 src/arch/mcs251/       MCS-251 Source Mode 后端（自包含）
-src/soc/stc32g/        STC32G 机器（当前与 mcs251 状态共置）
+src/devices/           通用设备（timer8051 + STC32G 外设 + CLINT/UART16550）
+src/soc/stc32g/        STC32G 机器描述（实例化/注册设备）
 src/cli/main.c         统一 CLI（当前默认 mcs251/stc32g，保留 sim251 选项）
 ```
 

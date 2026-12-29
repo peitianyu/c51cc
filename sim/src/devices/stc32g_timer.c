@@ -179,6 +179,13 @@ static int dev_reset(SimDevice *dev, Sim *sim)
     return 0;
 }
 
+static void dev_tick(SimDevice *dev, Sim *sim, uint32_t cycles)
+{
+    (void)sim;
+    (void)cycles;
+    sim_stc32g_timer_tick((SimTimer32G *)dev->state);
+}
+
 void sim_stc32g_timer_init(SimTimer32G *t, uint8_t *sfr, uint8_t *xfr,
                            int *irq_requested, const int *in_isr)
 {
@@ -190,4 +197,5 @@ void sim_stc32g_timer_init(SimTimer32G *t, uint8_t *sfr, uint8_t *xfr,
     t->dev.name = "stc32g_timer";
     t->dev.state = t;
     t->dev.reset = dev_reset;
+    t->dev.tick = dev_tick;
 }

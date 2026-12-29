@@ -8,6 +8,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "mcs251.h"
+#include "stc32g_soc.h"
 
 static inline int reg_bank_base(MCS251 *c)
 {
@@ -436,7 +437,7 @@ uint8_t mcs251_ld_direct8(MCS251 *c, uint8_t dir8)
        必须先返回当前值再清零 — 若先清后返回, 读到的 SPIF 恒 0,
        导致 Keil REF 的 SPI 等待循环 (0x13DE 等 SPIF) 死循环
        (REF 20.1 输出 270B 后卡死)。 */
-    if (dir8 == 0xCD && c->spi_cy < 0) {
+    if (dir8 == 0xCD && !sim_stc32g_spi_busy(&c->soc->spi)) {
         uint8_t v = c->sfr[0xCD - 0x80];
         c->sfr[0xCD - 0x80] &= ~0xC0;
         return v;
@@ -446,10 +447,10 @@ uint8_t mcs251_ld_direct8(MCS251 *c, uint8_t dir8)
     }
     /* ★ SBUF 读 = RX 接收缓冲 (真实 8051 读写分离; 写 0x99 是 TX 发送
        缓冲, 若读同一数组会得到 TX 字符 — 09 双串口 RX 收到 'S' 根因) */
-    if (dir8 == 0x99) return c->uart_rx_sbuf[0];
-    if (dir8 == 0x9B) return c->uart_rx_sbuf[1];
-    if (dir8 == 0xAD) return c->uart_rx_sbuf[2];
-    if (dir8 == 0xFE) return c->uart_rx_sbuf[3];
+    if (dir8 == 0x99) return c->soc->uart.rx_sbuf[0];
+    if (dir8 == 0x9B) return c->soc->uart.rx_sbuf[1];
+    if (dir8 == 0xAD) return c->soc->uart.rx_sbuf[2];
+    if (dir8 == 0xFE) return c->soc->uart.rx_sbuf[3];
     return *sfr_byte_ref(c, dir8);
 }
 
@@ -547,9 +548,9 @@ void mcs251_st_direct8(MCS251 *c, uint8_t dir8, uint8_t v)
         break;
     case 0xC1:  /* WDT_CONTR: 写入立即重载/清零 */
         if (v & 0x10)   /* CLR_WDT */
-            c->wdt_cnt = 0;
+            sim_stc32g_wdt_clear(&c->soc->wdt);
         else if (v & 0x20)  /* EN_WDT */
-            c->wdt_cnt = 0;
+            sim_stc32g_wdt_clear(&c->soc->wdt);
         break;
     case 0xBC:  /* ADC_CONTR: ADC_START 启动转换 */
         if (v & 0x40)
@@ -609,20 +610,16 @@ void mcs251_st_dptr(MCS251 *c, uint16_t v)
 void mcs251_reset(MCS251 *c)
 {
     Sim *sim = c->sim;
+    struct Stc32gSoc *soc = c->soc;
     memset(c, 0, sizeof(*c));
     c->sim = sim;
+    c->soc = soc;
     c->pc = 0;
     c->cur_func = -1;   /* 尚未进入任何符号函数 */
     c->last_func_idx = -1;  /* func_of_pc 缓存冷启动 */
     /* Stack pointer initial value: 0x0007 per MCS-51 convention. */
     c->rf[RF_SPX + 0] = 0x07;   /* SP  = 0x07 */
     c->rf[RF_SPX + 1] = 0x00;   /* SPH = 0x00 */
-    /* 外设空闲 */
-    c->adc_conv_cy = -1;
-    c->spi_cy = -1;
-    c->dma_m2m_left = -1;
-    c->i2c_cy = -1;
-    c->lvd_cy = -1;
     /* INT0 pulse scheduled ~1000 machine cycles after boot (1ms @1MHz). */
     c->int0_cycles = 1000;
     /* STC32G 复位默认: P0-P7 高电平 (端口上拉). 部分 demo 依赖端口
@@ -632,6 +629,7 @@ void mcs251_reset(MCS251 *c)
         mcs251_st_direct8(c, port, 0xFF);
     }
     /* XFR 复位值: RTC 使能后从 0 起; 其余外设寄存器 0。 */
+    if (c->soc) stc32g_soc_reset(c->soc);
     mcs251_bind_devices(c);
 }
 
@@ -643,6 +641,7 @@ void mcs251_reset_keep_io(MCS251 *c)
     memcpy(code, c->code, sizeof code);
     memset(c, 0, sizeof(*c));
     c->sim = saved.sim;
+    c->soc = saved.soc;
     c->pc = 0;
     c->cur_func = -1;
     c->last_func_idx = -1;
@@ -656,13 +655,6 @@ void mcs251_reset_keep_io(MCS251 *c)
     memset(c->ret_pushed, 0, sizeof c->ret_pushed);
     c->rf[RF_SPX + 0] = 0x07;
     c->rf[RF_SPX + 1] = 0x00;
-    c->adc_conv_cy = -1;
-    c->spi_cy = -1;
-    c->dma_m2m_left = -1;
-    c->i2c_cy = -1;
-    c->lvd_cy = -1;
-    c->wdt_cnt = 0;
-    c->rtc_ssec = 0;
     c->cycles = saved.cycles;   /* WDT 复位不重置总周期计数 */
     c->hit_cycle_limit = saved.hit_cycle_limit;
     c->escaped = saved.escaped;
@@ -672,6 +664,6 @@ void mcs251_reset_keep_io(MCS251 *c)
         uint8_t port = (uint8_t[]){0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xC8, 0xE8, 0xF8}[i];
         mcs251_st_direct8(c, port, 0xFF);
     }
+    if (c->soc) stc32g_soc_reset(c->soc);
     mcs251_bind_devices(c);
-    mcs251_timers_reset(c);
 }

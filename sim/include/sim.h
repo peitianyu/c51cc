@@ -97,6 +97,7 @@ struct SimDevice {
     void (*tick)(SimDevice *dev, Sim *sim, uint32_t cycles);
     uint64_t (*read)(SimDevice *dev, Sim *sim, uint64_t addr, int width);
     void     (*write)(SimDevice *dev, Sim *sim, uint64_t addr, uint64_t val, int width);
+    void     (*set_serial)(SimDevice *dev, FILE *out);  /* 可选: 串口输出重定向 */
 };
 
 /* 机器设备注册/查找 (由 machine build 调用) */
@@ -105,6 +106,7 @@ SimDevice *sim_machine_find_device(SimMachine *m, const char *name);
 SimDevice *sim_find_device(Sim *s, const char *name);
 int        sim_machine_reset_devices(SimMachine *m);
 void       sim_machine_tick_devices(SimMachine *m, uint32_t cycles);
+int        sim_set_serial(Sim *s, FILE *out);   /* 通知设备串口输出文件 */
 
 /* ---------------------------------------------------------------- */
 /* 架构后端契约（类比编译器后端的 gen/link/write 函数集合）          */
@@ -201,9 +203,10 @@ Sim *sim_new(const char *arch_name, const char *machine_name);
 void sim_free(Sim *s);
 void sim_reset(Sim *s);
 
-/* 固件加载：HEX / 裸 bin / 自动识别（按首字节 ':'） */
+/* 固件加载：HEX / 裸 bin / ELF / 自动识别（按文件头） */
 int sim_load_hex(Sim *s, const char *path);
 int sim_load_bin(Sim *s, const char *path, uint32_t addr);
+int sim_load_elf(Sim *s, const char *path);
 int sim_load_firmware(Sim *s, const char *path);
 
 /* 执行 */

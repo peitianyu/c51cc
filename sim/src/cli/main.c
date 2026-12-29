@@ -7,6 +7,7 @@
  */
 #include "sim.h"
 #include "mcs251.h"
+#include "stc32g_soc.h"
 
 static char *sim_xstrdup(const char *s)
 {
@@ -88,9 +89,9 @@ static int run_batch(Sim *sim, const char *listpath)
         /* 每 run 独立 CPU 状态 (reset 已设 int0_cycles=1000/lvd=-1) */
         sim_reset(sim);
         if (int0) cpu->int0_cycles = int0;
-        if (int2) cpu->int2_cycles = int2;
-        if (int3) cpu->int3_cycles = int3;
-        if (lvd >= 0) cpu->lvd_cy = lvd;
+        if (int2) cpu->soc->exti.int2_cycles = int2;
+        if (int3) cpu->soc->exti.int3_cycles = int3;
+        if (lvd >= 0) cpu->soc->lvd.lvd_cy = lvd;
         if (g_rx_buf) { free(g_rx_buf); g_rx_buf = NULL; g_rx_n = g_rx_i = 0; }
         if (input) {
             FILE *if_ = fopen(input, "rb");
@@ -213,9 +214,15 @@ int main(int argc, char **argv)
                 return 2;
             }
         }
+        FILE *serf = NULL;
+        if (serial) {
+            serf = fopen(serial, "wb");
+            if (serf) sim_set_serial(sim, serf);
+        }
         sim_run_ex(sim, max_cycles, max_steps, dump_every, lf);
         sim_dump_state(sim, lf, 0);
         sim_dump_ram(sim, dumpram);
+        if (serf) fclose(serf);
         if (lf != stdout) fclose(lf);
         SimStopReason st = sim_stop_reason(sim);
         int rc = (st == SIM_STOP_CYCLE_LIMIT || st == SIM_STOP_STEP_LIMIT) ? 2 : 0;
@@ -240,9 +247,9 @@ int main(int argc, char **argv)
     cpu->code_lo = MCS251_CODE_SIZE;   /* 装载时记录实际代码范围 */
     /* 外部中断/LVD 激励覆盖 reset 默认 (默认 0 = 不覆盖) */
     if (g_int0_cy) cpu->int0_cycles = g_int0_cy;
-    if (g_int2_cy) cpu->int2_cycles = g_int2_cy;
-    if (g_int3_cy) cpu->int3_cycles = g_int3_cy;
-    if (g_lvd_cy >= 0) cpu->lvd_cy = g_lvd_cy;
+    if (g_int2_cy) cpu->soc->exti.int2_cycles = g_int2_cy;
+    if (g_int3_cy) cpu->soc->exti.int3_cycles = g_int3_cy;
+    if (g_lvd_cy >= 0) cpu->soc->lvd.lvd_cy = g_lvd_cy;
     if (bios) {
         if (sim_load_firmware(sim, bios) != 0) {
             fprintf(stderr, "mcs251: cannot load firmware %s\n", bios);

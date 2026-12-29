@@ -91,6 +91,7 @@ enum {
 /* CPU state                                                        */
 /* ---------------------------------------------------------------- */
 struct SimTimer32G;
+struct Stc32gSoc;
 
 /* MCS-251 架构状态即公共内核的不透明 SimCpu；字段仅本架构后端可见。 */
 struct SimCpu {
@@ -122,47 +123,14 @@ struct SimCpu {
     Sim *sim;
     struct SimTimer32G *timer;
 
-    /* STC32G SoC 内部状态 (寄存器即状态, 这里只放周期驱动私有量)。 */
-    uint32_t wdt_cnt;          /* WDT 倒计时 (WDT_CONTR.EN_WDT 使能时) */
-    int      adc_conv_cy;      /* ADC 转换剩余周期; <0 = 空闲 */
-    int      spi_cy;           /* SPI 传输剩余周期; <0 = 空闲 */
-    uint8_t  i2c_pend;         /* I2C 中断挂起 */
-    uint8_t  pwm_pend;         /* bit0=PWMA bit1=PWMB 更新中断挂起 */
-    uint16_t pwm_cnt[2];       /* PWMA/PWMB 计数器 (CNTR) */
-    uint16_t pwm_pre[2];       /* PWMA/PWMB 预分频子计数 */
-    int      dma_m2m_left;     /* DMA M2M 剩余字节; <0 = 空闲 */
-    uint16_t dma_m2m_src, dma_m2m_dst, dma_m2m_amt;
-    uint32_t rtc_ssec;         /* RTC 1/128 秒计数器 (SSEC) */
-    /* 外部 INT2/INT3 脉冲 (--input 激励 / 演示), 计数后触发 */
-    int      int2_cycles, int3_cycles;
-    /* CMP 比较器 (CMPCR1 0xE6): 使能后模拟输入每 CMP_TOGGLE 周期翻转 */
-    uint32_t cmp_sub;         /* 翻转子计数 */
-    uint8_t  cmp_out;         /* 当前比较结果 (CMPRES 镜像) */
-    /* I2C 硬件 (ENI2C 时写 I2CTXD 触发主模式发送) */
-    int      i2c_cy;          /* 传输剩余周期; <0 = 空闲 */
-    uint8_t  i2c_busy;        /* 传输进行中 */
-    /* LVD 低压检测 (--lvd 注入 / 周期触发) */
-    int      lvd_cy;          /* 距下次低压事件周期; <0 = 无 */
-    /* UART RX (--input 注入): 队列 1 字节 */
-    uint8_t  uart_rx[4];       /* [0]=UART1 [1]=UART2 [2]=UART3 [3]=UART4 */
-    uint8_t  uart_rx_pend[4];
-    /* ★ SBUF RX 缓冲 (读 0x99/0x9B/0xAD/0xFE): 真实 8051/STC32G 的 SBUF
-       读=接收缓冲 (独立于写=发送缓冲)。原实现 RX 注入直接写 sfr[0x99]
-       与 TX 共享 → ISR 读 SBUF 得到 TX 字符 (09 双串口 RX1_Buffer[0]
-       ='S' 根因)。 */
-    uint8_t  uart_rx_sbuf[4];
+    /* STC32G 外设状态在机器设备 Stc32gSoc 中 (sim/src/devices/stc32g_soc.c) */
+    struct Stc32gSoc *soc;
+
     /* 中断处理中标志: 8051 中断响应时硬件自动清 EA (屏蔽所有中断),
        RETI 才恢复 — 同一/低优先级中断在 ISR 中绝不重入。sim 缺此机制
        → ISR 未执行完 (未清 RI/TI) 时新中断重入, 同一 RI 处理 2 次
        (09 双串口 RX1_Buffer 多 1 字节根因)。 */
     int      in_isr;
-    /* UART TX: TI 延迟置位 (模拟串行发送耗时: 真实硬件在波特率周期后置
-     * TI; sim 若立即置 TI 会在阻塞式发送 (while(!TI)/while(B_TX1)) 进入
-     * 等待循环前触发中断 → RETI 后重设忙标志 → 死等, 见 03-外中断)。 */
-    uint16_t uart_ti_delay[4]; /* TI 置位延迟剩余周期; 0 = 空闲 */
-    uint8_t  uart_ti_con[4];   /* 对应 CON sfr 地址 (0x98/0x9A/0xAC/0xFD) */
-    uint8_t  uart_ti_bit[4];   /* TI bit 位置 (UART1-4 均为 bit1) */
-    uint8_t  uart_ti_irq[4];   /* 发送时 irq_en (ES/ES2/ES3/ES4) */
     /* 端口锁存输出缓冲 (P0-P7 = SFR 0x80/0x90/0xA0/0xB0/0xC0/0xC8/0xE8/0xF8)
      * — 直接读 sfr[] 即可, 无独立缓冲。 */
 
@@ -278,14 +246,13 @@ void mcs251_subw_flags(MCS251 *c, uint32_t res, uint32_t a, uint32_t b,
 void mcs251_logicw_flags(MCS251 *c, uint32_t res, uint32_t size);
 void mcs251_set_parity(MCS251 *c, uint32_t v);
 
-/* soc.c — SoC peripherals */
+/* stc32g_soc.c — STC32G 机器胶水 (设备动作入口 / XFR 副作用 / 中断控制器) */
 void mcs251_arm_timers(MCS251 *c);
 void mcs251_timer_tick(MCS251 *c, int which);
 void mcs251_uart_send(MCS251 *c);
 void mcs251_uart2_send(MCS251 *c);
 void mcs251_uart3_send(MCS251 *c);
 void mcs251_uart4_send(MCS251 *c);
-void mcs251_soc_cycle(MCS251 *c);
 int  mcs251_poll_interrupt(MCS251 *c);  /* returns 1 if taken */
 int  mcs251_irq_pending(MCS251 *c);     /* 有挂起且使能的中断 (RETI 后重入检查) */
 /* STC32G XFR 访问 (经 @DRk/MOVX 远指针路径, 带外设副作用) */

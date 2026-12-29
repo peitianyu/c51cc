@@ -113,18 +113,113 @@ int sim_load_bin(Sim *s, const char *path, uint32_t addr)
     return 0;
 }
 
+static uint16_t rd16le(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t rd32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t rd64le(const uint8_t *p)
+{
+    return (uint64_t)rd32le(p) | ((uint64_t)rd32le(p + 4) << 32);
+}
+
+/* ELF32/ELF64 (little-endian) 加载：仅处理 PT_LOAD 段，经架构 map_load_addr
+ * 写入各段并设置 PC=e_entry。 */
+int sim_load_elf(Sim *s, const char *path)
+{
+    if (!s || !path) return -1;
+    const SimArchOps *ops = sim_ops(s);
+    if (!ops || !ops->write_mem || !ops->map_load_addr) return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long sz = ftell(f);
+    if (sz < 52) { fclose(f); return -1; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return -1; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return -1; }
+    fclose(f);
+
+    if (buf[0] != 0x7F || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'F') {
+        free(buf);
+        return -1;
+    }
+    int cls = buf[4];       /* 1=ELF32, 2=ELF64 */
+    int data = buf[5];      /* 1=LE */
+    if (data != 1 || (cls != 1 && cls != 2)) { free(buf); return -1; }
+
+    uint64_t entry, phoff;
+    uint16_t phentsize, phnum;
+    if (cls == 1) {
+        entry = rd32le(buf + 24);
+        phoff = rd32le(buf + 28);
+        phentsize = rd16le(buf + 42);
+        phnum = rd16le(buf + 44);
+    } else {
+        entry = rd64le(buf + 24);
+        phoff = rd64le(buf + 32);
+        phentsize = rd16le(buf + 54);
+        phnum = rd16le(buf + 56);
+    }
+    if (phentsize == 0) { free(buf); return -1; }
+
+    int loaded = 0;
+    for (uint16_t i = 0; i < phnum; i++) {
+        uint64_t off = phoff + (uint64_t)i * phentsize;
+        if (off + phentsize > (uint64_t)sz) break;
+        const uint8_t *ph = buf + off;
+        uint32_t p_type = rd32le(ph);
+        if (p_type != 1) continue;   /* PT_LOAD */
+        uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz;
+        if (cls == 1) {
+            p_offset = rd32le(ph + 4);
+            p_vaddr = rd32le(ph + 8);
+            p_paddr = rd32le(ph + 12);
+            p_filesz = rd32le(ph + 16);
+            p_memsz = rd32le(ph + 20);
+        } else {
+            p_offset = rd64le(ph + 8);
+            p_vaddr = rd64le(ph + 16);
+            p_paddr = rd64le(ph + 24);
+            p_filesz = rd64le(ph + 32);
+            p_memsz = rd64le(ph + 40);
+        }
+        if (p_offset + p_filesz > (uint64_t)sz) continue;
+        uint64_t base = p_paddr ? p_paddr : p_vaddr;
+        for (uint64_t k = 0; k < p_memsz; k++) {
+            uint8_t v = (k < p_filesz) ? buf[p_offset + k] : 0;
+            SimSpace sp = SIM_SPACE_CODE;
+            uint32_t dst = 0;
+            if (ops->map_load_addr(s->cpu, (uint32_t)(base + k), 1, &sp, &dst))
+                ops->write_mem(s->cpu, sp, dst, &v, 1);
+        }
+        loaded++;
+    }
+    free(buf);
+    if (!loaded) return -1;
+    if (entry != 0) sim_set_pc(s, entry);
+    return 0;
+}
+
 int sim_load_firmware(Sim *s, const char *path)
 {
     if (!s || !path) return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    int first = fgetc(f);
-    if (first == ':') {
-        ungetc(first, f);
-        int rc = load_hex_stream(s, f);
-        fclose(f);
-        return rc;
-    }
+    uint8_t magic[4] = {0};
+    size_t n = fread(magic, 1, sizeof magic, f);
     fclose(f);
+    if (n >= 4 && magic[0] == 0x7F && magic[1] == 'E'
+        && magic[2] == 'L' && magic[3] == 'F')
+        return sim_load_elf(s, path);
+    if (n >= 1 && magic[0] == ':')
+        return sim_load_hex(s, path);
     return sim_load_bin(s, path, 0);
 }

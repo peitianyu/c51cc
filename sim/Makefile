@@ -50,10 +50,23 @@ ARCH_SRCS := \
 
 DEVICE_SRCS := \
 	src/devices/timer8051.c \
-	src/devices/stc32g_timer.c
+	src/devices/stc32g_timer.c \
+	src/devices/stc32g_uart.c \
+	src/devices/stc32g_wdt.c \
+	src/devices/stc32g_adc.c \
+	src/devices/stc32g_spi.c \
+	src/devices/stc32g_i2c.c \
+	src/devices/stc32g_rtc.c \
+	src/devices/stc32g_pwm.c \
+	src/devices/stc32g_dma.c \
+	src/devices/stc32g_cmp.c \
+	src/devices/stc32g_iap.c \
+	src/devices/stc32g_exti.c \
+	src/devices/stc32g_soc.c \
+	src/devices/clint.c \
+	src/devices/uart16550.c
 
 SOC_SRCS := \
-	src/soc/stc32g/soc.c \
 	src/soc/stc32g/stc32g_machine.c \
 	src/soc/plain8051/plain8051_machine.c \
 	src/soc/riscv_virt/riscv_virt_machine.c

@@ -280,6 +280,22 @@ class CPU8051:
     def _get_cy(self):
         return (self._read(SPACE_SFR, 0xD0, 1)[0] >> 7) & 1
 
+    def _set_ac(self, v):
+        psw = self._read(SPACE_SFR, 0xD0, 1)[0]
+        psw = (psw | 0x40) if v else (psw & 0xBF)
+        self._write8(SPACE_SFR, 0xD0, psw)
+
+    def _set_ov(self, v):
+        psw = self._read(SPACE_SFR, 0xD0, 1)[0]
+        psw = (psw | 0x04) if v else (psw & 0xFB)
+        self._write8(SPACE_SFR, 0xD0, psw)
+
+    def _set_p(self):
+        psw = self._read(SPACE_SFR, 0xD0, 1)[0]
+        p = bin(self.acc).count("1") & 1
+        psw = (psw | 0x01) if p else (psw & 0xFE)
+        self._write8(SPACE_SFR, 0xD0, psw)
+
     def _read_sfr(self, addr):
         v = self._read(SPACE_SFR, addr, 1)[0]
         if addr == 0xD0:
@@ -302,6 +318,75 @@ class CPU8051:
             self._write8(SPACE_IRAM, addr, v)
         else:
             self._write_sfr(addr, v)
+
+    # ---------- bit access ----------
+    def _read_bit(self, bit_addr):
+        if bit_addr < 0x80:
+            byte_addr = 0x20 + (bit_addr >> 3)
+            bit_n = bit_addr & 7
+            return (self._read(SPACE_IRAM, byte_addr, 1)[0] >> bit_n) & 1
+        sfr_addr = bit_addr & 0xF8
+        bit_n = bit_addr & 7
+        return (self._read_direct(sfr_addr) >> bit_n) & 1
+
+    def _write_bit(self, bit_addr, v):
+        if bit_addr < 0x80:
+            byte_addr = 0x20 + (bit_addr >> 3)
+            bit_n = bit_addr & 7
+            cur = self._read(SPACE_IRAM, byte_addr, 1)[0]
+            cur = (cur | (1 << bit_n)) if v else (cur & ~(1 << bit_n))
+            self._write8(SPACE_IRAM, byte_addr, cur)
+        else:
+            sfr_addr = bit_addr & 0xF8
+            bit_n = bit_addr & 7
+            cur = self._read_direct(sfr_addr)
+            cur = (cur | (1 << bit_n)) if v else (cur & ~(1 << bit_n))
+            self._write_direct(sfr_addr, cur)
+
+    # ---------- stack ----------
+    def _push(self, v):
+        self.sp = (self.sp + 1) & 0xFF
+        self._write8(SPACE_IRAM, self.sp, v & 0xFF)
+
+    def _pop(self):
+        v = self._read(SPACE_IRAM, self.sp, 1)[0]
+        self.sp = (self.sp - 1) & 0xFF
+        return v
+
+    def _push16(self, v):
+        self._push(v & 0xFF)
+        self._push((v >> 8) & 0xFF)
+
+    def _pop16(self):
+        hi = self._pop()
+        lo = self._pop()
+        return (hi << 8) | lo
+
+    # ---------- fetch ----------
+    def _fetch(self):
+        b = self._read(SPACE_CODE, self.pc, 1)[0]
+        self.pc = (self.pc + 1) & 0xFFFF
+        return b
+
+    def _fetch16(self):
+        hi = self._fetch()
+        lo = self._fetch()
+        return (hi << 8) | lo
+
+    # ---------- arithmetic helpers ----------
+    def _add8(self, a, b, cy=0):
+        r = a + b + cy
+        self._set_cy(r > 0xFF)
+        self._set_ac(((a & 0xF) + (b & 0xF) + cy) > 0xF)
+        self._set_ov(((a ^ r) & (b ^ r) & 0x80) != 0)
+        return r & 0xFF
+
+    def _sub8(self, a, b, cy=0):
+        r = a - b - cy
+        self._set_cy(r < 0)
+        self._set_ac(((a & 0xF) - (b & 0xF) - cy) < 0)
+        self._set_ov(((a ^ b) & (a ^ r) & 0x80) != 0)
+        return r & 0xFF
 
     # ---------- execution ----------
     def step(self):

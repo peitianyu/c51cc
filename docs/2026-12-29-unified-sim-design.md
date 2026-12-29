@@ -19,15 +19,22 @@
   与 `scripts/sim8051.py` 差分：suite 133/133、execute 104/104（排除 c51 已知
   不适用 `0106-bnot` 与慢基线 `0041/0042`），retval/timeout/PC/SP/PSW/IRAM/SFR/XRAM
   逐项一致。
-- [ ] Phase 3（进行中，2026-12-29）：core 设备表 (`sim_machine_add_device`/
+- [x] Phase 3（2026-12-29）：core 设备表 (`sim_machine_add_device`/
   `sim_machine_find_device`/`sim_find_device`/设备 reset/tick 分派) +
   `sim/src/devices/timer8051.c`（8051 T0/T1，接入 `plain8051`/`arch/8051`）+
-  `sim/src/devices/stc32g_timer.c`（STC32G T0-T4，t_reload/t_sub/tf2-4 移入设备，
-  接入 `stc32g` 机器）；8051 差分 133/133、execute 104/104 与 251 回归保持不变。
-  剩余：STC32G 其余外设从 `soc/stc32g/soc.c` 拆为 `sim/devices/` 通用设备。
-- [x] Phase 4（8051 部分，2026-12-29）：`libc51sim.so` + `scripts/sim8051_native.py`
+  STC32G 外设全部拆为 `sim/devices/stc32g_*.c` 独立设备（timer T0-T4、uart1-4、
+  wdt、adc、spi、i2c、rtc、pwm、dma、cmp、iap、exti+lvd），按原
+  `mcs251_soc_cycle` 顺序注册到 `stc32g` 机器，各自 reset/tick；
+  `stc32g_soc.c` 仅保留机器胶水（设备绑定、XFR 副作用、中断控制器）。
+  251 functional 103 PASS、suite 133 OK、execute 106 PASS；8051 差分
+  133/133、execute 104/104 与 IR/oracle 回归全部保持不变。
+- [x] Phase 4（2026-12-29）：`libc51sim.so` + `scripts/sim8051_native.py`
   ctypes 兼容层；`scripts/sim8051.py` 原 API 自动优先原生后端（可回退 python）；
-  c51 suite 133/133；2M 步 0.039s vs 7.35s（~188x）。剩余：完整 C API/CLI 兼容层。
+  c51 suite 133/133；2M 步 0.039s vs 7.35s（~188x）。兼容层补齐
+  `CPU8051` 位/栈/取指/标志辅助方法 (`_read_bit`/`_write_bit`/`_push`/
+  `_pop`/`_push16`/`_pop16`/`_fetch`/`_fetch16`/`_set_ac`/`_set_ov`/`_set_p`/
+  `_add8`/`_sub8`)；统一 CLI 增加 `--serial` 通用设备重定向
+  (`sim_set_serial`) 与 ELF 固件自动识别 (`sim_load_elf`)。
 - [x] Phase 5（首版，2026-12-29）：`sim/target/target.py` TargetModel（8051/mcs251/
   riscv32/riscv64）+ `sim/ir/irsim.py`（由 simssa 演进：`--target`、`@xdata/@code`、
   `@mem=N` 内存宽度、SFR/sbit、常量按操作数类型归一化、端序/指针宽度参数化）；
@@ -37,10 +44,13 @@
   - IR execute：mcs251 106 OK / 0 FAIL（0041 慢基线 SKIP）；8051 104 OK
   - 跨层 oracle `sim/tests/diff_ir.py`：mcs251 240 用例 0 差异；8051 240 用例
     0 差异（oracle 暴露的 `26_ptr_param`/`66_ptr_to_struct` c51 后端 bug 已修复）
-- [x] Phase 6（最小验证，2026-12-29）：新增 `sim/arch/riscv`（RV32I 基础整数
-  指令、32 位寄存器、小端、无标志分支、ECALL/EBREAK 停机）+ `sim/soc/riscv_virt`
-  （RAM 0x10000000 经 `SimBus` Region 注册）；`tests/test_riscv.py` 5 项验证通过。
-  未实现 C 扩展/CSR/trap/MMU/ELF/外设。
+- [x] Phase 6（2026-12-29）：`sim/arch/riscv`（RV32I + RV32C 压缩指令常用子集、
+  Zicsr/CSR、M/S/U 特权级、trap/mret、ECALL/EBREAK、Sv32 两级页表翻译、
+  UART16550/CLINT MMIO）+ `sim/soc/riscv_virt`（RAM 0x10000000 / CLINT
+  0x02000000 / UART16550 0x20000000，经 `SimBus` Region 注册）+ core
+  ELF32/ELF64 加载 (`sim_load_elf`，`sim_load_firmware` 自动识别)；
+  `tests/test_riscv.py` 14 项验证通过（ALU/循环/内存/调用/分支/CSR/trap/RVC/
+  UART loopback/CLINT mtime/定时器中断/Sv32 MMU/ELF32/ELF64）。
 
 ## 1. 目标与非目标
 

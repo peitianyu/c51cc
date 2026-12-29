@@ -75,3 +75,14 @@ void sim_machine_tick_devices(SimMachine *m, uint32_t cycles)
     for (int i = 0; i < m->device_count; i++)
         sim_device_tick(m->devices[i], m->sim, cycles);
 }
+
+int sim_set_serial(Sim *s, FILE *out)
+{
+    if (!s) return -1;
+    int n = 0;
+    for (int i = 0; i < s->mach.device_count; i++) {
+        SimDevice *d = s->mach.devices[i];
+        if (d && d->set_serial) { d->set_serial(d, out); n++; }
+    }
+    return n;
+}

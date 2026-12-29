@@ -1,15 +1,16 @@
 /* stc32g_machine.c — STC32G 机器描述
  *
- * 负责实例化并注册外设设备 (当前: stc32g_timer T0-T4)；其余外设仍在
- * soc.c 中，后续继续拆为 sim/devices 通用设备。
+ * 实例化并注册外设设备: stc32g_soc 聚合容器内的各独立设备 (EXTI/LVD、
+ * Timer T0-T4、UART1-4、WDT、ADC、SPI、I2C、RTC、PWM、DMA、CMP、IAP)。
+ * 注册顺序即每周期 tick 顺序 (与原 mcs251_soc_cycle 一致)。
  */
 #include "sim.h"
 #include "mcs251.h"
-#include "stc32g_timer.h"
+#include "stc32g_soc.h"
 #include <stdlib.h>
 
 typedef struct Stc32gState {
-    SimTimer32G timer;
+    Stc32gSoc soc;
 } Stc32gState;
 
 static void stc32g_build(SimMachine *m)
@@ -20,10 +21,10 @@ static void stc32g_build(SimMachine *m)
     if (!st) return;
     m->state = st;
     if (!cpu) return;
-    sim_stc32g_timer_init(&st->timer, cpu->sfr, cpu->xfr,
-                          &cpu->irq_requested, &cpu->in_isr);
-    cpu->timer = &st->timer;
-    sim_machine_add_device(m, &st->timer.dev);
+    stc32g_soc_init(&st->soc, (struct SimCpu *)cpu);
+    cpu->soc = &st->soc;
+    cpu->timer = &st->soc.timer;
+    stc32g_soc_add_devices(m, &st->soc);
 }
 
 static void stc32g_destroy(SimMachine *m)

@@ -69,6 +69,12 @@ static void arch_reset(SimCpu *cpu)
 
 static void arch_destroy(SimCpu *cpu) { (void)cpu; }
 
+static void arch_pre_step(SimCpu *cpu, Sim *sim)
+{
+    (void)sim;
+    rv32_pre_step((RV32 *)cpu);
+}
+
 static int arch_step(SimCpu *cpu, Sim *sim)
 {
     (void)sim;
@@ -152,6 +158,7 @@ static int arch_stop_check(SimCpu *cpu, Sim *sim, SimStopReason *out)
     if (!c->halted) { *out = SIM_STOP_NONE; return 0; }
     if (c->stop_kind == 2) *out = SIM_STOP_ILLEGAL_OPCODE;
     else if (c->stop_kind == 3) *out = SIM_STOP_ESCAPED;
+    else if (c->stop_kind == 4) *out = SIM_STOP_EXCEPTION;
     else *out = SIM_STOP_HALTED;
     return 0;
 }
@@ -171,7 +178,7 @@ static const SimArchOps riscv_arch_ops = {
     .init = arch_init,
     .reset = arch_reset,
     .destroy = arch_destroy,
-    .pre_step = NULL,
+    .pre_step = arch_pre_step,
     .step = arch_step,
     .tick = arch_tick,
     .poll_interrupt = NULL,
