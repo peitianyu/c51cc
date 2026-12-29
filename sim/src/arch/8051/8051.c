@@ -198,73 +198,8 @@ static uint8_t sub8(MCS51 *c, uint8_t a, uint8_t b, int cy)
 }
 
 /* ------------------------------------------------------------------ */
-/* 定时器 / 中断 (逐条对齐 sim8051.py)                                */
+/* 中断 (逐条对齐 sim8051.py; 定时器在 devices/timer8051.c)           */
 /* ------------------------------------------------------------------ */
-static void timer_tick(MCS51 *c, int which)
-{
-    uint8_t tmod = c->sfr[SFR_TMOD];
-    uint8_t tcon = c->sfr[SFR_TCON];
-    uint8_t tl_addr, th_addr, tf_bit;
-    int mode;
-    if (which == 0) {
-        if (!(tcon & 0x10)) return;   /* TR0 */
-        if (tmod & 0x04) return;      /* C/T0 */
-        mode = tmod & 0x03;
-        tl_addr = 0x8A; th_addr = 0x8C; tf_bit = 0x20;
-    } else {
-        if (!(tcon & 0x40)) return;   /* TR1 */
-        if (tmod & 0x40) return;      /* C/T1 */
-        mode = (tmod >> 4) & 0x03;
-        tl_addr = 0x8B; th_addr = 0x8D; tf_bit = 0x80;
-    }
-    uint8_t tl = c->sfr[tl_addr - 0x80];
-    uint8_t th = c->sfr[th_addr - 0x80];
-    if (mode == 2) {
-        uint8_t nv = (uint8_t)((tl + 1) & 0xFF);
-        if (tl == 0xFF) {
-            c->sfr[SFR_TCON] |= tf_bit;
-            nv = th;
-        }
-        c->sfr[tl_addr - 0x80] = nv;
-    } else if ((mode & 3) == 0) {
-        uint8_t ntl = (uint8_t)((tl & 0x1F) + 1);
-        if (ntl > 0x1F) {
-            ntl = 0;
-            uint8_t nth = (uint8_t)((th + 1) & 0xFF);
-            if (th == 0xFF) c->sfr[SFR_TCON] |= tf_bit;
-            th = nth;
-        }
-        c->sfr[th_addr - 0x80] = th;
-        c->sfr[tl_addr - 0x80] = (uint8_t)((tl & 0xE0) | (ntl & 0x1F));
-    } else {
-        int cnt = ((th << 8) | tl) + 1;
-        if (cnt > 0xFFFF) {
-            c->sfr[SFR_TCON] |= tf_bit;
-            cnt &= 0xFFFF;
-        }
-        c->sfr[th_addr - 0x80] = (uint8_t)((cnt >> 8) & 0xFF);
-        c->sfr[tl_addr - 0x80] = (uint8_t)(cnt & 0xFF);
-    }
-}
-
-static void soc_tick(MCS51 *c)
-{
-    if (c->in_isr) return;
-    uint8_t auxr = c->sfr[SFR_AUXR];
-    c->t0_sub++;
-    int p0 = (auxr & 0x80) ? 1 : 12;
-    if (c->t0_sub >= p0) {
-        c->t0_sub = 0;
-        timer_tick(c, 0);
-    }
-    c->t1_sub++;
-    int p1 = (auxr & 0x40) ? 1 : 12;
-    if (c->t1_sub >= p1) {
-        c->t1_sub = 0;
-        timer_tick(c, 1);
-    }
-}
-
 static void check_interrupts(MCS51 *c)
 {
     if (c->irq_inhibit) {
@@ -294,9 +229,18 @@ static void check_interrupts(MCS51 *c)
 /* ------------------------------------------------------------------ */
 void mcs51_reset(MCS51 *c)
 {
+    Sim *sim = c->sim;
     memset(c, 0, sizeof(*c));
+    c->sim = sim;
     c->sfr[SFR_SP] = 0x07;
     c->last_op = -1;
+    if (sim) {
+        SimDevice *d = sim_find_device(sim, "timer8051");
+        if (d && d->state) {
+            c->timer = (SimTimer8051 *)d->state;
+            c->timer->sfr = c->sfr;
+        }
+    }
 }
 
 uint16_t mcs51_retval(MCS51 *c)
@@ -703,7 +647,8 @@ int mcs51_step(MCS51 *c)
         c->halted = 1;
     }
 
-    soc_tick(c);
+    if (!c->in_isr && c->timer)
+        sim_timer8051_tick(c->timer);
     check_interrupts(c);
     return !c->halted;
 }

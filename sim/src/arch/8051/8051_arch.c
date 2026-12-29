@@ -142,8 +142,8 @@ static int sim8051_map_load_addr(MCS51 *c, uint32_t linear, int base_seen,
 /* ------------------------------------------------------------------ */
 static int arch_init(SimCpu *cpu, Sim *sim)
 {
-    (void)cpu;
-    (void)sim;
+    MCS51 *c = (MCS51 *)cpu;
+    c->sim = sim;
     return 0;
 }
 

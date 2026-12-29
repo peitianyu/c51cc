@@ -3,6 +3,7 @@
 #define SIM_ARCH_8051_H
 
 #include "sim.h"
+#include "timer8051.h"
 #include <stdint.h>
 
 /* 8051 架构状态即公共内核的不透明 SimCpu */
@@ -16,7 +17,10 @@ struct SimCpu {
     int halted;
     int in_isr;
     int irq_inhibit;
-    int t0_sub, t1_sub;
+
+    /* 机器设备绑定 (plain8051 machine 注册的 timer8051) */
+    struct Sim *sim;
+    SimTimer8051 *timer;
 
     /* 终止策略 (run_until_halt_or_sjmp_self) */
     int baseline_valid;

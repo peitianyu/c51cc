@@ -99,6 +99,13 @@ struct SimDevice {
     void     (*write)(SimDevice *dev, Sim *sim, uint64_t addr, uint64_t val, int width);
 };
 
+/* 机器设备注册/查找 (由 machine build 调用) */
+int        sim_machine_add_device(SimMachine *m, SimDevice *dev);
+SimDevice *sim_machine_find_device(SimMachine *m, const char *name);
+SimDevice *sim_find_device(Sim *s, const char *name);
+int        sim_machine_reset_devices(SimMachine *m);
+void       sim_machine_tick_devices(SimMachine *m, uint32_t cycles);
+
 /* ---------------------------------------------------------------- */
 /* 架构后端契约（类比编译器后端的 gen/link/write 函数集合）          */
 /* ---------------------------------------------------------------- */
@@ -162,12 +169,16 @@ struct SimMachineDesc {
     void (*build)(SimMachine *m);
     void (*reset)(SimMachine *m);
     void (*tick)(SimMachine *m, uint32_t cycles);
+    void (*destroy)(SimMachine *m);
 };
 
 struct SimMachine {
     Sim *sim;
     const SimMachineDesc *desc;
     void *state;
+    SimDevice **devices;
+    int device_count;
+    int device_cap;
 };
 
 /* ---------------------------------------------------------------- */

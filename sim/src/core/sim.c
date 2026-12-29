@@ -35,14 +35,19 @@ Sim *sim_new(const char *arch_name, const char *machine_name)
     s->mach.sim = s;
     s->mach.desc = md;
     s->mach.state = NULL;
+    s->mach.devices = NULL;
+    s->mach.device_count = 0;
+    s->mach.device_cap = 0;
 
     if (ops->init && ops->init(s->cpu, s) != 0) {
         sim_free(s);
         return NULL;
     }
-    if (ops->reset) ops->reset(s->cpu);
+    /* 先让机器 build 注册设备 (可访问 sim_cpu)，再 reset 架构/机器/设备 */
     if (md && md->build) md->build(&s->mach);
+    if (ops->reset) ops->reset(s->cpu);
     if (md && md->reset) md->reset(&s->mach);
+    sim_machine_reset_devices(&s->mach);
     return s;
 }
 
@@ -50,6 +55,8 @@ void sim_free(Sim *s)
 {
     if (!s) return;
     const SimArchOps *ops = sim_ops(s);
+    if (s->machine && s->machine->destroy) s->machine->destroy(&s->mach);
+    free(s->mach.devices);
     if (ops && ops->destroy) ops->destroy(s->cpu);
     free(s->cpu);
     sim_bus_free(&s->bus);
@@ -65,6 +72,7 @@ void sim_reset(Sim *s)
     s->stop = SIM_STOP_NONE;
     if (ops && ops->reset) ops->reset(s->cpu);
     if (s->machine && s->machine->reset) s->machine->reset(&s->mach);
+    sim_machine_reset_devices(&s->mach);
 }
 
 int sim_step(Sim *s)
@@ -90,6 +98,7 @@ int sim_step(Sim *s)
     if (ops->tick) ops->tick(s->cpu, s, (uint32_t)s->cycles);
     if (s->machine && s->machine->tick)
         s->machine->tick(&s->mach, (uint32_t)s->cycles);
+    sim_machine_tick_devices(&s->mach, (uint32_t)s->cycles);
 
     SimStopReason st = SIM_STOP_NONE;
     if (ops->stop_check) ops->stop_check(s->cpu, s, &st);

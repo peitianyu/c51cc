@@ -19,7 +19,11 @@
   与 `scripts/sim8051.py` 差分：suite 133/133、execute 104/104（排除 c51 已知
   不适用 `0106-bnot` 与慢基线 `0041/0042`），retval/timeout/PC/SP/PSW/IRAM/SFR/XRAM
   逐项一致。
-- [ ] Phase 3：外设拆分为 `sim/devices/`
+- [ ] Phase 3（进行中，2026-12-29）：core 设备表 (`sim_machine_add_device`/
+  `sim_machine_find_device`/`sim_find_device`/设备 reset/tick 分派) +
+  `sim/src/devices/timer8051.c`（8051 T0/T1 通用设备，接入 `plain8051` 机器与
+  `arch/8051`）；8051 差分 133/133、execute 104/104 与 251 回归保持不变。
+  剩余：STC32G 外设从 `soc/stc32g/soc.c` 拆为 `sim/devices/` 通用设备。
 - [x] Phase 4（8051 部分，2026-12-29）：`libc51sim.so` + `scripts/sim8051_native.py`
   ctypes 兼容层；`scripts/sim8051.py` 原 API 自动优先原生后端（可回退 python）；
   c51 suite 133/133；2M 步 0.039s vs 7.35s（~188x）。剩余：完整 C API/CLI 兼容层。

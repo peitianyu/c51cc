@@ -25,7 +25,7 @@ else
 endif
 
 INCLUDES := -Iinclude -Isrc/core -Isrc/arch/mcs251 -Isrc/arch/8051 \
-	-Isrc/soc/stc32g -Isrc/soc/plain8051
+	-Isrc/devices -Isrc/soc/stc32g -Isrc/soc/plain8051
 
 CORE_SRCS := \
 	src/core/sim.c \
@@ -43,15 +43,20 @@ ARCH_SRCS := \
 	src/arch/8051/8051_arch.c \
 	src/arch/8051/8051.c
 
+DEVICE_SRCS := \
+	src/devices/timer8051.c
+
 SOC_SRCS := \
 	src/soc/stc32g/soc.c \
 	src/soc/stc32g/stc32g_machine.c \
 	src/soc/plain8051/plain8051_machine.c
 
+ALL_LIB_SRCS := $(CORE_SRCS) $(ARCH_SRCS) $(DEVICE_SRCS) $(SOC_SRCS)
+
 CLI_SRCS := src/cli/main.c
 
-SRCS := $(CORE_SRCS) $(ARCH_SRCS) $(SOC_SRCS) $(CLI_SRCS)
-LIB_SRCS := $(CORE_SRCS) $(ARCH_SRCS) $(SOC_SRCS)
+SRCS := $(CORE_SRCS) $(ARCH_SRCS) $(DEVICE_SRCS) $(SOC_SRCS) $(CLI_SRCS)
+LIB_SRCS := $(CORE_SRCS) $(ARCH_SRCS) $(DEVICE_SRCS) $(SOC_SRCS)
 OBJDIR := obj
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS))
 LIB_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(LIB_SRCS))

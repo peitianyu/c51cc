@@ -25,7 +25,12 @@
   - 跨层 oracle `sim/tests/diff_ir.py`：mcs251 240 用例 **0 差异**；
     8051 240 用例仅 2 处差异（`26_ptr_param`、`66_ptr_to_struct`，暴露 c51
     后端指针参数/结构体指针既有 bug，IR 结果与 C 语义一致）。
-- 后续：外设拆分 `sim/devices/`（Phase 3）、完整 C API/CLI 兼容层（Phase 4 剩余）、
+- **Phase 3（首版）**：`sim/src/devices/` 设备框架落地——core 机器设备表
+  (`sim_machine_add_device`/`find_device`/reset/tick 分派) + `devices/timer8051.c`
+  （8051 T0/T1 通用设备，已接入 `plain8051` 机器与 `arch/8051`）；8051 差分
+  133/133、execute 104/104 与 251 回归全部保持不变。STC32G 外设仍在
+  `soc/stc32g/soc.c`，后续继续拆为通用设备。
+- 后续：STC32G 外设拆分为 `sim/devices/`、完整 C API/CLI 兼容层（Phase 4 剩余）、
   未来 `arch/riscv`（Phase 6）。
 
 ## 构建
