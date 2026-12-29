@@ -193,41 +193,118 @@ version: 0.2.0 (C251 后端 M1-M3)
   / 0057-duff (phi 降级 TRUNC 移 instrs)
 
 
-version: 0.2.1 (C251 代码尺寸全面低于 Keil)
-说明: 第 10-13 轮 C251 Source Mode 后端口径优化; sim251 行为断言为真值, Keil C251 O9 SIZE 仅作尺寸参考。
+version: 0.2.1 (C251 32 位 long 全链路 + 尺寸优化, 2026-12-28)
+说明: 补齐 long (32 位) 全链路并对标 Keil C251 O9 SIZE 压缩尺寸; sim251 行为断言为真值,
+Keil C251 golden/大小仅作编码与尺寸参考。本轮结束时 101 可比用例 14024B vs Keil 12558B (111.7%)。
 
-优化:
-- SFR/位: MOV dir,#imm; ANL/ORL/XRL dir,#imm 直接寻址编码与 RMW 折叠; CLR A/CPL A + peephole;
-  普通 bit 全局变量分配 IRAM 位区 0x20-0x2F (含初值输出) 与统一位地址换算
-- SSA/CFG: 支配性 GVN (OFFSET/纯算术跨块 CSE); 地址计算下沉 (跨 RHS/调用不再跨保存);
-  DFS 块布局清除冗余 SJMP; 常量恒等式识别 imm 标签; 局部 const 数组初始化静态预填
-- 32 位: pinned DR 池扩展 (simple32 支持 DR8/DR4/DR0/DR12); long 内存形参延迟装载;
-  跨调用已有溢出槽的 32 位值直接重载免 PUSH/POP; 乘法交换免寄存器交换;
-  helper ?C?LMUL/?C?SLDIV/?C?ULDIV 改用扩展寄存器 (R16+/DR16+) 作临时/余数/符号位,
-  不再破坏 WR8/DR12; SIDIV16 返回直接搬入空闲 WR; DR 负立即数 kind 0xC
-- 编码/peephole: ANL/ORL/XRL A,#imm8 与 CMP A,#0 短编码; far 常量地址重复装载消除;
-  spill 槽往返折叠; 分支尾 store+RET 共享与 RET 常量复用 store 寄存器;
-  vector gap 不写 hex 字节 (Keil L251 code= 同口径)
-- 修复: far 指针类型属性在声明说明符解析时丢失; 寄存器分配死槽优先复用
+32 位 long 全链路:
+- DR 寄存器对模型 / 宽度归一 / 溢出与分配重写 / 诊断致命与标签唯一
+- 32 位指令编码与 long ABI 按 Keil golden 对齐 (DR4/DR0 参数区, ?fn?BYTE 偏移, 返回 DR4)
+- ?C?LMUL / ?C?SLDIV / ?C?ULDIV 改 out-of-line 库例程 + 变量移位量 (多文件编译修复)
+- 移植 sim251: dword INC/DEC 与 DRk 移位按 32 位; DRk 双字大端; 新增 112_long_stress/113_long_abi
+
+尺寸优化 (第 2-9 轮):
+- 32 位指令: 除法 helper 改计数循环 (807B -> ~100B); 符号/溢出槽单条 MOV DRk,dir16 /
+  MOV dir16,DRk / MOV DRk,DRsrc; 16->32 扩展与清零 (XRL/SUB DRk,DRk); CMP/ADD/SUB DRk,#data16;
+  INC/DEC DRk/WRj,#1|2|4; MOV DRk,#imm16; long 常量直写符号走 DR
+- 分支/布局: 删贯穿 SJMP 与 Jcc_then_SJMP 反转; fallthrough 块布局; 向量表按
+  interrupt_id 紧凑排序; 数组/指针常量偏移绝对寻址 (sym+off 直接访存)
+- SSA: phi arm 维护 (删 arm / 仅重定向终止标签 / 可达性剪枝); pass_phi moved 去重;
+  count_uses 保留 STORE @sym 操作数; 常量折叠级联 (202.5% -> 181.2%);
+  短路 &&/|| phi-br 折叠 + phi-ret 折叠; zext(比较/逻辑 0/1) 折叠; SSA 不变量自检
+- spill/phi: emit_phi_copies 重写 (直写 MOV slot,reg / 32 位直写); force_spill_wr 两字写槽;
+  needs_def_spill 排除边拷贝 phi; peephole_dead_spill 删除死溢出槽; ASAN 内存修复
+  (clone label 缓冲越界 / symbol_addr 生命周期)
+- ISR: 按体内实际写入寄存器保存/恢复; PUSH/POP WR 成对; 仅实际写 PSW/PSW1 字段时保存
+- 位/字节: sbit 分支链全程抑制 (BR 整链解析为单条 JB/JNB, 中间值不物化);
+  8 位 STORE 直用 Rm; 8 位 LOAD 仅在等值比较时保留低字节 + CMP Rm,#imm8;
+  u8 ±1 窄化为 INC/DEC Rm
+- 寻址: 动态索引数组访问改 @WRi+sym 位移寻址; 跨块动态索引字节数组折叠 (index 为 pinned WR)
+- 寄存器: 单前驱紧邻块寄存器继承; 短算术 peephole (ADD/SUB #1|2|4 -> INC/DEC, CMP #0 -> ORL);
+  死常量清理; 排除 WR10 (R11==A) 防隐式 A 破坏; RET 值优先 WR6; 二元/移位就地分配;
+  pinned 安全版 (跨块固定 WR, 回边区间延伸, MUL/DIV partner 避让, 32 位函数 WR8 池,
+  phi 边直写, 出边 phi 值保护); call 保存集按本地 callee clobber 裁剪
+- 编码/peephole: RET 前纯写 MOV/MOVZ/MOVS 目的寄存器改写 (省 MOV WR6,WRx);
+  32 位 helper 参数/结果原位复用; dyn 折叠 spill 回退修复
+- 新增 test/suite/116-123 (SFR RMW/sbit, xdata 数组, struct/union/bitfield, 函数指针表,
+  密集 switch, Timer0 ISR+volatile, long 混合表达式, const 常量表), suite 123/123 全绿
+
+当前基线 (2026-12-28 末):
+- 101 可比用例: Keil 12558B vs cc-O1 14024B (111.7%)
+- test/suite: 123 OK / 0 FAIL; test/execute: 106 PASS / 1 FAIL (仅既有 0041-queen 超时基线)
+
+
+version: 0.2.2 (C251 代码尺寸全面低于 Keil + 正确性加固, 2026-12-29)
+说明: 第 10-13 轮 C251 Source Mode 后端口径优化 + 正确性风险加固与可选硬件模式。
+默认行为下 103 可比用例全部低于 Keil: 13072B vs 10178B (77.9%), 0 个超标。
+
+第 10 轮 (32 位值 pinned DR + 循环旋转):
+- xdata 全局/局部对象进 ?XD? SEC_XDATA 段 (hex type-04 0x0100 输出到 XRAM), DPTR+MOVX 访存
+- 缺陷修复: entry_jmp_elim/inline/ret_fold 保留 PARAM; addr_merge 支配检查;
+  isel 块序最小拓扑重排; 调用实参宽度按形参类型; SELECT 类型继承与 32 位条件;
+  32 位 phi 边拷贝宽度/槽读修复; helper 参数保留绑定; phi 边拷贝并行语义调度
+- 32 位 pinned DR: 新增 DR12 固定池, 支持 phi/非 phi 候选, 块入口双槽重建, 32 位就地复用
+- SSA pass_loop_rotate: 入口条件可由初值常量求真的循环旋转 (条件移至 latch, phi 迁 body entry)
+- 新增 test/suite/124_xdata_dyn_index, 125_long_ternary_loop; 110.1% -> 113.6%
+
+第 11 轮 (sbit/SFR/call/SSA 合并):
+- 修复: pass_global_load 按类型宽度/符号扩展折常量; emit_phi_copies pinned 16 位直 load
+  不强制溢出活跃值; keep_regs_entry 仅紧邻前驱 + pinned 支配检查; MUL partner 死源不先溢出;
+  NOP phi 清空 args
+- isel: sbit 写回模式补齐 (CPL / MOV C;CPL C / ORL/ANL C, 新增 CPL C 0xB3) 并抑制中间物化;
+  SFR 字节 RMW 16 位序列折叠为 8 位 A 操作; xdata 动态索引 OFFSET 折叠 OffInfo 免跨 RHS 溢出;
+  普通指针间接访存直用 @WRpr; u8 常量延迟物化; 调用 u16 返回值搬空闲 WR 免 spill;
+  u8 全局写/字节 LOAD 低字节路径; u8 无符号关系比较 CMP Rm,#imm8
+- SSA: pass_load_cse_cross 跨块 load CSE; pass_phi_store_sink store 下沉;
+  pass_phi_ret_fold 放宽共享出口; 常量折叠/实参常量延后
+- pinned 区间按 usemax+回边精确化, 16 位 WR 池非重叠复用; 32 位 SELECT 直用返回 DR4
+- 新增 test/suite/126_signed_divmod; 103 可比 12071B (92.3%)
+
+第 12 轮 (位运算/比较折叠 + SFR/32 位 helper 调用压缩):
+- SSA pass_lnot_cmp_invert: !(a cmp b) 折叠为取反比较; 短路循环回边 phi-br 折叠放宽
+- isel: 有符号 16 位除以 2^k 走内联 SRA 修正 (免 ?C?SIDIV16); 32 位 helper 双参数源直接
+  MOV DR 复制; DR0<->DR4 交换用 DR12 临时; 32 位 phi 常量等字不重复装载
+- 编码: 标签格式字节常量 STORE 走 MOV A,#imm; 间接 @WR 字节常量 STORE 走 A;
+  相邻同符号 +1 偏移字节常量 STORE 配对 16 位字写; MOV Rn,A; RET/RETI 删冗余
+- 位/分支: LNOT 仅紧随 BR 且源 16 位 -> CMP #0 置 Z 标志直跳 (跳过 lnot 物化)
+- pinned: 16 位 WR 就地复用允许 pinned 循环 phi 旧值死后覆盖; 简单 long 循环启用第二
+  固定 DR4 + DR0<->DR4 双 phi 边拷贝依赖调度
+- ISR: PSW/PSW1 保存按实际写入字段拆分; 103 可比 11522B (88.1%)
+
+第 13 轮 (代码尺寸全面低于 Keil, 77.9%, 0 个超标):
+- SFR/位: MOV dir8,#imm8 (0x75), ANL/ORL/XRL dir8,#imm8 (0x53/0x43/0x63) 直接寻址编码与
+  RMW 折叠 (含必要 reload); CLR A (0xE4) / CPL A (0xF4) + peephole;
+  普通 bit 全局变量分配 IRAM 位区 0x20-0x2F (位地址 0..127), 非零位初值写 EDATA 保留区
+- SSA/CFG: pass_cse_ext 扩展为支配性 GVN (OFFSET + 纯算术跨块 CSE);
+  pass_sink_addr 地址计算下沉到单次访存前 (跨内联汇编屏障); pass_block_layout DFS 前序
+  fallthrough; pass_local_opts 识别 "imm" 标签恒等式; 局部 const 数组初始化预填 EDATA
+- isel/分配: u8 与 0..255 常量比较 CMP Rm,#imm8; 32 位 pinned 池扩展到 DR8 + DR0
+  (simple32 纯 long 函数, 最多 4 对) 并排除 WR8/WR10 普通分配; value_is_self_phi_arm
+  自环 phi 臂就地复用; long 内存形参延迟映射参数区表达式; 已有权威溢出槽的 32 位值
+  跨调用免 PUSH/POP; 乘法可交换免 3 条 MOV 交换; MUL 就地复用避开 pinned partner;
+  ?C?SIDIV16 返回直接搬空闲/死值 WR; 分配优先复用块内死槽; xdata 符号地址 0 用 #0
+- 32 位 helper 重写 (扩展寄存器 R16+/DR16+): ?C?LMUL 用 WR16/WR18 只破坏 DR0/DR4;
+  ?C?SLDIV 余数 DR16/符号位 B.0·B.1/WR18; ?C?ULDIV 余数 DR16 单条搬 DR0; 不碰低寄存器
+  使调用点 PUSH/POP 大幅裁剪; 编码器支持 MOV DRk,#负 imm16 (kind 0xC)
+- 编码/peephole: 向量表填隙 NOP 不写 hex (Section hole 区间, 与 Keil L251 code= 同口径);
+  ANL/ORL/XRL A,#imm8 (0x54/0x44/0x64); peephole_far_reload 重复 DR 常量装载消除;
+  peephole_spill_dup 存-取往返折叠; peephole_cjne CMP A,#0; JE/JNE -> JZ/JNZ;
+  peephole_zero_mov RET/RETI/LCALL/ACALL 安全终点; peephole_ret_reg 可交换 ALU + 直接返回 WR6;
+  peephole_tail_merge 共享 store+RET 尾; peephole_ret_const_store 复用 WR6 存常量
+- parser 修复: read_decl_spec 在 attr==0 时保留指针自身空间属性 (far 指针不再退化 16 位)
+
+正确性加固与可选硬件模式 (默认关闭, 不改尺寸):
+- C251_SFR_STRICT=port|1: 端口 SFR (P0-P7) 保留读引脚 RMW 序列 (port) 或全部 SFR 禁用折叠 (1)
+- C251_STARTUP_INIT=1: 生成 ?C?INIT: 清零/初始化 IRAM 位区 + DB/MOVC 表拷贝 EDATA 初值 +
+  LJMP main, 真实硬件不依赖 HEX EDATA 记录; stub 改为 LJMP ?C?INIT
+- C251_VECTOR_SAFE=1: 未用中断向量入口放 RETI 并补齐标准 32 向量槽至 0x0100
+- C251_HEX_FILL_GAPS=1: HEX 输出填满 vector gap 字节
+- 窥孔加固: tail_merge/ret_const_store 白名单助记符 + 未知指令屏障; 寄存器冲突检测覆盖
+  @WRx/@WRx+sym/DRx/A=R11 与 MUL/DIV 隐式 partner; 支配矩阵排除不可达块;
+  地址下沉不跨内联汇编; bit 全局变量超 128 位报错
 
 当前基线 (2026-12-29):
 - 103 可比用例逐用例全部低于 Keil: 合计 Keil 13072B vs cc-O1 10178B (77.9%), 0 个超标
+  (最紧 112_long_stress 619 vs 617B)
 - test/suite: 126 OK / 0 FAIL; test/execute: 106 PASS / 1 FAIL (仅既有 0041-queen 超时基线)
-
-
-version: 0.2.2 (正确性风险加固 + 可选硬件启动/向量安全模式)
-说明: 默认行为/尺寸不变 (10178B vs Keil 13072B, 77.9%, 0 超标)。
-
-新增可选模式:
-- C251_SFR_STRICT=port|1: 端口 SFR 保留读引脚 RMW 序列 (port) 或全部 SFR 禁用直接折叠 (1)
-- C251_STARTUP_INIT=1: 生成 ?C?INIT: 清零/初始化 IRAM 位区 + DB/MOVC 表拷贝 EDATA
-  初值 + LJMP main (真实硬件不依赖 HEX EDATA 记录), 全套 suite 验证通过
-- C251_VECTOR_SAFE=1: 未用中断向量入口放 RETI 并补齐标准 32 向量槽
-- C251_HEX_FILL_GAPS=1: HEX 输出填满 vector gap 字节
-
-加固:
-- 尾部 peephole (tail_merge/ret_const_store) 白名单指令屏障、内嵌寄存器/间接寻址/
-  MUL·DIV 隐式 partner clobber 检测、支配矩阵排除不可达块、地址下沉跨内联汇编屏障、
-  bit 全局变量超 128 位报错
-- 验证: 默认 126/126; STARTUP_INIT=1 126/126; VECTOR_SAFE=1 ISR 用例通过;
-  SFR_STRICT=port/1 SFR 用例通过; test/execute 106/107 (仅既有 0041-queen 基线)
+- STARTUP_INIT=1 suite 126/126; VECTOR_SAFE=1 ISR 用例通过; SFR_STRICT=port/1 SFR 用例通过
