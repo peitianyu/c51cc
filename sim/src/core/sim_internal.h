@@ -13,6 +13,7 @@ struct Sim {
     uint64_t cycles;
     uint64_t icount;
     SimStopReason stop;
+    int in_run_loop;
 };
 
 const SimArchOps *sim_ops(const Sim *s);

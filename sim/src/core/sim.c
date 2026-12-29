@@ -74,6 +74,16 @@ int sim_step(Sim *s)
     if (!ops || !ops->step) return 0;
 
     if (ops->pre_step) ops->pre_step(s->cpu, s);
+    /* pre_step 可判定停机 (如 8051 SJMP $ / 非法 opcode): 在取指前停止,
+     * 不计入 cycles/icount (与 sim8051.py 的 SJMP$ 检测一致)。 */
+    {
+        SimStopReason st0 = SIM_STOP_NONE;
+        if (ops->stop_check) ops->stop_check(s->cpu, s, &st0);
+        if (st0 != SIM_STOP_NONE) {
+            s->stop = st0;
+            return 0;
+        }
+    }
     ops->step(s->cpu, s);
     s->cycles++;
     s->icount++;
@@ -94,6 +104,7 @@ SimStopReason sim_run_ex(Sim *s, uint64_t max_cycles, uint64_t max_steps,
     const SimArchOps *ops = sim_ops(s);
     uint64_t next_dump = dump_every;
 
+    s->in_run_loop = 1;
     while (s->cycles < max_cycles && s->icount < max_steps
            && s->stop == SIM_STOP_NONE) {
         if (!sim_step(s)) break;
@@ -102,6 +113,7 @@ SimStopReason sim_run_ex(Sim *s, uint64_t max_cycles, uint64_t max_steps,
             next_dump += dump_every;
         }
     }
+    s->in_run_loop = 0;
 
     /* 与旧 run_loop 一致：达到 cycle 上限且未 escaped 时标记 hit_cycle_limit；
      * restarts 恰好发生在最后一周期时旧逻辑同样会置位 (exit code 2)。 */
@@ -125,6 +137,15 @@ int sim_run(Sim *s, uint64_t max_cycles, uint64_t max_steps)
 /* ---------------------------------------------------------------- */
 
 uint64_t sim_cycles(const Sim *s) { return s ? s->cycles : 0; }
+int sim_in_run_loop(const Sim *s) { return s ? s->in_run_loop : 0; }
+
+int sim_set_pc(Sim *s, uint64_t pc)
+{
+    if (!s) return -1;
+    const SimArchOps *ops = sim_ops(s);
+    if (!ops || !ops->set_pc) return -1;
+    return ops->set_pc(s->cpu, pc);
+}
 uint64_t sim_icount(const Sim *s) { return s ? s->icount : 0; }
 SimStopReason sim_stop_reason(const Sim *s)
 {

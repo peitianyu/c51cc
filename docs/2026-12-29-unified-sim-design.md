@@ -15,9 +15,14 @@
   `src/soc/stc32g`、`src/cli/main.c`、`src/arch/registry.c`、`sim/Makefile`。
   新二进制 `sim/c51sim` 通过 251 全部基线：functional 103 PASS、suite 133 OK、
   execute 106 PASS，dump/cycles/退出码与旧 `sim251/mcs251` 一致。
-- [ ] Phase 2：`sim/arch/8051` + `sim/soc/plain8051`（C 实现 + 与 `sim8051.py` 差分）
+- [x] Phase 2（2026-12-29）：`sim/arch/8051` + `sim/soc/plain8051`（C 实现）；
+  与 `scripts/sim8051.py` 差分：suite 133/133、execute 104/104（排除 c51 已知
+  不适用 `0106-bnot` 与慢基线 `0041/0042`），retval/timeout/PC/SP/PSW/IRAM/SFR/XRAM
+  逐项一致。
 - [ ] Phase 3：外设拆分为 `sim/devices/`
-- [ ] Phase 4：`libc51sim` + `scripts/sim8051.py` ctypes 兼容层
+- [x] Phase 4（8051 部分，2026-12-29）：`libc51sim.so` + `scripts/sim8051_native.py`
+  ctypes 兼容层；`scripts/sim8051.py` 原 API 自动优先原生后端（可回退 python）；
+  c51 suite 133/133；2M 步 0.039s vs 7.35s（~188x）。剩余：完整 C API/CLI 兼容层。
 - [ ] Phase 5：`sim/ir` IR/SSA 仿真层 + TargetModel
 - [ ] Phase 6：未来 `sim/arch/riscv` 验证
 

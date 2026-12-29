@@ -16,10 +16,10 @@ static char *sim_xstrdup(const char *s)
     return p;
 }
 
-/* UART RX 注入缓冲 (--input): soc.c 每周期轮询。 */
-uint8_t *g_rx_buf = NULL;
-size_t g_rx_n = 0, g_rx_i = 0;
-uint64_t g_rx_last_cy = 0;
+/* UART RX 注入缓冲 (--input): 定义在 soc.c，CLI 负责填充/释放。 */
+extern uint8_t *g_rx_buf;
+extern size_t g_rx_n, g_rx_i;
+extern uint64_t g_rx_last_cy;
 
 /* 外部中断/LVD 激励注入 (--int0/--int2/--int3/--lvd, 周期数): */
 uint64_t g_int0_cy = 0, g_int2_cy = 0, g_int3_cy = 0;
@@ -154,6 +154,7 @@ int main(int argc, char **argv)
     const char *runlist = NULL;
     FILE *logf = stdout;
     uint64_t max_cycles = 2000000;
+    uint64_t max_steps = UINT64_MAX;
     uint64_t dump_every = 50000;
 
     for (int i = 1; i < argc; i++) {
@@ -163,6 +164,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "-bios") && i + 1 < argc)      bios = argv[++i];
         else if (!strcmp(a, "-D") && i + 1 < argc)    logpath = argv[++i];
         else if (!strcmp(a, "--cycles") && i+1 < argc) max_cycles = strtoull(argv[++i], NULL, 10);
+        else if (!strcmp(a, "--steps") && i+1 < argc) max_steps = strtoull(argv[++i], NULL, 10);
         else if (!strcmp(a, "--dump-every") && i+1 < argc) dump_every = strtoull(argv[++i], NULL, 10);
         else if (!strcmp(a, "--op-stats")) g_op_stats = 1;
         else if (!strcmp(a, "--trace-stack")) g_trace_stack = 1;
@@ -195,9 +197,33 @@ int main(int argc, char **argv)
                 arch_name, machine_name ? machine_name : "(default)");
         return 2;
     }
+    if (strcmp(sim_arch_name(sim), "8051") == 0) {
+        /* 8051 profile: 通用路径 (load/run/dump/ram/retval) */
+        if (bios && sim_load_firmware(sim, bios) != 0) {
+            fprintf(stderr, "c51sim: cannot load firmware %s\n", bios);
+            sim_free(sim);
+            return 2;
+        }
+        FILE *lf = stdout;
+        if (logpath) {
+            lf = fopen(logpath, "w");
+            if (!lf) {
+                fprintf(stderr, "c51sim: cannot open log %s\n", logpath);
+                sim_free(sim);
+                return 2;
+            }
+        }
+        sim_run_ex(sim, max_cycles, max_steps, dump_every, lf);
+        sim_dump_state(sim, lf, 0);
+        sim_dump_ram(sim, dumpram);
+        if (lf != stdout) fclose(lf);
+        SimStopReason st = sim_stop_reason(sim);
+        int rc = (st == SIM_STOP_CYCLE_LIMIT || st == SIM_STOP_STEP_LIMIT) ? 2 : 0;
+        sim_free(sim);
+        return rc;
+    }
     if (strcmp(sim_arch_name(sim), "mcs251") != 0) {
-        fprintf(stderr, "c51sim: arch %s not implemented yet (Phase 2)\n",
-                sim_arch_name(sim));
+        fprintf(stderr, "c51sim: unsupported arch %s\n", sim_arch_name(sim));
         sim_free(sim);
         return 2;
     }
@@ -302,7 +328,7 @@ int main(int argc, char **argv)
     mcs251_update_trace_features();
 
     /* Run with periodic dumps so the harness sees the final state. */
-    sim_run_ex(sim, max_cycles, UINT64_MAX, dump_every, logf);
+    sim_run_ex(sim, max_cycles, max_steps, dump_every, logf);
     sim_dump_state(sim, logf, 1);
 
     /* 全状态导出 (--dump-ram): 供功能测试验证任意内存/SFR/XFR 值。 */

@@ -202,6 +202,8 @@ SimStopReason sim_run_ex(Sim *s, uint64_t max_cycles, uint64_t max_steps,
                          uint64_t dump_every, FILE *logf);
 
 /* 状态查询 */
+int sim_set_pc(Sim *s, uint64_t pc);
+int sim_in_run_loop(const Sim *s);
 uint64_t sim_cycles(const Sim *s);
 uint64_t sim_icount(const Sim *s);
 uint64_t sim_pc(const Sim *s);

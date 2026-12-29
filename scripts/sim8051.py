@@ -1174,5 +1174,19 @@ def main():
         sys.exit(1)
 
 
+# ------------------------------------------------------------------
+# Optional native backend: use unified C kernel when libc51sim exists
+# (keeps public CPU8051/run_hex API). SIM8051_BACKEND=python forces fallback.
+# ------------------------------------------------------------------
+try:
+    if os.environ.get("SIM8051_BACKEND", "native") != "python":
+        import sim8051_native as _native
+        if _native.native_available():
+            CPU8051 = _native.CPU8051
+            run_hex = _native.make_run_hex(load_hex)
+except Exception:
+    pass
+
+
 if __name__ == "__main__":
     main()

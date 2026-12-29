@@ -7,15 +7,19 @@
 #include <string.h>
 
 extern const SimArchDesc sim_arch_mcs251;
+extern const SimArchDesc sim_arch_8051;
 extern const SimMachineDesc sim_machine_stc32g;
+extern const SimMachineDesc sim_machine_plain8051;
 
 static const SimArchDesc *const arch_table[] = {
     &sim_arch_mcs251,
+    &sim_arch_8051,
     NULL,
 };
 
 static const SimMachineDesc *const machine_table[] = {
     &sim_machine_stc32g,
+    &sim_machine_plain8051,
     NULL,
 };
 

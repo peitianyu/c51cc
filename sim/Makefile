@@ -6,11 +6,26 @@
 
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -Wextra -std=c99
-PYTHON  ?= python
+PYTHON  ?= python3
 BIN     := c51sim
 BIN_DBG := c51sim_o0
+UNAME_S := $(shell uname -s)
+ifneq (,$(findstring MINGW,$(UNAME_S)))
+  PICFLAG :=
+  LIB     := c51sim.dll
+  LIBFLAGS := -shared -Wl,--export-all-symbols
+else ifneq (,$(findstring MSYS,$(UNAME_S)))
+  PICFLAG :=
+  LIB     := c51sim.dll
+  LIBFLAGS := -shared -Wl,--export-all-symbols
+else
+  PICFLAG := -fPIC
+  LIB     := libc51sim.so
+  LIBFLAGS := -shared
+endif
 
-INCLUDES := -Iinclude -Isrc/core -Isrc/arch/mcs251 -Isrc/soc/stc32g
+INCLUDES := -Iinclude -Isrc/core -Isrc/arch/mcs251 -Isrc/arch/8051 \
+	-Isrc/soc/stc32g -Isrc/soc/plain8051
 
 CORE_SRCS := \
 	src/core/sim.c \
@@ -24,31 +39,41 @@ ARCH_SRCS := \
 	src/arch/mcs251/mcs251_arch.c \
 	src/arch/mcs251/mem.c \
 	src/arch/mcs251/alu.c \
-	src/arch/mcs251/cpu.c
+	src/arch/mcs251/cpu.c \
+	src/arch/8051/8051_arch.c \
+	src/arch/8051/8051.c
 
 SOC_SRCS := \
 	src/soc/stc32g/soc.c \
-	src/soc/stc32g/stc32g_machine.c
+	src/soc/stc32g/stc32g_machine.c \
+	src/soc/plain8051/plain8051_machine.c
 
 CLI_SRCS := src/cli/main.c
 
 SRCS := $(CORE_SRCS) $(ARCH_SRCS) $(SOC_SRCS) $(CLI_SRCS)
+LIB_SRCS := $(CORE_SRCS) $(ARCH_SRCS) $(SOC_SRCS)
 OBJDIR := obj
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS))
+LIB_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(LIB_SRCS))
 
-.DEFAULT_GOAL := $(BIN)
+.DEFAULT_GOAL := all
+
+all: $(BIN) $(LIB)
 
 $(OBJDIR)/arch/mcs251/cpu.o: src/arch/mcs251/cpu.c src/arch/mcs251/decode_impl.inc src/arch/mcs251/mcs251.h
 
 $(OBJDIR)/%.o: src/%.c include/sim.h | $(OBJDIR)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
+	$(CC) $(CFLAGS) $(PICFLAG) $(INCLUDES) -c $< -o $@
 
 $(OBJDIR):
 	mkdir -p $(OBJDIR)
 
 $(BIN): $(OBJS)
 	$(CC) $(CFLAGS) $(OBJS) -o $@
+
+$(LIB): $(LIB_OBJS)
+	$(CC) $(LIBFLAGS) $(LIB_OBJS) -o $@
 
 debug: $(SRCS) include/sim.h
 	$(CC) -O0 -g -Wall -Wextra -std=c99 $(INCLUDES) $(SRCS) -o $(BIN_DBG)
@@ -63,6 +88,11 @@ test-251: $(BIN)
 	MCS251=$(abspath $(BIN)) $(PYTHON) ../scripts/c251/c251_sim.py
 	MCS251=$(abspath $(BIN)) $(PYTHON) ../scripts/c251/execute_runner.py
 
-.PHONY: clean debug test-251 mcs251
+# 8051 差分测试：C 内核 vs 旧 scripts/sim8051.py（suite + execute）
+test-8051: $(BIN)
+	$(PYTHON) tests/diff_8051.py
+	$(PYTHON) tests/diff_8051.py ../test/execute/*.c
+
+.PHONY: all clean debug test-251 test-8051 mcs251
 clean:
-	rm -rf $(OBJDIR) $(BIN) $(BIN_DBG) mcs251
+	rm -rf $(OBJDIR) $(BIN) $(BIN_DBG) $(LIB) mcs251

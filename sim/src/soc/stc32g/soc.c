@@ -14,9 +14,9 @@
 #include "mcs251.h"
 
 /* --input 注入缓冲 (main.c) */
-extern uint8_t *g_rx_buf;
-extern size_t g_rx_n, g_rx_i;
-extern uint64_t g_rx_last_cy;
+uint8_t *g_rx_buf = NULL;
+size_t g_rx_n = 0, g_rx_i = 0;
+uint64_t g_rx_last_cy = 0;
 
 /* ------------------------------------------------------------------ */
 /* SFR 位定义 (STC32G.H 校验)                                          */
