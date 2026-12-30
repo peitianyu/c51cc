@@ -2924,10 +2924,42 @@ static int peephole_thread_cond_jump(List* instrs, int start) {
         if (!chained_target || strcmp(chained_target, target) == 0) return 0;
 
         /* 更新条件跳转的目标 */
+        char old_target[64];
+        snprintf(old_target, sizeof(old_target), "%s", target);
         ListNode* n = ins->args->head;
         for (int k = 0; k < ins->args->len - 1; k++) n = n->next;
         free(n->elem);
         n->elem = strdup(chained_target);
+
+        /* 旧目标标签若已无引用，删除标签及其后的无条件跳转 */
+        if (!label_is_referenced(instrs, old_target)) {
+            for (int j = 0; j < instrs->len; j++) {
+                AsmInstr* li = (AsmInstr*)list_get(instrs, j);
+                char lname[64];
+                if (!get_label_name(li, lname, sizeof(lname))) continue;
+                if (strcmp(lname, old_target) != 0) continue;
+                if (!is_local_label(li->op)) break;
+                bool no_fallthrough = false;
+                if (j > 0) {
+                    AsmInstr* pj = (AsmInstr*)list_get(instrs, j - 1);
+                    if (pj && pj->op &&
+                        (strcmp(pj->op, "SJMP") == 0 || strcmp(pj->op, "LJMP") == 0 ||
+                         strcmp(pj->op, "AJMP") == 0 || strcmp(pj->op, "RET") == 0 ||
+                         strcmp(pj->op, "RETI") == 0))
+                        no_fallthrough = true;
+                }
+                if (no_fallthrough && j + 1 < instrs->len) {
+                    AsmInstr* nj = (AsmInstr*)list_get(instrs, j + 1);
+                    if (nj && nj->op &&
+                        (strcmp(nj->op, "SJMP") == 0 || strcmp(nj->op, "LJMP") == 0 ||
+                         strcmp(nj->op, "AJMP") == 0)) {
+                        remove_instr(instrs, j + 1);
+                    }
+                }
+                remove_instr(instrs, j);
+                break;
+            }
+        }
         return 1;
     }
     return 0;
@@ -3385,6 +3417,10 @@ static void optimize_section(Section* sec) {
             RUN_PEEP(peephole_jump_to_next_label);
 
             RUN_PEEP(peephole_jump_to_following_label_cluster);
+
+            RUN_PEEP(peephole_thread_cond_jump);
+
+            RUN_PEEP(peephole_thread_jump_chain);
 
             RUN_PEEP(peephole_fold_cond_jump);
 

@@ -822,3 +822,13 @@ version: 0.3.16 (c51 SFR/direct 读改写融合, 2026-12-30)
   - Keil 对比总指令 66254 / 65926 = 100.5%（代码 85.0%）
   - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
     sim test-all 全绿
+
+version: 0.3.17 (c51 条件跳转线程化与死标签清理, 2026-12-30)
+  - 启用 peephole_thread_cond_jump / peephole_thread_jump_chain；
+    条件跳转穿透 SJMP/LJMP 链，并在无落空路径时删除失效本地标签+跳转
+  - 修复 121_timer_isr_volatile：仅当前驱为无条件转移时才删除标签后的跳转
+  - c51 suite 汇编指令总数 21641 → 21582；99_sbit_write_read_modify 79→65、
+    86_sbit_expr 110→88
+  - Keil 对比总指令 66216 / 65926 = 100.4%（代码 84.5%）
+  - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
+    sim test-all 全绿
