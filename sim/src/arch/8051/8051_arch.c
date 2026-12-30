@@ -177,14 +177,9 @@ static void arch_pre_step(SimCpu *cpu, Sim *sim)
 static int arch_step(SimCpu *cpu, Sim *sim)
 {
     (void)sim;
-    return mcs51_step((MCS51 *)cpu);
-}
-
-static void arch_tick(SimCpu *cpu, Sim *sim, uint32_t cycles)
-{
     MCS51 *c = (MCS51 *)cpu;
-    (void)sim;
-    c->cycles = cycles;
+    c->cycles++;
+    return mcs51_step(c);
 }
 
 static int arch_poll_interrupt(SimCpu *cpu, Sim *sim)
@@ -297,7 +292,7 @@ static const SimArchOps sim8051_arch_ops = {
     .destroy = arch_destroy,
     .pre_step = arch_pre_step,
     .step = arch_step,
-    .tick = arch_tick,
+    .tick = NULL,
     .poll_interrupt = arch_poll_interrupt,
     .get_pc = arch_get_pc,
     .set_pc = arch_set_pc,

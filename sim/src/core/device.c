@@ -41,6 +41,7 @@ int sim_machine_add_device(SimMachine *m, SimDevice *dev)
         m->device_cap = ncap;
     }
     m->devices[m->device_count++] = dev;
+    if (dev->tick) m->has_device_tick = 1;
     return 0;
 }
 

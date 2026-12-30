@@ -26,20 +26,14 @@
 #define SFR_ACC  0x60
 #define SFR_B    0x70
 
-static uint8_t bank_base(MCS51 *c)
-{
-    uint8_t psw = c->sfr[SFR_PSW];
-    return (uint8_t)(((psw >> 3) & 0x03) * 8);
-}
-
 uint8_t mcs51_ld_reg8(MCS51 *c, int n)
 {
-    return c->iram[(bank_base(c) + n) & 0xFF];
+    return c->iram[(c->sfr[SFR_PSW] & 0x18) + n];
 }
 
 void mcs51_st_reg8(MCS51 *c, int n, uint8_t v)
 {
-    c->iram[(bank_base(c) + n) & 0xFF] = v;
+    c->iram[(c->sfr[SFR_PSW] & 0x18) + n] = v;
 }
 
 static uint8_t getr(MCS51 *c, int n) { return mcs51_ld_reg8(c, n); }
@@ -69,10 +63,11 @@ static void set_ov(MCS51 *c, int v)
 static void set_p(MCS51 *c)
 {
     uint8_t a = c->sfr[SFR_ACC];
-    int p = 0;
-    for (int i = 0; i < 8; i++) p ^= (a >> i) & 1;
-    if (p) c->sfr[SFR_PSW] |= 0x01;
-    else   c->sfr[SFR_PSW] &= (uint8_t)~0x01;
+    a ^= (uint8_t)(a >> 4);
+    a ^= (uint8_t)(a >> 2);
+    a ^= (uint8_t)(a >> 1);
+    if (a & 1) c->sfr[SFR_PSW] |= 0x01;
+    else       c->sfr[SFR_PSW] &= (uint8_t)~0x01;
 }
 
 static uint8_t read_sfr(MCS51 *c, uint8_t addr)
@@ -92,7 +87,13 @@ static void write_sfr(MCS51 *c, uint8_t addr, uint8_t v)
 
 static void set_acc(MCS51 *c, uint8_t v)
 {
-    write_sfr(c, 0xE0, v);
+    c->sfr[SFR_ACC] = v;
+    uint8_t a = v;
+    a ^= (uint8_t)(a >> 4);
+    a ^= (uint8_t)(a >> 2);
+    a ^= (uint8_t)(a >> 1);
+    if (a & 1) c->sfr[SFR_PSW] |= 0x01;
+    else       c->sfr[SFR_PSW] &= (uint8_t)~0x01;
 }
 
 static uint8_t read_direct(MCS51 *c, uint8_t addr)
@@ -168,32 +169,38 @@ static uint16_t pop16(MCS51 *c)
 static uint8_t fetch8(MCS51 *c)
 {
     uint8_t b = c->code[c->pc];
-    c->pc = (uint16_t)((c->pc + 1) & 0xFFFF);
+    c->pc = (uint16_t)(c->pc + 1);
     return b;
 }
 
 static uint16_t fetch16(MCS51 *c)
 {
-    uint8_t hi = fetch8(c);
-    uint8_t lo = fetch8(c);
+    uint16_t pc = c->pc;
+    uint8_t hi = c->code[pc];
+    uint8_t lo = c->code[(uint16_t)(pc + 1)];
+    c->pc = (uint16_t)(pc + 2);
     return (uint16_t)(((uint16_t)hi << 8) | lo);
 }
 
 static uint8_t add8(MCS51 *c, uint8_t a, uint8_t b, int cy)
 {
     int r = (int)a + (int)b + cy;
-    set_cy(c, r > 0xFF);
-    set_ac(c, (((a & 0xF) + (b & 0xF) + cy) > 0xF));
-    set_ov(c, (((a ^ r) & (b ^ r) & 0x80) != 0));
+    uint8_t psw = c->sfr[SFR_PSW] & (uint8_t)~0xC4;
+    if (r > 0xFF) psw |= 0x80;
+    if (((a & 0xF) + (b & 0xF) + cy) > 0xF) psw |= 0x40;
+    if (((a ^ r) & (b ^ r) & 0x80) != 0) psw |= 0x04;
+    c->sfr[SFR_PSW] = psw;
     return (uint8_t)(r & 0xFF);
 }
 
 static uint8_t sub8(MCS51 *c, uint8_t a, uint8_t b, int cy)
 {
     int r = (int)a - (int)b - cy;
-    set_cy(c, r < 0);
-    set_ac(c, (((int)(a & 0xF) - (int)(b & 0xF) - cy) < 0));
-    set_ov(c, (((a ^ b) & (a ^ r) & 0x80) != 0));
+    uint8_t psw = c->sfr[SFR_PSW] & (uint8_t)~0xC4;
+    if (r < 0) psw |= 0x80;
+    if (((int)(a & 0xF) - (int)(b & 0xF) - cy) < 0) psw |= 0x40;
+    if (((a ^ b) & (a ^ r) & 0x80) != 0) psw |= 0x04;
+    c->sfr[SFR_PSW] = psw;
     return (uint8_t)(r & 0xFF);
 }
 
@@ -394,11 +401,9 @@ int mcs51_step(MCS51 *c)
         c->pc = (uint16_t)((acc_get(c) + dptr) & 0xFFFF);
     } else if (op == 0x83) {                /* MOVC A, @A+PC */
         set_acc(c, c->code[(c->pc + acc_get(c)) & 0xFFFF]);
-        set_p(c);
     } else if (op == 0x93) {                /* MOVC A, @A+DPTR */
         uint16_t dptr = (uint16_t)(((uint16_t)c->sfr[SFR_DPH] << 8) | c->sfr[SFR_DPL]);
         set_acc(c, c->code[(dptr + acc_get(c)) & 0xFFFF]);
-        set_p(c);
     } else if (op == 0x90) {                /* MOV DPTR, #imm16 */
         uint8_t hi = fetch8(c);
         uint8_t lo = fetch8(c);
@@ -472,18 +477,14 @@ int mcs51_step(MCS51 *c)
     } else if (op == 0xE5) {                /* MOV A, direct */
         uint8_t addr = fetch8(c);
         set_acc(c, read_direct(c, addr));
-        set_p(c);
     } else if (op == 0xE6 || op == 0xE7) {  /* MOV A, @Ri */
         uint8_t ri = getr(c, op - 0xE6);
         set_acc(c, c->iram[ri]);
-        set_p(c);
     } else if (op >= 0xE8 && op <= 0xEF) {  /* MOV A, Rn */
         int n = op - 0xE8;
         set_acc(c, getr(c, n));
-        set_p(c);
     } else if (op == 0x74) {                /* MOV A, #imm */
         set_acc(c, fetch8(c));
-        set_p(c);
     } else if (op == 0xF5) {                /* MOV direct, A */
         uint8_t addr = fetch8(c);
         write_direct(c, addr, acc_get(c));
@@ -497,7 +498,6 @@ int mcs51_step(MCS51 *c)
         set_acc(c, 0);
     } else if (op == 0xF4) {                /* CPL A */
         set_acc(c, (uint8_t)(~acc_get(c)));
-        set_p(c);
     } else if (op == 0xC4) {                /* SWAP A */
         uint8_t a = acc_get(c);
         set_acc(c, (uint8_t)(((a << 4) | (a >> 4)) & 0xFF));
@@ -506,19 +506,16 @@ int mcs51_step(MCS51 *c)
         uint8_t v = read_direct(c, addr);
         write_direct(c, addr, acc_get(c));
         set_acc(c, v);
-        set_p(c);
     } else if (op == 0xC6 || op == 0xC7) {  /* XCH A, @Ri */
         uint8_t ri = getr(c, op - 0xC6);
         uint8_t v = c->iram[ri];
         c->iram[ri] = acc_get(c);
         set_acc(c, v);
-        set_p(c);
     } else if (op >= 0xC8 && op <= 0xCF) {  /* XCH A, Rn */
         int n = op - 0xC8;
         uint8_t v = getr(c, n);
         setr(c, n, acc_get(c));
         set_acc(c, v);
-        set_p(c);
     } else if (op == 0xD6 || op == 0xD7) {  /* XCHD A, @Ri */
         uint8_t ri = getr(c, op - 0xD6);
         uint8_t v = c->iram[ri];
@@ -545,13 +542,11 @@ int mcs51_step(MCS51 *c)
     } else if (op == 0xE0) {                /* MOVX A, @DPTR */
         uint16_t dptr = (uint16_t)(((uint16_t)c->sfr[SFR_DPH] << 8) | c->sfr[SFR_DPL]);
         set_acc(c, c->xram[dptr]);
-        set_p(c);
     } else if (op == 0xE2 || op == 0xE3) {  /* MOVX A, @Ri */
         uint8_t ri = getr(c, op - 0xE2);
         uint8_t p2 = read_sfr(c, 0xA0);
         uint16_t addr = (uint16_t)(((uint16_t)p2 << 8) | ri);
         set_acc(c, c->xram[addr]);
-        set_p(c);
     } else if (op == 0xF0) {                /* MOVX @DPTR, A */
         uint16_t dptr = (uint16_t)(((uint16_t)c->sfr[SFR_DPH] << 8) | c->sfr[SFR_DPL]);
         c->xram[dptr] = acc_get(c);
@@ -599,7 +594,6 @@ int mcs51_step(MCS51 *c)
                     (lo == 6) ? c->iram[getr(c, 0)] :
                     (lo == 7) ? c->iram[getr(c, 1)] : getr(c, lo - 8);
         set_acc(c, add8(c, acc_get(c), v, 0));
-        set_p(c);
     } else if (op >= 0x34 && op <= 0x3F) {  /* ADDC A, src */
         uint8_t lo = (uint8_t)(op & 0x0F);
         uint8_t v = (lo == 4) ? fetch8(c) :
@@ -608,7 +602,6 @@ int mcs51_step(MCS51 *c)
                     (lo == 7) ? c->iram[getr(c, 1)] : getr(c, lo - 8);
         uint8_t cy = (uint8_t)get_cy(c);
         set_acc(c, add8(c, acc_get(c), v, cy));
-        set_p(c);
     } else if (op >= 0x44 && op <= 0x4F) {  /* ORL A, src */
         uint8_t lo = (uint8_t)(op & 0x0F);
         uint8_t v = (lo == 4) ? fetch8(c) :
@@ -616,7 +609,6 @@ int mcs51_step(MCS51 *c)
                     (lo == 6) ? c->iram[getr(c, 0)] :
                     (lo == 7) ? c->iram[getr(c, 1)] : getr(c, lo - 8);
         set_acc(c, (uint8_t)(acc_get(c) | v));
-        set_p(c);
     } else if (op >= 0x54 && op <= 0x5F) {  /* ANL A, src */
         uint8_t lo = (uint8_t)(op & 0x0F);
         uint8_t v = (lo == 4) ? fetch8(c) :
@@ -624,7 +616,6 @@ int mcs51_step(MCS51 *c)
                     (lo == 6) ? c->iram[getr(c, 0)] :
                     (lo == 7) ? c->iram[getr(c, 1)] : getr(c, lo - 8);
         set_acc(c, (uint8_t)(acc_get(c) & v));
-        set_p(c);
     } else if (op >= 0x64 && op <= 0x6F) {  /* XRL A, src */
         uint8_t lo = (uint8_t)(op & 0x0F);
         uint8_t v = (lo == 4) ? fetch8(c) :
@@ -632,7 +623,6 @@ int mcs51_step(MCS51 *c)
                     (lo == 6) ? c->iram[getr(c, 0)] :
                     (lo == 7) ? c->iram[getr(c, 1)] : getr(c, lo - 8);
         set_acc(c, (uint8_t)(acc_get(c) ^ v));
-        set_p(c);
     } else if (op >= 0x94 && op <= 0x9F) {  /* SUBB A, src */
         uint8_t lo = (uint8_t)(op & 0x0F);
         uint8_t v = (lo == 4) ? fetch8(c) :
@@ -641,14 +631,25 @@ int mcs51_step(MCS51 *c)
                     (lo == 7) ? c->iram[getr(c, 1)] : getr(c, lo - 8);
         uint8_t cy = (uint8_t)get_cy(c);
         set_acc(c, sub8(c, acc_get(c), v, cy));
-        set_p(c);
     } else {
         /* 未定义 opcode: 与 sim8051.py 一致 → halt */
         c->halted = 1;
     }
 
-    if (!c->in_isr && c->timer)
-        sim_timer8051_tick(c->timer);
-    check_interrupts(c);
+    if (!c->in_isr && c->timer) {
+        if (c->sfr[SFR_TCON] & 0x50) {
+            sim_timer8051_tick(c->timer);
+        } else {
+            /* 两路定时器均停止: 只推进预分频相位 (保持与完整 tick 一致) */
+            SimTimer8051 *t = c->timer;
+            uint8_t auxr = c->sfr[SFR_AUXR];
+            int p0 = (auxr & 0x80) ? 1 : 12;
+            int p1 = (auxr & 0x40) ? 1 : 12;
+            if (++t->t0_sub >= p0) t->t0_sub = 0;
+            if (++t->t1_sub >= p1) t->t1_sub = 0;
+        }
+    }
+    if ((c->sfr[SFR_IE] & 0x80) || c->irq_inhibit)
+        check_interrupts(c);
     return !c->halted;
 }

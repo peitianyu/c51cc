@@ -181,6 +181,7 @@ struct SimMachine {
     SimDevice **devices;
     int device_count;
     int device_cap;
+    int has_device_tick;    /* 是否有设备实现了 tick 回调 */
 };
 
 /* ---------------------------------------------------------------- */

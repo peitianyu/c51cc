@@ -98,7 +98,8 @@ int sim_step(Sim *s)
     if (ops->tick) ops->tick(s->cpu, s, (uint32_t)s->cycles);
     if (s->machine && s->machine->tick)
         s->machine->tick(&s->mach, (uint32_t)s->cycles);
-    sim_machine_tick_devices(&s->mach, (uint32_t)s->cycles);
+    if (s->mach.has_device_tick)
+        sim_machine_tick_devices(&s->mach, (uint32_t)s->cycles);
 
     SimStopReason st = SIM_STOP_NONE;
     if (ops->stop_check) ops->stop_check(s->cpu, s, &st);
