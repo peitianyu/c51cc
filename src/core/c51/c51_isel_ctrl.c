@@ -790,6 +790,95 @@ void emit_br(ISelContext* isel, Instr* ins) {
     free(l_skip_true);
 }
 
+static int count_uses_in_func(Func* f, ValueName v) {
+    int cnt = 0;
+    if (!f || v <= 0) return 0;
+    for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+        Block* blk = iter_next(&bit);
+        if (!blk) continue;
+        for (int pass = 0; pass < 2; pass++) {
+            List* lst = pass == 0 ? blk->phis : blk->instrs;
+            if (!lst) continue;
+            for (Iter it = list_iter(lst); !iter_end(it);) {
+                Instr* ins = iter_next(&it);
+                if (ins && instr_uses_value(ins, v)) cnt++;
+            }
+        }
+    }
+    return cnt;
+}
+
+static Instr* find_def_in_block_instrs(Instr** instrs, int n, ValueName v) {
+    if (!instrs || v <= 0) return NULL;
+    for (int i = 0; i < n; i++) {
+        Instr* ins = instrs[i];
+        if (ins && ins->dest == v) return ins;
+    }
+    return NULL;
+}
+
+/* 识别 SFR/direct 变量读改写: x = x op const; store x, v -> ANL/ORL/XRL direct,#imm */
+void precompute_sfr_rmw(ISelContext* isel, Instr** instrs, int n) {
+    if (!isel || !isel->ctx || !isel->ctx->current_func || !instrs) return;
+    Func* f = isel->ctx->current_func;
+    for (int i = 0; i < n; i++) {
+        Instr* st = instrs[i];
+        if (!st || st->op != IROP_STORE || !st->args || st->args->len < 2) continue;
+        ValueName ptr = *(ValueName*)list_get(st->args, 0);
+        ValueName val = *(ValueName*)list_get(st->args, 1);
+        if (ptr <= 0 || val <= 0) continue;
+        int ssz = st->mem_type ? c51_abi_type_size(st->mem_type) : 1;
+        if (ssz != 1) continue;
+        Instr* dval = find_def_in_block_instrs(instrs, n, val);
+        if (!dval || (dval->op != IROP_AND && dval->op != IROP_OR && dval->op != IROP_XOR))
+            continue;
+        if (count_uses_in_func(f, val) != 1) continue;
+        int64_t imm = 0;
+        ValueName load_val = 0;
+        bool have = false;
+        if (dval->labels && dval->labels->len > 0) {
+            const char* tag = (const char*)list_get(dval->labels, 0);
+            if (tag && strcmp(tag, "imm") == 0) {
+                imm = dval->imm.ival;
+                if (dval->args && dval->args->len >= 1)
+                    load_val = *(ValueName*)list_get(dval->args, 0);
+                have = (load_val > 0);
+            }
+        } else if (dval->args && dval->args->len >= 2) {
+            ValueName a0 = *(ValueName*)list_get(dval->args, 0);
+            ValueName a1 = *(ValueName*)list_get(dval->args, 1);
+            Instr* d0 = find_def_in_block_instrs(instrs, n, a0);
+            Instr* d1 = find_def_in_block_instrs(instrs, n, a1);
+            if (d0 && d0->op == IROP_CONST) { imm = d0->imm.ival; load_val = a1; have = true; }
+            else if (d1 && d1->op == IROP_CONST) { imm = d1->imm.ival; load_val = a0; have = true; }
+        }
+        if (!have || load_val <= 0) continue;
+        Instr* ldef = find_def_in_block_instrs(instrs, n, load_val);
+        if (!ldef || ldef->op != IROP_LOAD || !ldef->args || ldef->args->len < 1) continue;
+        if (*(ValueName*)list_get(ldef->args, 0) != ptr) continue;
+        if (count_uses_in_func(f, load_val) != 1) continue;
+
+        const char* sym = NULL;
+        Instr* pdef = find_def_instr_in_func(f, ptr);
+        if (pdef && pdef->op == IROP_ADDR && pdef->labels && pdef->labels->len > 0) {
+            sym = (const char*)list_get(pdef->labels, 0);
+        }
+        if (!sym && st->labels && st->labels->len > 0) {
+            sym = (const char*)list_get(st->labels, 0);
+        }
+        if (!sym) continue;
+        if (sym[0] == '@') sym++;
+        SectionKind sec = get_symbol_section_kind(isel, sym);
+        if (sec == SEC_XDATA || sec == SEC_CODE) continue;
+
+        const char* opname = (dval->op == IROP_AND) ? "ANL" :
+                             (dval->op == IROP_OR) ? "ORL" : "XRL";
+        sfr_rmw_store_put(isel, st, opname, sym, (int)(imm & 0xFF));
+        dval->op = IROP_NOP;
+        ldef->op = IROP_NOP;
+    }
+}
+
 void precompute_sbit_br(ISelContext* isel, Instr** instrs, int n) {
     if (!isel || !instrs || n <= 0) return;
     for (int i = 0; i < n; i++) {

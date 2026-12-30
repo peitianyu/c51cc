@@ -62,6 +62,7 @@ typedef struct ISelContext {
 
     /* 记录 sbit = !sbit 模式的 STORE 指令对应的 bit 名（用于优化 CPL） */
     Dict* sbit_cpl_stores; /* key: Instr* ptr string, value: char* (bit name) */
+    Dict* sfr_rmw_stores;  /* key: Instr* ptr string, value: SfrRmwInfo* */
 
     /* 当前指令期间分配的临时寄存器 (指令结束统一释放, 避免溢出重载泄漏) */
     int temp_alloc_regs[32];

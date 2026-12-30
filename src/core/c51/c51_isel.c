@@ -996,6 +996,7 @@ void isel_block(ISelContext* isel, Block* block) {
     }
 
     precompute_sbit_br(isel, instrs, num_instrs);
+    precompute_sfr_rmw(isel, instrs, num_instrs);
     precompute_sbit_cpl(isel, instrs, num_instrs);
     precompute_br_simplify(isel, instrs, num_instrs);
 
@@ -1123,6 +1124,7 @@ void isel_function(C51GenContext* ctx, Func* func) {
     isel.br_bitinfo = make_dict(NULL);
     isel.br_invert = make_dict(NULL);
     isel.sbit_cpl_stores = make_dict(NULL);
+    isel.sfr_rmw_stores = make_dict(NULL);
     isel.last_const_reg = -100;
     isel.last_const_val = 0;
     isel.last_const_size = 0;
@@ -1192,6 +1194,10 @@ void isel_function(C51GenContext* ctx, Func* func) {
     if (isel.sbit_cpl_stores) {
         dict_free(isel.sbit_cpl_stores, free);
         isel.sbit_cpl_stores = NULL;
+    }
+    if (isel.sfr_rmw_stores) {
+        dict_free(isel.sfr_rmw_stores, free);
+        isel.sfr_rmw_stores = NULL;
     }
 
     linscan_destroy(lsc);

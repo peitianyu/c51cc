@@ -813,3 +813,12 @@ version: 0.3.15 (c51 旋转循环归纳比较 + NE 比较安全操作数, 2026-1
   - Keil 对比总指令 66299 / 65926 = 100.6%（代码 85.3%）
   - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
     sim test-all 全绿
+
+version: 0.3.16 (c51 SFR/direct 读改写融合, 2026-12-30)
+  - 新增 ANL/ORL/XRL direct,#imm 编码支持（0x53/0x43/0x63）
+  - precompute_sfr_rmw: 识别 x = x op const; store x, v 模式，直接生成
+    ANL/ORL/XRL direct,#imm，省去 load/op/store 寄存器中转
+  - c51 suite 汇编指令总数 21686 → 21641；97_sfr_mask_write 53、116_sfr_rmw_ops 97
+  - Keil 对比总指令 66254 / 65926 = 100.5%（代码 85.0%）
+  - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
+    sim test-all 全绿

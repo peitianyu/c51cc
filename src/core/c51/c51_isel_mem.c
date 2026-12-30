@@ -2028,6 +2028,13 @@ static bool resolve_direct_mem_symbol(ISelContext* isel, Instr* ins, ValueName p
 }
 
 void emit_store(ISelContext* isel, Instr* ins) {
+    SfrRmwInfo* rmw = sfr_rmw_store_get(isel, ins);
+    if (rmw) {
+        char imm[16];
+        snprintf(imm, sizeof(imm), "#%d", rmw->imm & 0xFF);
+        isel_emit(isel, rmw->op, rmw->sym, imm, instr_to_ssa_str(ins));
+        return;
+    }
     ValueName ptr = -1, val = -1;
     if (ins->args && ins->args->len > 0) {
         ptr = *(ValueName*)list_get(ins->args, 0);

@@ -32,6 +32,14 @@ void br_bitinfo_put(ISelContext* isel, Instr* br, const char* bit, bool invert);
 BrBitInfo* br_bitinfo_get(ISelContext* isel, Instr* br);
 void sbit_cpl_store_put(ISelContext* isel, Instr* store, const char* bit);
 const char* sbit_cpl_store_get(ISelContext* isel, Instr* store);
+typedef struct SfrRmwInfo {
+    char op[4];
+    char sym[128];
+    int imm;
+} SfrRmwInfo;
+void sfr_rmw_store_put(ISelContext* isel, Instr* store, const char* op, const char* sym, int imm);
+SfrRmwInfo* sfr_rmw_store_get(ISelContext* isel, Instr* store);
+void precompute_sfr_rmw(ISelContext* isel, Instr** instrs, int n);
 
 int reg_index_from_name(const char* s);
 int alloc_temp_reg(ISelContext* isel, ValueName val, int size);

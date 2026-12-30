@@ -72,6 +72,24 @@ const char* sbit_cpl_store_get(ISelContext* isel, Instr* store) {
     return (const char*)dict_get(isel->sbit_cpl_stores, buf);
 }
 
+void sfr_rmw_store_put(ISelContext* isel, Instr* store, const char* op, const char* sym, int imm) {
+    if (!isel || !isel->sfr_rmw_stores || !store || !op || !sym) return;
+    SfrRmwInfo* info = malloc(sizeof(*info));
+    if (!info) return;
+    snprintf(info->op, sizeof(info->op), "%s", op);
+    snprintf(info->sym, sizeof(info->sym), "%s", sym);
+    info->imm = imm & 0xFF;
+    char* key = instr_ptr_key(store);
+    dict_put(isel->sfr_rmw_stores, key, info);
+}
+
+SfrRmwInfo* sfr_rmw_store_get(ISelContext* isel, Instr* store) {
+    if (!isel || !isel->sfr_rmw_stores || !store) return NULL;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%p", (const void*)store);
+    return (SfrRmwInfo*)dict_get(isel->sfr_rmw_stores, buf);
+}
+
 int reg_index_from_name(const char* s) {
     if (!s) return -1;
     if (s[0] == 'R' && s[1] >= '0' && s[1] <= '7' && s[2] == '\0') {

@@ -97,6 +97,7 @@ typedef struct {
 	unsigned char direct_acc_opcode;
 	int supports_carry_bit;
 	int supports_direct_acc;
+	unsigned char direct_imm_opcode;
 } AluEncoding;
 
 typedef struct {
@@ -182,9 +183,9 @@ static const AluEncoding alu_encodings[] = {
 	{"ADD", 0x24, 0x25, 0x28, 0x26, 0x27, 0x00, 0x00, 0, 0},
 	{"ADDC", 0x34, 0x35, 0x38, 0x36, 0x37, 0x00, 0x00, 0, 0},
 	{"SUBB", 0x94, 0x95, 0x98, 0x96, 0x97, 0x00, 0x00, 0, 0},
-	{"ANL", 0x54, 0x55, 0x58, 0x56, 0x57, 0x82, 0x52, 1, 1},
-	{"ORL", 0x44, 0x45, 0x48, 0x46, 0x47, 0x72, 0x42, 1, 1},
-	{"XRL", 0x64, 0x65, 0x68, 0x66, 0x67, 0x00, 0x62, 0, 1},
+	{"ANL", 0x54, 0x55, 0x58, 0x56, 0x57, 0x82, 0x52, 1, 1, 0x53},
+	{"ORL", 0x44, 0x45, 0x48, 0x46, 0x47, 0x72, 0x42, 1, 1, 0x43},
+	{"XRL", 0x64, 0x65, 0x68, 0x66, 0x67, 0x00, 0x62, 0, 1, 0x63},
 	{NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 };
 
@@ -932,6 +933,8 @@ static int size_alu_view(const InstrView *view)
 	}
 	if (entry->supports_carry_bit && operand_kind(view->arg1) == OPERAND_KIND_CARRY) return 2;
 	if (entry->supports_direct_acc && operand_kind(view->arg2) == OPERAND_KIND_ACC) return 2;
+	if (entry->direct_imm_opcode && operand_kind(view->arg1) == OPERAND_KIND_OTHER
+	    && operand_kind(view->arg2) == OPERAND_KIND_IMMEDIATE) return 3;
 	return 0;
 }
 
@@ -1463,6 +1466,13 @@ static int encode_alu(EncodeState *state, const InstrView *view, unsigned char *
 	if (entry->supports_direct_acc && operand_kind(view->arg2) == OPERAND_KIND_ACC) {
 		out[view->pc - state->start_offset] = entry->direct_acc_opcode;
 		if (!eval_direct(state, view->arg1, &expr) || !emit_abs8_or_reloc(state, out, view->pc + 1, view->ins, &expr)) return -1;
+		return view->size;
+	}
+	if (entry->direct_imm_opcode && operand_kind(view->arg1) == OPERAND_KIND_OTHER
+	    && operand_kind(view->arg2) == OPERAND_KIND_IMMEDIATE) {
+		out[view->pc - state->start_offset] = entry->direct_imm_opcode;
+		if (!eval_direct(state, view->arg1, &expr) || !emit_abs8_or_reloc(state, out, view->pc + 1, view->ins, &expr)) return -1;
+		if (!eval_immediate(state, view->arg2, &expr) || !emit_abs8_or_reloc(state, out, view->pc + 2, view->ins, &expr)) return -1;
 		return view->size;
 	}
 	return -1;
