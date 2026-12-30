@@ -2,23 +2,23 @@
 # -*- coding: utf-8 -*-
 """irsim — 统一仿真器通用 IR/SSA 层 (解析 + 解释执行 + 测试运行)。
 
-由 simssa.py 演进：支持 TargetModel (8051 / mcs251 / 未来 riscv)、
+由旧 simssa.py 演进并合并为唯一实现：支持 TargetModel (8051 / mcs251 / 未来 riscv)、
 地址空间限定符 (@xdata/@code)、SFR/sbit 声明、端序与指针宽度参数化。
 
 黑盒验证: c251cc -O1 -ssa 编译 C 源 → 解析 SSA 文本 → 逐指令解释执行
 → 取 main() 返回值。独立于 C251 后端验证 SSA (前端 + 优化器) 语义正确性。
 
 用法:
-  python simssa/simssa.py test/ssa/add_int.c         # 单个文件
-  python simssa/simssa.py a.c b.c                    # 多文件 (多编译单元)
-  python simssa/simssa.py --suite                    # 跑 test/suite 全部
-  python simssa/simssa.py --execute                  # 跑 test/execute 全部
-  python simssa/simssa.py --ssa                      # 跑 test/ssa 全部
-  python simssa/simssa.py --filter "0[0-5]"          # 过滤
-  python simssa/simssa.py --O0|--O1|--O2             # 优化级别 (默认 -O1)
-  python simssa/simssa.py --before                   # 仿真优化前 SSA
-  python simssa/simssa.py --trace                    # 打印执行 trace
-  python simssa/simssa.py --strict                   # 未定义值/未知符号报错
+  python sim/ir/irsim.py test/ssa/add_int.c         # 单个文件
+  python sim/ir/irsim.py a.c b.c                    # 多文件 (多编译单元)
+  python sim/ir/irsim.py --suite                    # 跑 test/suite 全部
+  python sim/ir/irsim.py --execute                  # 跑 test/execute 全部
+  python sim/ir/irsim.py --ssa                      # 跑 test/ssa 全部
+  python sim/ir/irsim.py --filter "0[0-5]"          # 过滤
+  python sim/ir/irsim.py --O0|--O1|--O2             # 优化级别 (默认 -O1)
+  python sim/ir/irsim.py --before                   # 仿真优化前 SSA
+  python sim/ir/irsim.py --trace                    # 打印执行 trace
+  python sim/ir/irsim.py --strict                   # 未定义值/未知符号报错
 
 期望值约定:
   suite/ssa: 源码 `/* EXPECT N */`、`return EXPR; /* N */`、`// expect N` 注释;

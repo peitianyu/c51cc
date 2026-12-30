@@ -94,7 +94,7 @@ void block_label_name(char* out, size_t out_len, int id);
 
 /* 32-bit long 支持 */
 int c51_iram_used(C51GenContext* ctx);
-void c51_long_reserve_scratch(C51GenContext* ctx);
+void c51_long_reserve_scratch(C51GenContext* ctx, bool need_swsp);
 void c51_long_ensure_scratch(ISelContext* isel);
 void c51_long_copy_imm_to_dest(ISelContext* isel, Instr* ins, Instr* next, int64_t imm, int width);
 void c51_long_scratch_ref(int offset, char* out, size_t n);
@@ -124,6 +124,7 @@ void c51_long_emit_cmp(ISelContext* isel, Instr* ins, Instr* next,
 int c51_isr_scratch_flags(ISelContext* isel, Func* func);
 void c51_isr_emit_scratch_save(ISelContext* isel, Func* func, int flags, bool save);
 bool c51_call_edge_is_recursive(ISelContext* isel, Func* caller, const char* callee_name);
+bool c51_unit_has_recursion(SSAUnit* unit);
 bool c51_func_is_recursive(ISelContext* isel, Func* func);
 bool c51_name_is_recursive(ISelContext* isel, const char* fname);
 int c51_rec_slot_for_func(ISelContext* isel, Func* func);

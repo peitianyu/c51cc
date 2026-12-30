@@ -58,7 +58,10 @@ def sim_with_timeout(fn, *args):
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old)
 
-C51CC = os.environ.get("C51CC", os.path.join(os.path.dirname(os.path.abspath(__file__)), "c51cc_clang"))
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_c51cc = os.path.join(_ROOT, ".tmp", "build", "c51cc")
+C51CC = os.environ.get("C51CC", _c51cc if os.path.exists(_c51cc)
+                       else os.path.join(_ROOT, "scripts", "c51cc_clang"))
 SDCC = os.environ.get("SDCC", os.path.expanduser("~/ws/sdcc-4.5.0+dfsg/bin/sdcc"))
 SDCC_HOME = os.environ.get("SDCC_HOME", os.path.expanduser("~/ws/sdcc-4.5.0+dfsg"))
 WORK = os.environ.get("WORK", os.path.expanduser("~/ws/hexcmp"))

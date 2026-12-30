@@ -103,11 +103,18 @@ int sim_load_bin(Sim *s, const char *path, uint32_t addr)
     if (!ops || !ops->write_mem) return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    uint8_t buf[0x10000];
-    size_t n = fread(buf, 1, sizeof(buf), f);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long sz = ftell(f);
+    if (sz <= 0) { fclose(f); return -1; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return -1; }
+    size_t n = fread(buf, 1, (size_t)sz, f);
     fclose(f);
-    if (n == 0) return -1;
-    if (ops->write_mem(s->cpu, SIM_SPACE_CODE, addr, buf, n) != 0) return -1;
+    if (n == 0) { free(buf); return -1; }
+    int rc = ops->write_mem(s->cpu, SIM_SPACE_CODE, addr, buf, n);
+    free(buf);
+    if (rc != 0) return -1;
     if (addr == 0 && ops->set_code_range)
         ops->set_code_range(s->cpu, 0, (uint32_t)(n - 1));
     return 0;

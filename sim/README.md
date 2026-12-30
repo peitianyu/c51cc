@@ -20,7 +20,7 @@
 - **Phase 5（首版）已完成**：`sim/target/target.py` TargetModel（8051/mcs251/
   riscv32/riscv64）+ `sim/ir/irsim.py`（由 simssa 演进，支持 `--target`、
   `@xdata/@code`、`@mem=N` 内存宽度、SFR/sbit、端序/指针宽度参数化）；
-  `simssa/simssa.py` 保留为兼容入口。
+  `sim/ir/irsim.py` 为唯一 IR/SSA 仿真入口（旧 `simssa/` 已合并移除）。
   - IR suite（mcs251/8051）：85 OK / 0 FAIL（46 无 EXPECT + 2 硬件中断 SKIP）
   - IR execute：mcs251 106 OK / 0 FAIL（0041 慢基线 SKIP）；8051 104 OK
     （0039-sizeof/0106-bnot 为 c51 已知不适用项）
@@ -39,13 +39,21 @@
   `mcs251_soc_cycle` 顺序注册到机器，行为与回归逐项一致（251 functional
   103 PASS、suite 133 OK、execute 106 PASS；8051 差分 133/133、104/104）。
   `devices/stc32g_soc.c` 仅保留机器胶水（设备绑定、XFR 写副作用、中断控制器）。
-- **Phase 6 已完成（最小验证 + 扩展）**：`sim/arch/riscv` 支持 RV32I 基础整数
-  指令、RV32C 压缩指令常用子集、Zicsr/CSR、M/S/U 特权级、trap/mret、
+- **Phase 6 已完成（最小验证 + 扩展）**：`sim/arch/riscv` 支持 RV32IM 基础整数
+  与乘除指令、RV32C 压缩指令整数子集、Zicsr/CSR、M/S/U 特权级、trap/mret、
   ECALL/EBREAK、Sv32 两级页表翻译；`sim/soc/riscv_virt` 挂接 RAM
   @ 0x10000000、CLINT @ 0x02000000、UART16550 @ 0x20000000（经 `SimBus`
   Region 注册）；core 新增 ELF32/ELF64 加载（`sim_load_elf`，`sim_load_firmware`
-  自动识别）；`tests/test_riscv.py` 14 项验证全部通过（含 CSR/trap/RVC/UART
-  loopback/CLINT 定时器中断/Sv32 MMU/ELF32/ELF64）。
+  自动识别）；`tests/test_riscv.py` 16 项验证全部通过（含 CSR/trap/RVC/UART
+  loopback/CLINT 定时器中断/Sv32 MMU/RV32M 乘除/ELF32/ELF64）。
+- **已知限制**：
+  - RISC-V 仅 RV32（无 RV64/F/D/PMP/PLIC/AMO），RV32C 仅整数子集，ELF 仅加载
+    `PT_LOAD` 段（无重定位/符号/共享库），`disasm` 未实现；CLINT `mtime` 每指令 +1
+    （非真实周期表）。
+  - 8051/251 为逐指令周期计数模型，不做逐周期精确时序；SFR/XFR 设备通过寄存器
+    窗口指针接线（非完整 MMIO Region）。
+  - 旧纯 Python 8051 解释器保留在 `scripts/sim8051.py` 作差分 oracle/回退
+    （`SIM8051_BACKEND=python`）；旧 `sim251/` 保留为兼容入口。
 
 ## 构建
 
@@ -56,7 +64,9 @@ make debug      # -> ./c51sim_o0
 make test-251   # 用 ./c51sim 跑现有 251 functional + suite + execute
 make test-8051  # C 8051 后端 vs 旧 scripts/sim8051.py 全状态差分
 make test-ir    # IR/SSA 仿真 (mcs251) + IR vs 机器仿真 oracle
-make test-riscv # RV32I 最小后端接口验证
+make test-riscv # RV32IM(+C/CSR/trap/Sv32/ELF/MMIO) 后端验证
+make test-periph # STC32G 外设模型测试 (sim251/tests/periph/*)
+make test-all   # 上述全部回归
 ```
 
 ## 目录

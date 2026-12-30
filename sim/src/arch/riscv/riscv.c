@@ -1,7 +1,7 @@
-/* riscv.c — RV32I + C 扩展 / CSR / trap / Sv32 MMU 最小实现
+/* riscv.c — RV32IM + C 扩展 / CSR / trap / Sv32 MMU 最小实现
  *
  * 支持:
- *   - RV32I 基础整数指令 + Zicsr (CSRRW/CSRRS/CSRRC/立即数形式)
+ *   - RV32IM 基础整数/乘除指令 + Zicsr (CSRRW/CSRRS/CSRRC/立即数形式)
  *   - C 扩展 (16 位压缩指令常用子集)
  *   - M/S/U 特权级状态, MRET, ECALL/EBREAK, 非法指令/缺页/定时器中断 trap
  *   - Sv32 两级页表地址翻译 (satp.MODE=1, S/U 模式生效)
@@ -71,7 +71,7 @@ static inline void rv_wr(RV32 *c, int rd, uint32_t v)
 static uint32_t rv_csr_read(RV32 *c, uint32_t addr)
 {
     switch (addr) {
-    case RV_CSR_MISA:     return (1u << 30) | (1u << 8) | (1u << 2); /* RV32IC */
+    case RV_CSR_MISA:     return (1u << 30) | (1u << 12) | (1u << 8) | (1u << 2); /* RV32IMC */
     case RV_CSR_MCYCLE:
     case RV_CSR_CYCLE:    return (uint32_t)c->cycles;
     case RV_CSR_MINSTRET:
@@ -614,9 +614,32 @@ int rv32_step(RV32 *c)
         rv_wr(c, rd, r);
         break;
     }
-    case 0x33: { /* OP */
+    case 0x33: { /* OP (+ M 扩展: funct7=1) */
         uint32_t a = c->x[rs1], b = c->x[rs2];
         uint32_t r = 0;
+        if (funct7 == 0x01) {   /* RV32M: MUL/DIV/REM 系列 */
+            int32_t sa = (int32_t)a, sb = (int32_t)b;
+            switch (funct3) {
+            case 0: r = a * b; break;                                    /* MUL */
+            case 1: r = (uint32_t)(((int64_t)sa * (int64_t)sb) >> 32); break; /* MULH */
+            case 2: r = (uint32_t)(((int64_t)sa * (int64_t)(uint64_t)b) >> 32); break; /* MULHSU */
+            case 3: r = (uint32_t)(((uint64_t)a * (uint64_t)b) >> 32); break; /* MULHU */
+            case 4:                                                      /* DIV */
+                if (b == 0) r = 0xFFFFFFFFu;
+                else if (sa == (int32_t)0x80000000u && sb == -1) r = 0x80000000u;
+                else r = (uint32_t)(sa / sb);
+                break;
+            case 5: r = b ? (a / b) : 0xFFFFFFFFu; break;                /* DIVU */
+            case 6:                                                      /* REM */
+                if (b == 0) r = a;
+                else if (sa == (int32_t)0x80000000u && sb == -1) r = 0;
+                else r = (uint32_t)(sa % sb);
+                break;
+            case 7: r = b ? (a % b) : a; break;                          /* REMU */
+            }
+            rv_wr(c, rd, r);
+            break;
+        }
         switch (funct3) {
         case 0: r = (funct7 & 0x20) ? (a - b) : (a + b); break;
         case 1: r = a << (b & 31); break;

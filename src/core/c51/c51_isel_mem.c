@@ -84,6 +84,8 @@ static void store_spilled_mem_result(ISelContext* isel, Instr* ins, int reg, int
     emit_store_spilled_result(isel, ins->dest, reg, size, ins);
 }
 
+static const char* addr_def_symbol(ISelContext* isel, ValueName v);
+
 static bool addr_value_needs_materialization(ISelContext* isel, ValueName value) {
     if (!isel || !isel->ctx || !isel->ctx->current_func || value <= 0) return true;
     bool has_use = false;
@@ -104,12 +106,14 @@ static bool addr_value_needs_materialization(ISelContext* isel, ValueName value)
                         /* Direct load/store use: OK, no materialization needed for this use */
                     } else if (user->op == IROP_OFFSET && index == 0
                                && user->args->len >= 2) {
-                        /* OFFSET(value, const, scale): foldable if OFFSET result itself
-                           is only used by LOAD/STORE as pointer */
+                        /* OFFSET(value, idx, scale): foldable if OFFSET result
+                           is only used by LOAD/STORE pointer; dynamic idx also OK
+                           when value is ADDR(sym) (emit_offset resolves symbol). */
                         int64_t dummy = 0;
                         bool idx_const = offset_imm_const(isel, user, &dummy);
-                        if (idx_const && !addr_value_needs_materialization(isel, user->dest)) {
-                            /* OFFSET result only used by load/store �?foldable */
+                        if (!addr_value_needs_materialization(isel, user->dest) &&
+                            (idx_const || addr_def_symbol(isel, value))) {
+                            /* foldable */
                         } else {
                             return true;
                         }
@@ -1133,11 +1137,31 @@ static bool emit_store_to_pointer_value(ISelContext* isel, Instr* ins, ValueName
     int ptr_space = resolve_ptr_space(isel, ptr, ptr_type);
 
     char vbytes[4][192];
-    /* 始终暂存值字节到固定暂存区, 兼容 XDATA 溢出值及指针 scratch 重叠 */
-    c51_long_ensure_scratch(isel);
-    c51_long_stage_value(isel, val, store_size, 0, ins);
-    for (int b = 0; b < store_size; b++)
-        c51_long_scratch_ref(b, vbytes[b], sizeof(vbytes[b]));
+    bool direct_byte = false;
+    if (store_size == 1) {
+        int64_t immv = 0;
+        if (try_get_value_const(isel, val, &immv)) {
+            snprintf(vbytes[0], sizeof(vbytes[0]), "#%d", (int)(immv & 0xFF));
+            direct_byte = true;
+        } else {
+            int vr = isel_get_value_reg(isel, val);
+            int vsize = get_value_size(isel, val);
+            int rb = (vsize == 2) ? vr + 1 : vr;
+            int pbegin = (ptr_reg >= 0) ? ptr_reg : 99;
+            int pend = (ptr_reg >= 0) ? ptr_reg + ptr_abi_size - 1 : 99;
+            if (vr >= 0 && rb >= 2 && rb < 8 && !(rb >= pbegin && rb <= pend)) {
+                snprintf(vbytes[0], sizeof(vbytes[0]), "R%d", rb);
+                direct_byte = true;
+            }
+        }
+    }
+    if (!direct_byte) {
+        /* 暂存值字节到固定暂存区, 兼容 XDATA 溢出值及指针 scratch 重叠 */
+        c51_long_ensure_scratch(isel);
+        c51_long_stage_value(isel, val, store_size, 0, ins);
+        for (int b = 0; b < store_size; b++)
+            c51_long_scratch_ref(b, vbytes[b], sizeof(vbytes[b]));
+    }
 
     int scratch_reg = -1;
     const char* scratch = NULL;
@@ -1319,7 +1343,16 @@ static bool emit_offset_spilled_fallback(ISelContext* isel, Instr* ins,
     int64_t bimm = 0;
     bool bconst = try_get_value_const(isel, base, &bimm);
     int base_reg = bconst ? -1 : isel_get_value_reg(isel, base);
-    if (bconst) {
+    const char* bsym_direct = bconst ? NULL : addr_def_symbol(isel, base);
+    if (bsym_direct) {
+        char dptr[256];
+        snprintf(dptr, sizeof(dptr), "#%s", bsym_direct);
+        isel_emit(isel, "MOV", "DPTR", dptr, NULL);
+        isel_emit(isel, "MOV", "A", "DPL", NULL);
+        isel_emit(isel, "MOV", r12, "A", NULL);
+        isel_emit(isel, "MOV", "A", "DPH", NULL);
+        isel_emit(isel, "MOV", r13, "A", NULL);
+    } else if (bconst) {
         char lo[16], hi[16];
         snprintf(lo, sizeof(lo), "#%d", (int)(bimm & 0xFF));
         snprintf(hi, sizeof(hi), "#%d", (int)((bimm >> 8) & 0xFF));
@@ -1403,6 +1436,19 @@ static bool emit_offset_spilled_fallback(ISelContext* isel, Instr* ins,
     isel_emit(isel, "MOV", "A", r13, NULL);
     emit_store_symbol_byte(isel, dst_sym, 1, "A", NULL);
     return true;
+}
+
+/* base 定义若是 ADDR(sym), 返回符号名 (用于直接由符号地址+下标计算, 避免
+ * 把 ADDR 值溢出后再 MOVX 重载)。 */
+static const char* addr_def_symbol(ISelContext* isel, ValueName v) {
+    if (!isel || !isel->ctx || !isel->ctx->current_func || v <= 0) return NULL;
+    Instr* def = find_def_instr_in_func(isel->ctx->current_func, v);
+    if (!def || def->op != IROP_ADDR) return NULL;
+    if (!def->labels || def->labels->len <= 0) return NULL;
+    const char* lbl = (const char*)list_get(def->labels, 0);
+    if (!lbl) return NULL;
+    if (lbl[0] == '@') lbl++;
+    return lbl;
 }
 
 void emit_offset(ISelContext* isel, Instr* ins) {
@@ -1509,6 +1555,35 @@ void emit_offset(ISelContext* isel, Instr* ins) {
         }
     }
 
+    /* 优化: base 是 ADDR(sym) 且下标动态 -> 直接 MOV DPTR,#sym 并加下标,
+     * 省去 ADDR 值物化/溢出重载 (数组下标热循环)。 */
+    if (ptr_size == 2 && !idx_is_imm) {
+        const char* bsym = addr_def_symbol(isel, base);
+        if (bsym && idx_lo_buf[0] && idx_hi_buf[0]
+            && strcmp(idx_lo_buf, "A") != 0 && strcmp(idx_hi_buf, "A") != 0) {
+            char dptr_val[256];
+            snprintf(dptr_val, sizeof(dptr_val), "#%s", bsym);
+            isel_emit(isel, "MOV", "DPTR", dptr_val, NULL);
+            emit_mov(isel, "A", "DPL", ins);
+            isel_emit(isel, "ADD", "A", idx_lo_buf, NULL);
+            emit_mov(isel, dst_lo, "A", NULL);
+            emit_mov(isel, "A", "DPH", NULL);
+            isel_emit(isel, "ADDC", "A", idx_hi_buf, NULL);
+            emit_mov(isel, dst_hi, "A", NULL);
+            int reps = scale > 0 ? scale : 1;
+            for (int k = 1; k < reps; k++) {
+                emit_mov(isel, "A", dst_lo, NULL);
+                isel_emit(isel, "ADD", "A", idx_lo_buf, NULL);
+                emit_mov(isel, dst_lo, "A", NULL);
+                emit_mov(isel, "A", dst_hi, NULL);
+                isel_emit(isel, "ADDC", "A", idx_hi_buf, NULL);
+                emit_mov(isel, dst_hi, "A", NULL);
+            }
+            store_spilled_mem_result(isel, ins, dst_reg, ptr_size);
+            if (temp_dst) free_temp_reg(isel, dst_reg, ptr_size);
+            return;
+        }
+    }
     int base_reg = isel_get_value_reg(isel, base);
     bool base_was_spill = (base_reg == SPILL_REG);
     if (base_was_spill) {

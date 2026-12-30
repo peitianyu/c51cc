@@ -36,7 +36,7 @@ int c51_iram_used(C51GenContext* ctx) {
     return total;
 }
 
-void c51_long_reserve_scratch(C51GenContext* ctx) {
+void c51_long_reserve_scratch(C51GenContext* ctx, bool need_swsp) {
     if (!ctx || !ctx->obj) return;
     ObjFile* obj = ctx->obj;
     bool has_lscr = false, has_swsp = false;
@@ -47,7 +47,7 @@ void c51_long_reserve_scratch(C51GenContext* ctx) {
             if (strcmp(s->name, "__c51_swsp") == 0) has_swsp = true;
         }
     }
-    if (has_lscr && has_swsp) return;
+    if (has_lscr && (!need_swsp || has_swsp)) return;
     int sec_idx = obj_find_or_add_section(obj, "?ID?", SEC_IDATA, 1);
     Section* sec = obj_get_section(obj, sec_idx);
     if (!sec) return;
@@ -56,7 +56,7 @@ void c51_long_reserve_scratch(C51GenContext* ctx) {
         section_append_zeros(sec, 16);
         obj_add_symbol(obj, LONG_SCRATCH_SYM, SYM_DATA, sec_idx, off, 16, SYM_FLAG_LOCAL);
     }
-    if (!has_swsp) {
+    if (need_swsp && !has_swsp) {
         int off = sec->size;
         section_append_zeros(sec, 1);
         obj_add_symbol(obj, "__c51_swsp", SYM_DATA, sec_idx, off, 1, SYM_FLAG_LOCAL);
@@ -65,7 +65,7 @@ void c51_long_reserve_scratch(C51GenContext* ctx) {
 
 void c51_long_ensure_scratch(ISelContext* isel) {
     if (!isel || !isel->ctx) return;
-    c51_long_reserve_scratch(isel->ctx);
+    c51_long_reserve_scratch(isel->ctx, false);
 }
 
 /* 判断中断函数是否使用共享暂存资源:

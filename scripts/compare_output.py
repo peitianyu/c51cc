@@ -114,7 +114,8 @@ def show_sim_result(hex_path, label, max_steps=2_000_000):
 def main():
     parser = argparse.ArgumentParser(description="C51CC vs Keil 输出对比")
     parser.add_argument("test_name", help="测试名称 (不含.c)")
-    parser.add_argument("--repo-root", default=r"d:\ws\test\C51CC")
+    parser.add_argument("--repo-root", default=os.environ.get(
+        "C51CC_REPO_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     parser.add_argument("--source-dir", default="test", help="源目录标签 (test/suite)")
     parser.add_argument(
         "--mode", default="all", choices=["all", "asm", "trace", "sim"], help="对比模式"

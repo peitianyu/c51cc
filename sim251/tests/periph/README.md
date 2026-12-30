@@ -1,5 +1,9 @@
 # 外设验证测试框架 (sim251/tests/periph/)
 
+> 当前仓库默认: `run_periph.py` 优先使用 `sim/c51sim` + `.tmp/build/c251cc`
+> （可用 `SIM` / `C251CC` / `TCC` / `C51CC_ROOT` 环境变量覆盖），
+> 也可通过 `cd sim && make test-periph` 运行全部外设模型测试。
+
 针对 TCC→C251/STC32G 编译器 + sim251 模拟器项目的外设行为验证。
 对应 `docs/hex-verification-plan.md` (v3 方案) **Part C 三层框架的 Tier A (模型级)**:
 

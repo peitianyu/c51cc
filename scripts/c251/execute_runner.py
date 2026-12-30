@@ -19,8 +19,27 @@ import os, sys, glob, subprocess, re, tempfile
 
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-C251CC = os.environ.get('C251CC', os.path.join(ROOT, 'scripts', 'c251cc.exe'))
-SIM = os.environ.get('MCS251', os.path.join(ROOT, 'sim251', 'mcs251.exe'))
+
+
+def _find_tool(env_name, *candidates):
+    v = os.environ.get(env_name)
+    if v:
+        return v
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return candidates[-1]
+
+
+C251CC = _find_tool(
+    'C251CC',
+    os.path.join(ROOT, '.tmp', 'build',
+                 'c251cc.exe' if os.name == 'nt' else 'c251cc'),
+    os.path.join(ROOT, 'scripts', 'c251cc.exe'))
+SIM = _find_tool(
+    'MCS251',
+    os.path.join(ROOT, 'sim', 'c51sim.exe' if os.name == 'nt' else 'c51sim'),
+    os.path.join(ROOT, 'sim251', 'mcs251.exe' if os.name == 'nt' else 'mcs251'))
 SRC = os.path.join(ROOT, 'test', 'execute')
 OPT = os.environ.get('C251_OPT', '-O1')
 REPORT = os.path.join(ROOT, '.tmp', 'c251_execute_report.txt')

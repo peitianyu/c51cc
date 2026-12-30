@@ -10,12 +10,18 @@ SDCC 回归测试集 vs c51cc 综合对比
 """
 import os, re, subprocess, sys, glob
 
-REPO = os.path.expanduser("~/ws/c51cc")
-SDCC = os.path.expanduser("~/ws/sdcc-4.5.0+dfsg/bin/sdcc")
-SDCC_HOME = os.path.expanduser("~/ws/sdcc-4.5.0+dfsg")
-C51CC = os.path.join(REPO, "scripts", "c51cc_clang")
-STUB_INC = os.path.expanduser("~/ws/c51test/include")
-WORK = os.path.expanduser("~/ws/c51test/out")
+REPO = os.environ.get(
+    "C51CC_ROOT",
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+SDCC = os.environ.get("SDCC", os.path.expanduser("~/ws/sdcc-4.5.0+dfsg/bin/sdcc"))
+SDCC_HOME = os.environ.get("SDCC_HOME", os.path.expanduser("~/ws/sdcc-4.5.0+dfsg"))
+_c51cc = os.path.join(REPO, ".tmp", "build", "c51cc")
+C51CC = os.environ.get(
+    "C51CC",
+    _c51cc if os.path.exists(_c51cc)
+    else os.path.join(REPO, "scripts", "c51cc_clang"))
+STUB_INC = os.environ.get("SDCC_STUB_INC", os.path.expanduser("~/ws/c51test/include"))
+WORK = os.environ.get("SDCC_WORK", os.path.expanduser("~/ws/c51test/out"))
 TEST_DIR = os.path.join(SDCC_HOME, "support/regression/tests")
 
 sys.path.insert(0, os.path.join(REPO, "scripts"))

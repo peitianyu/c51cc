@@ -20,9 +20,47 @@ import os, re, subprocess, sys, glob, tempfile
 
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-C251 = os.environ.get('KEIL_C251', r'C:\Keil_v5\C251\BIN\C251.EXE')
-L251 = os.environ.get('KEIL_L251', r'C:\Keil_v5\C251\BIN\L251.EXE')
-C251CC = os.environ.get('C251CC', os.path.join(ROOT, 'scripts', 'c251cc.exe'))
+
+
+def _find_keil_bin(name):
+    """定位 Keil bin (Windows C:\Keil_v5 或 WSL /mnt/c/Keil_v5)。"""
+    cands = []
+    if os.name == 'nt':
+        cands.append(os.path.join(r'C:\Keil_v5', 'C251', 'BIN', name))
+    else:
+        for base in ('/mnt/c/Keil_v5/C251/BIN', '/c/Keil_v5/C251/BIN'):
+            cands.append(os.path.join(base, name))
+            if os.path.isdir(base):
+                for f in os.listdir(base):
+                    if f.lower() == name.lower():
+                        cands.append(os.path.join(base, f))
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return cands[-1] if cands else name
+
+
+def _win_path(p):
+    """WSL 下把 Linux 路径转成 Windows 路径供 Keil exe 使用。"""
+    if os.name == 'nt':
+        return p
+    try:
+        r = subprocess.run(['wslpath', '-w', p], capture_output=True,
+                           text=True, timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except Exception:
+        pass
+    return p
+
+
+C251 = os.environ.get('KEIL_C251', _find_keil_bin('C251.EXE'))
+L251 = os.environ.get('KEIL_L251', _find_keil_bin('L251.EXE'))
+_c251cc = os.path.join(ROOT, '.tmp', 'build', 'c251cc')
+C251CC = os.environ.get(
+    'C251CC',
+    _c251cc if os.path.exists(_c251cc)
+    else os.path.join(ROOT, 'scripts', 'c251cc.exe'))
 SUITE = os.path.join(ROOT, 'test', 'suite')
 EXEC = os.path.join(ROOT, 'test', 'execute')
 
@@ -32,19 +70,25 @@ KEIL_AVAILABLE = os.path.isfile(C251) and os.path.isfile(L251)
 def keil_code(src, workdir):
     """编译+链接单个 .c, 返回 code 字节数; None=编译/链接失败. 工作目录 workdir."""
     obj = os.path.join(workdir, 'k.obj')
-    try:
-        os.remove(obj)
-    except OSError:
-        pass
     lst = os.path.join(workdir, 'k.lst')
-    r1 = subprocess.run([C251, src, 'MODSRC', 'XSMALL', 'OPTIMIZE(9, SIZE)',
-                         'OBJECT(%s)' % obj, 'PRINT(%s)' % lst],
+    absf = os.path.join(workdir, 'k.abs')
+    for f in (obj, lst, absf, os.path.join(workdir, 'k.map')):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    r1 = subprocess.run([C251, _win_path(src), 'MODSRC', 'XSMALL',
+                         'OPTIMIZE(9, SIZE)',
+                         'OBJECT(%s)' % _win_path(obj),
+                         'PRINT(%s)' % _win_path(lst)],
                         capture_output=True, text=True, encoding='utf-8',
                         errors='replace', timeout=120)
-    if r1.returncode != 0 or not os.path.exists(obj):
+    # Keil 在仅有 warning 时也返回非 0；以 obj 是否生成且无真实 ERROR 为准
+    _out = (r1.stdout or '') + (r1.stderr or '')
+    if (not os.path.exists(obj)
+            or '*** ERROR' in _out or 'FATAL-ERROR' in _out):
         return None
-    absf = os.path.join(workdir, 'k.abs')
-    r2 = subprocess.run([L251, obj, 'TO', absf],
+    r2 = subprocess.run([L251, _win_path(obj), 'TO', _win_path(absf)],
                         capture_output=True, text=True, encoding='utf-8',
                         errors='replace', timeout=120)
     m = re.search(r'code=(\d+)', r2.stdout)
@@ -125,7 +169,9 @@ def main():
     args = [a for a in filtered if not a.startswith('--')]
     which = args[0] if args else 'all'
 
-    with tempfile.TemporaryDirectory(prefix='c251ks_') as workdir:
+    workroot = os.path.join(ROOT, 'tmp')
+    os.makedirs(workroot, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='c251ks_', dir=workroot) as workdir:
         if which in ('suite', 'all'):
             compare_group('suite', sorted(glob.glob(os.path.join(SUITE, '*.c'))), workdir, limit)
         if which in ('execute', 'all'):

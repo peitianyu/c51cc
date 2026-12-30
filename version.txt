@@ -693,3 +693,40 @@ version: 0.3.6 (c51 指针参数/结构体指针修复 + 统一仿真器 Phase 3
   - sim/devices 设备框架 + timer8051 通用设备接入 plain8051 (Phase 3 首版)
   - 回归: c51 suite 133/0, c251 suite 133 OK/0 FAIL, c251 execute 106/106,
     sim251 functional 103 PASS/0 FAIL
+
+
+version: 0.3.7 (统一仿真器 Phase 3/4/6 收尾 + 外设测试接入, 2026-12-29)
+仿真器:
+  - Phase 3: STC32G 外设全部拆为 sim/devices/stc32g_*.c 独立设备
+    (timer T0-T4/uart1-4/wdt/adc/spi/i2c/rtc/pwm/dma/cmp/iap/exti+lvd)，
+    各自 reset/tick 按原 mcs251_soc_cycle 顺序注册；stc32g_soc.c 仅保留
+    设备绑定/XFR 写副作用/中断控制器胶水
+  - Phase 4: sim8051_native 兼容层补齐位/栈/取指/标志辅助方法；统一 CLI 增加
+    --serial 通用设备重定向 (sim_set_serial) 与 ELF 自动识别 (sim_load_elf)；
+    scripts/c251/*.py 默认优先 sim/c51sim + .tmp/build/c251cc；
+    suite_check.py 期望值解析修复 (133/133)；run_periph.py 参数化路径并接入
+    c251cc + c51sim (14/14 PASS)；diff_8051.py 强制旧 Python oracle (133/104 0 差异)
+  - Phase 6: riscv 后端新增 RV32M 乘除 + RV32C 常用压缩指令/Zicsr CSR/M,S,U trap+mret/
+    Sv32 两级页表翻译；riscv_virt 挂接 CLINT/UART16550 MMIO；core 新增
+    ELF32/ELF64 加载；tests/test_riscv.py 16/16 PASS
+  - 回归: 251 functional 103 PASS、suite 133 OK、execute 106 PASS；
+    8051 差分 133/133 + 104/104；IR oracle 240 用例 0 差异；periph 14/14 PASS
+  - Keil: keil_size_compare.py 适配 WSL /mnt/c/Keil_v5 与 warning 返回码；
+    实测可比 117 suite + 94 execute (Keil 23466B vs c251cc 19699B, 83.9%)
+  - Keil C51 对比 (scripts/c51/keil_compare.py): 可比 188 用例中
+    suite 100 OK: code 21012B vs c51cc 21149B (100.7%), insns 65926 vs 70345 (106.7%);
+    execute 88 OK: code 8297B vs 3798B (45.8%), insns 28832 vs 28878 (100.2%);
+    合计 code 29309 vs 24947 (85.1%), insns 94758 vs 99223 (104.7%)
+    (Keil 29+17 编译失败: C99 块中声明等; 4+2 不一致/超时: 非重入递归/sizeof/SFR时序/慢基线)
+  - c51 优化 (基于 Keil C51 对比逐个优化):
+    * c51_output: 跳过全零 DATA/IDATA 初始化复制段 (含 ISR 用例保留原流程)
+    * c51_gen: ?C?LMUL 改为 10x MUL AB 字节分解 (替代 32 轮移位循环);
+      ?C?UIDIV 增加 <=255/<=255 单条 DIV AB 快路径, 16/8 快路径用进位作第 9 位
+      余数; ?C?SIDIV/?C?SLDIV 改用 PSW.5(F0) 符号标志 + 分支避免内存标志与
+      PUSH/POP; ?C?ULDIV 增加 32/16 字节分解 Luld24 (D<256 用 DIV AB 取商高字节,
+      3 次 24/16 步)
+    * c51_isel_mem: OFFSET(ADDR(sym), 动态 idx) 直接由符号地址计算, 避免 ADDR
+      值溢出到 XDATA 后 MOVX 重载; 溢出回退路径同样识别 ADDR 符号;
+      间接 store 单字节常量/安全寄存器值跳过 lscr 暂存
+    * c51_isel_long: __c51_swsp 仅递归程序预留, 非递归程序释放 1B IRAM
+    效果: c51cc 相对 Keil C51 指令数由 180.8% 降至 104.7%, 代码字节 85.1%

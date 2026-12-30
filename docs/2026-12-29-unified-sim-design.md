@@ -35,22 +35,25 @@
   `_pop`/`_push16`/`_pop16`/`_fetch`/`_fetch16`/`_set_ac`/`_set_ov`/`_set_p`/
   `_add8`/`_sub8`)；统一 CLI 增加 `--serial` 通用设备重定向
   (`sim_set_serial`) 与 ELF 固件自动识别 (`sim_load_elf`)。
-- [x] Phase 5（首版，2026-12-29）：`sim/target/target.py` TargetModel（8051/mcs251/
+- [x] Phase 5（首版 + 收尾，2026-12-29）：`sim/target/target.py` TargetModel（8051/mcs251/
   riscv32/riscv64）+ `sim/ir/irsim.py`（由 simssa 演进：`--target`、`@xdata/@code`、
   `@mem=N` 内存宽度、SFR/sbit、常量按操作数类型归一化、端序/指针宽度参数化）；
-  `simssa/simssa.py` 改为兼容入口。编译器 `-ssa` 输出补全 sfr/sbit 声明与
+  旧 `simssa/` 已合并进 `sim/ir/irsim.py` 并移除。编译器 `-ssa` 输出补全 sfr/sbit 声明与
   `@mem=N` 注解，`-ssa` 打印后直接退出（不再误报 undefined main）。
+  收尾：更新根 `README.md`、`sim/README.md`、`sim251/README.md`、`version.txt`；
+  记录性能/已知限制；旧纯 Python 8051 解释器保留作差分 oracle/回退（`diff_8051.py`
+  强制 `SIM8051_BACKEND=python` 作真值对照），旧 `sim251/` 保留为兼容入口。
   - IR suite（mcs251/8051）：85 OK / 0 FAIL（46 无 EXPECT + 2 硬件中断 SKIP）
   - IR execute：mcs251 106 OK / 0 FAIL（0041 慢基线 SKIP）；8051 104 OK
   - 跨层 oracle `sim/tests/diff_ir.py`：mcs251 240 用例 0 差异；8051 240 用例
     0 差异（oracle 暴露的 `26_ptr_param`/`66_ptr_to_struct` c51 后端 bug 已修复）
-- [x] Phase 6（2026-12-29）：`sim/arch/riscv`（RV32I + RV32C 压缩指令常用子集、
+- [x] Phase 6（2026-12-29）：`sim/arch/riscv`（RV32IM + RV32C 压缩指令整数子集、
   Zicsr/CSR、M/S/U 特权级、trap/mret、ECALL/EBREAK、Sv32 两级页表翻译、
   UART16550/CLINT MMIO）+ `sim/soc/riscv_virt`（RAM 0x10000000 / CLINT
   0x02000000 / UART16550 0x20000000，经 `SimBus` Region 注册）+ core
   ELF32/ELF64 加载 (`sim_load_elf`，`sim_load_firmware` 自动识别)；
-  `tests/test_riscv.py` 14 项验证通过（ALU/循环/内存/调用/分支/CSR/trap/RVC/
-  UART loopback/CLINT mtime/定时器中断/Sv32 MMU/ELF32/ELF64）。
+  `tests/test_riscv.py` 16 项验证通过（ALU/循环/内存/调用/分支/CSR/trap/RVC/
+  UART loopback/CLINT mtime/定时器中断/Sv32 MMU/RV32M 乘除/ELF32/ELF64）。
 
 ## 1. 目标与非目标
 

@@ -18,6 +18,8 @@ ARGS = [os.path.abspath(a) for a in sys.argv[1:]]
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.chdir(ROOT)
 sys.path.insert(0, os.path.join(ROOT, 'scripts'))
+# 差分测试必须用旧纯 Python 解释器作 oracle (否则 sim8051 会优先加载 native C 后端)
+os.environ['SIM8051_BACKEND'] = 'python'
 from sim8051 import CPU8051, load_hex  # noqa: E402
 
 CC = os.environ.get('C51CC', os.path.join(ROOT, '.tmp', 'build', 'c51cc'))

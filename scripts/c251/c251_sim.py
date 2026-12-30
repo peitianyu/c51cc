@@ -20,8 +20,27 @@ import sys
 import tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-MCS251 = os.environ.get("MCS251", os.path.join(ROOT, "sim251", "mcs251.exe"))
-C251CC = os.environ.get("C251CC", os.path.join(ROOT, "scripts", "c251cc.exe"))
+
+
+def _find_tool(env_name, *candidates):
+    v = os.environ.get(env_name)
+    if v:
+        return v
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return candidates[-1]
+
+
+MCS251 = _find_tool(
+    "MCS251",
+    os.path.join(ROOT, "sim", "c51sim.exe" if os.name == "nt" else "c51sim"),
+    os.path.join(ROOT, "sim251", "mcs251.exe" if os.name == "nt" else "mcs251"))
+C251CC = _find_tool(
+    "C251CC",
+    os.path.join(ROOT, ".tmp", "build",
+                 "c251cc.exe" if os.name == "nt" else "c251cc"),
+    os.path.join(ROOT, "scripts", "c251cc.exe"))
 MAX_CYCLES = int(os.environ.get("C251_MAX_CYCLES", "2000000"))
 
 

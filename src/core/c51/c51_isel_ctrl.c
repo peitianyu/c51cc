@@ -1671,6 +1671,31 @@ bool c51_func_is_recursive(ISelContext* isel, Func* func) {
     return false;
 }
 
+bool c51_unit_has_recursion(SSAUnit* unit) {
+    if (!unit || !unit->funcs) return false;
+    for (Iter fit = list_iter(unit->funcs); !iter_end(fit);) {
+        Func* f = iter_next(&fit);
+        if (!f || !f->name || !f->blocks) continue;
+        for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+            Block* blk = iter_next(&bit);
+            if (!blk || !blk->instrs) continue;
+            for (Iter iit = list_iter(blk->instrs); !iter_end(iit);) {
+                Instr* ins = iter_next(&iit);
+                if (!ins || ins->op != IROP_CALL || !ins->labels || ins->labels->len < 1) continue;
+                if (ins->labels->len > 1 &&
+                    strcmp((const char*)list_get(ins->labels, 1), "indirect") == 0) continue;
+                const char* callee = (const char*)list_get(ins->labels, 0);
+                if (!callee) continue;
+                if (strcmp(callee, f->name) == 0) return true;
+                const char* visited[32];
+                memset(visited, 0, sizeof(visited));
+                if (func_reaches_name_vis(unit, callee, f->name, visited, 0)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool c51_name_is_recursive(ISelContext* isel, const char* fname) {
     if (!isel || !isel->ctx || !isel->ctx->unit || !fname) return false;
     Func* f = find_unit_func_name(isel->ctx->unit, fname);

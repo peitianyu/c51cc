@@ -1,4 +1,4 @@
-/* riscv.h — RV32I(+C/CSR/trap/Sv32) 架构后端状态
+/* riscv.h — RV32IM(+C/CSR/trap/Sv32) 架构后端状态
  *
  * 最小 RV32I 后端 + C 扩展/CSR/trap/Sv32 MMU 子集；用于统一仿真器接口
  * 验证与 RISC-V 最小固件执行。RAM 由机器 (riscv_virt) 提供，MMIO 设备

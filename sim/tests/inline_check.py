@@ -5,13 +5,15 @@
   2. simssa 仿真返回值与 EXPECT 一致 (功能正确)
 输出格式: "--- PASS: <name>" / "--- FAIL: <name>" (proof harness 可解析)
 
-运行: python tests/c251/inline_check.py
+运行: python sim/tests/inline_check.py
 """
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "simssa"))
-import simssa  # noqa: E402
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from sim.ir import irsim as simssa  # noqa: E402
 
 # (文件名, 期望值) — 常量参数 + 多块无 phi 函数调用
 CASES = [

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""test_riscv.py — RV32I(+C/CSR/trap/Sv32/ELF/MMIO) 后端验证
+"""test_riscv.py — RV32IM(+C/CSR/trap/Sv32/ELF/MMIO) 后端验证
 
 手工汇编少量程序 → sim/c51sim --arch riscv --machine riscv_virt 执行 →
 解析 dump 校验 a0 (X10) 返回值。覆盖: 基础 RV32I、压缩指令 C 扩展、
@@ -66,6 +66,7 @@ def jtype(imm, rd, opcode=0x6F):
 
 def addi(rd, rs1, imm): return itype(imm, rs1, 0, rd)
 def add(rd, rs1, rs2): return rtype(0, rs2, rs1, 0, rd)
+def mop(funct3, rd, rs1, rs2): return rtype(1, rs2, rs1, funct3, rd)
 def sub(rd, rs1, rs2): return rtype(0x20, rs2, rs1, 0, rd)
 def lui(rd, imm): return utype(imm, rd)
 def lw(rd, rs1, imm): return itype(imm, rs1, 2, rd, 0x03)
@@ -354,6 +355,26 @@ def main():
     w += li_words('t0', 0x40000000)   # S-mode: 虚地址 → 物理 0x10005000
     w += [lw('a0', 't0', 0), ECALL]
     tests.append(('mmu', pack_words(w), 500, 0x7AB))
+
+    # 12b. RV32M: MUL/DIV/REM
+    tests.append(('rv32m', pack_words([
+        addi('t0', 'x0', 1234),
+        addi('t1', 'x0', 56),
+        mop(0, 'a0', 't0', 't1'),        # MUL 69104
+        addi('t2', 'x0', 1000),
+        addi('t3', 'x0', 7),
+        mop(4, 't4', 't2', 't3'),        # DIV 142
+        mop(6, 't5', 't2', 't3'),        # REM 6
+        add('a0', 'a0', 't4'),
+        add('a0', 'a0', 't5'),
+        ECALL,
+    ]), 100, 69104 + 142 + 6))
+    tests.append(('rv32m_neg', pack_words([
+        addi('t0', 'x0', -7),
+        addi('t1', 'x0', 2),
+        mop(4, 'a0', 't0', 't1'),        # DIV -3 (向零截断)
+        ECALL,
+    ]), 50, 0xFFFFFFFD))
 
     # 13. ELF32 加载 (PT_LOAD + BSS 清零)
     elf_code = pack_words([addi('a0', 'x0', 0x77), ECALL])

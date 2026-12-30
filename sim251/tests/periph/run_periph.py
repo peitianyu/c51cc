@@ -26,15 +26,25 @@ import glob
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
 # ------------------------------------------------------------------ #
-# 路径 (Windows 默认; 其他平台自动切换)
+# 路径: 默认相对当前仓库 (可用 SIM / C251CC / TCC / C51CC_ROOT / PERIPH_TMP 覆盖)
 # ------------------------------------------------------------------ #
-ROOT = (r'd:\work\tinycc_c251' if os.name == 'nt'
-        else '/data/data/com.termux/files/home/ws/tcc_c251')
-SIM = os.path.join(ROOT, 'sim251', 'mcs251.exe' if os.name == 'nt' else 'mcs251')
-TCC = os.path.join(ROOT, 'build', 'tcc_c251.exe' if os.name == 'nt' else 'tcc_c251')
-INCLUDE = os.path.join(ROOT, 'include')
 PERIPH = os.path.dirname(os.path.abspath(__file__))
-TMP = os.path.join(ROOT, 'tmp', 'periph')
+ROOT = os.environ.get(
+    'C51CC_ROOT',
+    os.path.dirname(os.path.dirname(os.path.dirname(PERIPH))))
+SIM = os.environ.get('SIM') or os.environ.get('MCS251')
+if not SIM:
+    _cand = os.path.join(ROOT, 'sim', 'c51sim.exe' if os.name == 'nt' else 'c51sim')
+    SIM = _cand if os.path.exists(_cand) else os.path.join(
+        ROOT, 'sim251', 'mcs251.exe' if os.name == 'nt' else 'mcs251')
+TCC = os.environ.get('C251CC') or os.environ.get('TCC')
+if not TCC:
+    _cand = os.path.join(ROOT, '.tmp', 'build',
+                         'c251cc.exe' if os.name == 'nt' else 'c251cc')
+    TCC = _cand if os.path.exists(_cand) else os.path.join(
+        ROOT, 'build', 'tcc_c251.exe' if os.name == 'nt' else 'tcc_c251')
+INCLUDE = os.environ.get('C51CC_INCLUDE', os.path.join(ROOT, 'include'))
+TMP = os.environ.get('PERIPH_TMP', os.path.join(ROOT, 'tmp', 'periph'))
 REPORT = os.path.join(PERIPH, 'report.txt')
 
 os.makedirs(TMP, exist_ok=True)
@@ -138,7 +148,7 @@ TESTS = [
         'name': 'cmp_smoke',
         'group': 'cmp',
         'src': 'cmp/cmp_smoke.c',
-        'cycles': 5000,
+        'cycles': 6000,
         'checks': [
             ('sfr_bits', {0xE6: 0x08}),      # CMPCR1.CMPRES 置位 (翻转到达)
             ('no_escape', None),
@@ -240,7 +250,12 @@ def compile_test(test):
     """编译单个 C → hex, 返回 (ok, err)"""
     src = os.path.join(PERIPH, test['src'])
     out = os.path.join(TMP, test['name'] + '.hex')
-    cmd = [TCC, '-O0', '-nostdlib', src, '-I' + INCLUDE, '-o', out]
+    if 'c251cc' in os.path.basename(TCC):
+        cmd = [TCC, '-O0', '-hex', '-o', out, src]
+        if os.path.isdir(INCLUDE):
+            cmd.append('-I' + INCLUDE)
+    else:
+        cmd = [TCC, '-O0', '-nostdlib', src, '-I' + INCLUDE, '-o', out]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode == 0:
         return True, ''

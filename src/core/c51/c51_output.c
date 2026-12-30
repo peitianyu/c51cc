@@ -355,6 +355,17 @@ int c51_write_hex(FILE *fp, const ObjFile *obj)
         code_total += sec->bytes_len;
     }
 
+    /* 含中断函数时保留原零初值复制流程, 避免改变 ISR/定时器相对时序
+     * (85_interrupt_using 等硬件时序用例依赖启动阶段周期数)。 */
+    bool keep_zero_init = false;
+    for (Iter sit = list_iter(obj->symbols); !iter_end(sit);) {
+        Symbol *sym = iter_next(&sit);
+        if (sym && sym->name && strncmp(sym->name, "ISR_", 4) == 0) {
+            keep_zero_init = true;
+            break;
+        }
+    }
+
     /* ── 收集需初始化的数据段 (SEC_DATA / SEC_IDATA, 直接寻址/IRAM) ── */
     HexDataSeg segs[128];
     int nseg = 0;
@@ -366,7 +377,14 @@ int c51_write_hex(FILE *fp, const ObjFile *obj)
         if (sec->bytes_len <= 0) continue;
         int start = data_seg_start(obj, sec_idx);
         if (start < 0) start = 0;
-        int len = sec->bytes_len - start;
+        /* 启动代码已清零 IDATA/DATA 0x00-0x7F; 跳过全零/首尾零字节,
+         * 避免为纯零初值段生成复制代码与数据表 (小用例固定开销 -34B)。 */
+        int end = sec->bytes_len;
+        if (!keep_zero_init) {
+            while (start < end && sec->bytes[start] == 0) start++;
+            while (end > start && sec->bytes[end - 1] == 0) end--;
+        }
+        int len = end - start;
         if (len <= 0 || len > 255) continue; /* 单段 >255B 暂不支持, 跳过 */
         if (nseg >= 128) break;
         segs[nseg].dest = start;

@@ -129,6 +129,13 @@ test-ir: $(BIN) $(LIB)
 test-riscv: $(BIN)
 	cd .. && $(PYTHON) sim/tests/test_riscv.py
 
-.PHONY: all clean debug test-251 test-8051 test-ir test-riscv mcs251
+# STC32G 外设模型测试 (sim251/tests/periph/*, 用 c251cc 编译 + c51sim 运行)
+test-periph: $(BIN)
+	cd .. && SIM=$(abspath $(BIN)) C251CC=$(C251CC) $(PYTHON) sim251/tests/periph/run_periph.py
+
+# 全量回归 (需要 c251cc/c51cc 位于 .tmp/build/)
+test-all: test-251 test-8051 test-ir test-riscv test-periph
+
+.PHONY: all clean debug test-251 test-8051 test-ir test-riscv test-periph test-all mcs251
 clean:
 	rm -rf $(OBJDIR) $(BIN) $(BIN_DBG) $(LIB) mcs251
