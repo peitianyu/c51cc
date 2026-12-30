@@ -253,6 +253,7 @@ int main(int argc, char **argv)
     if (bios) {
         if (sim_load_firmware(sim, bios) != 0) {
             fprintf(stderr, "mcs251: cannot load firmware %s\n", bios);
+            sim_free(sim);
             return 2;
         }
     }
@@ -303,6 +304,7 @@ int main(int argc, char **argv)
         logf = fopen(logpath, "w");
         if (!logf) {
             fprintf(stderr, "mcs251: cannot open log %s\n", logpath);
+            sim_free(sim);
             return 2;
         }
     }
@@ -311,6 +313,8 @@ int main(int argc, char **argv)
         cpu->serial_out = fopen(serial, "wb");
         if (!cpu->serial_out) {
             fprintf(stderr, "mcs251: cannot open serial output %s\n", serial);
+            if (logf != stdout) fclose(logf);
+            sim_free(sim);
             return 2;
         }
     }
