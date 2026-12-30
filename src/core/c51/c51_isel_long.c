@@ -196,25 +196,73 @@ static void long_scratch_store_a(ISelContext* isel, int off) {
     isel_emit(isel, "MOV", ref, "A", NULL);
 }
 
+/* 解析值的一个字节为可直接用于 MOV 的操作数 (寄存器/直接内存/立即数) */
+static bool long_direct_byte_operand(ISelContext* isel, ValueName v, int byte_idx,
+                                     char* out, size_t n) {
+    if (!isel || !out || n == 0) return false;
+    out[0] = '\0';
+    int64_t imm = 0;
+    if (try_get_value_const(isel, v, &imm)) {
+        int b = (int)(((uint64_t)imm >> (byte_idx * 8)) & 0xFF);
+        snprintf(out, n, "#%d", b);
+        return true;
+    }
+    if (v <= 0) return false;
+    int size = get_value_size(isel, v);
+    if (size <= 0 || byte_idx >= size) return false;
+    int reg = isel_get_value_reg(isel, v);
+    if (reg >= 0 && reg < 8) {
+        int r;
+        if (size == 2) r = (byte_idx == 0) ? reg + 1 : reg;
+        else if (size >= 3) r = reg + byte_idx;
+        else r = reg;
+        if (r < 0 || r >= 8) return false;
+        snprintf(out, n, "%s", isel_reg_name(r));
+        return true;
+    }
+    if (reg == ACC_REG) return false;
+    const char* sym = NULL;
+    if (isel->ctx && isel->ctx->value_to_spill) {
+        char* k = int_to_key(v);
+        sym = (const char*)dict_get(isel->ctx->value_to_spill, k);
+        free(k);
+    }
+    if (!sym) sym = lookup_value_addr_symbol(isel, v);
+    if (!sym) return false;
+    SectionKind sec = get_symbol_section_kind(isel, sym);
+    if (sec != SEC_IDATA && sec != SEC_DATA) return false;
+    if (byte_idx == 0) snprintf(out, n, "%s", sym);
+    else snprintf(out, n, "(%s + %d)", sym, byte_idx);
+    return true;
+}
+
 void c51_long_stage_imm(ISelContext* isel, int64_t imm, int width, int scratch_base, Instr* ins) {
     c51_long_ensure_scratch(isel);
     for (int i = 0; i < width; i++) {
         char buf[16];
         snprintf(buf, sizeof(buf), "#%d", (int)(((uint64_t)imm >> (8 * i)) & 0xFF));
-        isel_emit(isel, "MOV", "A", buf, (i == 0 && ins) ? instr_to_ssa_str(ins) : NULL);
         char ref[64];
         c51_long_scratch_ref(scratch_base + i, ref, sizeof(ref));
-        isel_emit(isel, "MOV", ref, "A", NULL);
+        char* ssa = (i == 0 && ins) ? instr_to_ssa_str(ins) : NULL;
+        isel_emit(isel, "MOV", ref, buf, ssa);
+        free(ssa);
     }
 }
 
 void c51_long_stage_value(ISelContext* isel, ValueName v, int width, int scratch_base, Instr* ins) {
     c51_long_ensure_scratch(isel);
     for (int i = 0; i < width; i++) {
-        c51_long_read_byte_a(isel, v, i, width, (i == 0) ? ins : NULL);
         char ref[64];
         c51_long_scratch_ref(scratch_base + i, ref, sizeof(ref));
-        isel_emit(isel, "MOV", ref, "A", NULL);
+        char op[192];
+        if (long_direct_byte_operand(isel, v, i, op, sizeof(op))) {
+            char* ssa = (i == 0 && ins) ? instr_to_ssa_str(ins) : NULL;
+            isel_emit(isel, "MOV", ref, op, ssa);
+            free(ssa);
+        } else {
+            c51_long_read_byte_a(isel, v, i, width, (i == 0) ? ins : NULL);
+            isel_emit(isel, "MOV", ref, "A", NULL);
+        }
     }
 }
 
@@ -402,8 +450,29 @@ int c51_long_prepare_dest(ISelContext* isel, Instr* ins, Instr* next) {
 
 void c51_long_store_scratch_to_dest(ISelContext* isel, ValueName dest, int width,
                                     int scratch_base, Instr* ins) {
+    int reg = isel_get_value_reg(isel, dest);
+    const char* dsym = NULL;
+    if (reg < 0 || reg >= 8) {
+        dsym = lookup_value_addr_symbol(isel, dest);
+    }
     for (int i = 0; i < width; i++) {
         c51_long_ensure_scratch(isel);
+        char ref[64];
+        c51_long_scratch_ref(scratch_base + i, ref, sizeof(ref));
+        if (reg >= 0 && reg < 8) {
+            int r;
+            if (width == 2) r = (i == 0) ? reg + 1 : reg;
+            else if (width >= 3) r = reg + i;
+            else r = reg;
+            if (r >= 0 && r < 8) {
+                emit_mov(isel, isel_reg_name(r), ref, (i == 0) ? ins : NULL);
+                continue;
+            }
+        }
+        if (dsym) {
+            emit_store_symbol_byte(isel, dsym, i, ref, (i == 0) ? ins : NULL);
+            continue;
+        }
         long_scratch_load_a(isel, scratch_base + i, (i == 0) ? ins : NULL);
         c51_long_store_a_to_loc(isel, dest, width, i, NULL);
     }

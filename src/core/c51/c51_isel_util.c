@@ -377,9 +377,12 @@ void emit_load_symbol_byte(ISelContext* isel, const char* sym, int offset, const
     }
 
     if (sym_sec == SEC_IDATA) {
-        isel_emit(isel, "MOV", "A", ref, ssa);
-        if (strcmp(dst, "A") != 0) {
-            isel_emit(isel, "MOV", dst, "A", NULL);
+        if (strcmp(dst, "A") == 0) {
+            isel_emit(isel, "MOV", "A", ref, ssa);
+        } else {
+            free(ssa);
+            ssa = NULL;
+            emit_mov(isel, dst, ref, ins);
         }
         free(ssa);
         return;
@@ -429,12 +432,13 @@ void emit_store_symbol_byte(ISelContext* isel, const char* sym, int offset, cons
     }
 
     if (sym_sec == SEC_IDATA) {
-        if (strcmp(src, "A") != 0) emit_mov(isel, "A", src, ins);
-        else {
+        if (strcmp(src, "A") == 0) {
             char* ssa = instr_to_ssa_str(ins);
+            isel_emit(isel, "MOV", ref, "A", ssa);
             free(ssa);
+        } else {
+            emit_mov(isel, ref, src, ins);
         }
-        isel_emit(isel, "MOV", ref, "A", NULL);
         return;
     }
 
