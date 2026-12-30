@@ -759,3 +759,11 @@ version: 0.3.9 (sim51 热路径优化 + c51 long/指针/比较优化, 2026-12-30
     s51 对照 128/133（5 个 STC32G ISR 时序用例差异不变）；
     sim test-all 全绿 (251/8051/IR/RISC-V/外设)；c51 suite 汇编指令数
     25649 → 22292 (-13.1%)
+
+version: 0.3.10 (c51 helper 参数并行装载 + 并行寄存器搬运循环修复, 2026-12-30)
+  - long 乘除 helper 参数改为并行寄存器搬运，支持寄存器/内存/常量混合源并处理循环交换
+  - 修复 emit_parallel_reg_moves 循环搬运用 A 作临时导致值被覆盖的问题（改用 B 保存）
+  - c51 suite 汇编指令数 22292 → 22062；105_long_div 911→814、
+    126_signed_divmod 1208→1164、112_long_stress 1057→1030、104_long_mul 454→404
+  - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133 不变；
+    Keil 对比总指令 67931 / 65926 = 103.0%

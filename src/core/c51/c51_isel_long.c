@@ -955,16 +955,35 @@ static void long_snapshot_reg_to_scratch(ISelContext* isel, const char* reg, int
     isel_emit(isel, "MOV", ref, "A", NULL);
 }
 
+static bool long_helper_parse_move(const char* op, int dst, RegMove* m) {
+    if (!op || !op[0] || !m) return false;
+    int r = reg_index_from_name(op);
+    if (r >= 0) {
+        m->dst = dst;
+        m->src = r;
+        return true;
+    }
+    if (op[0] == '#') {
+        m->dst = dst;
+        m->src = IMM_REG;
+        m->imm = atoi(op + 1);
+        return true;
+    }
+    if (strlen(op) >= sizeof(m->opnd)) return false;
+    m->dst = dst;
+    m->src = OPND_REG;
+    snprintf(m->opnd, sizeof(m->opnd), "%s", op);
+    return true;
+}
+
 /* 快速装载 long helper 参数: R4..R7 = lhs(MSB..LSB), R0..R3 = rhs(MSB..LSB) */
 static bool long_helper_load_operands_fast(ISelContext* isel, Instr* ins,
                                            ValueName lhs, ValueName rhs,
                                            bool rhs_const, int64_t rhs_imm) {
     char lb[4][192], rb[4][192];
     if (!long_fill_operand_bytes_fast(isel, ins, lhs, false, lb)) return false;
-    for (int i = 0; i < 4; i++) {
-        if (lb[i][0] == 'R' && lb[i][1] >= '4' && lb[i][1] <= '7') return false;
+    for (int i = 0; i < 4; i++)
         if (strcmp(lb[i], "A") == 0) return false;
-    }
     if (rhs_const) {
         for (int i = 0; i < 4; i++) {
             int b = (int)(((uint64_t)rhs_imm >> (8 * i)) & 0xFF);
@@ -972,18 +991,20 @@ static bool long_helper_load_operands_fast(ISelContext* isel, Instr* ins,
         }
     } else {
         if (!long_fill_operand_bytes_fast(isel, ins, rhs, true, rb)) return false;
-        for (int i = 0; i < 4; i++) {
-            if (rb[i][0] == 'R' || strcmp(rb[i], "A") == 0) return false;
-        }
+        for (int i = 0; i < 4; i++)
+            if (strcmp(rb[i], "A") == 0) return false;
     }
-    emit_mov(isel, "R4", lb[3], ins);
-    emit_mov(isel, "R5", lb[2], NULL);
-    emit_mov(isel, "R6", lb[1], NULL);
-    emit_mov(isel, "R7", lb[0], NULL);
-    emit_mov(isel, "R0", rb[3], NULL);
-    emit_mov(isel, "R1", rb[2], NULL);
-    emit_mov(isel, "R2", rb[1], NULL);
-    emit_mov(isel, "R3", rb[0], NULL);
+    RegMove moves[8];
+    int nmv = 0;
+    if (!long_helper_parse_move(lb[3], 4, &moves[nmv++])) return false;
+    if (!long_helper_parse_move(lb[2], 5, &moves[nmv++])) return false;
+    if (!long_helper_parse_move(lb[1], 6, &moves[nmv++])) return false;
+    if (!long_helper_parse_move(lb[0], 7, &moves[nmv++])) return false;
+    if (!long_helper_parse_move(rb[3], 0, &moves[nmv++])) return false;
+    if (!long_helper_parse_move(rb[2], 1, &moves[nmv++])) return false;
+    if (!long_helper_parse_move(rb[1], 2, &moves[nmv++])) return false;
+    if (!long_helper_parse_move(rb[0], 3, &moves[nmv++])) return false;
+    emit_parallel_reg_moves(isel, moves, nmv, ins);
     return true;
 }
 

@@ -586,6 +586,8 @@ void isel_store_spill_from_reg(ISelContext* isel, ValueName val, int reg, int si
     }
 }
 
+#define SAVED_B_SRC (-7)
+
 void emit_parallel_reg_moves(ISelContext* isel, RegMove* moves, int n, Instr* ins) {
     if (!isel || !moves || n <= 0) return;
 
@@ -627,7 +629,8 @@ void emit_parallel_reg_moves(ISelContext* isel, RegMove* moves, int n, Instr* in
 
             if (!dst_used_as_src) {
                 const char* dst = isel_reg_name(moves[i].dst);
-                const char* src = (moves[i].src == ACC_REG) ? "A" : isel_reg_name(moves[i].src);
+                const char* src = (moves[i].src == ACC_REG) ? "A" :
+                                  (moves[i].src == SAVED_B_SRC) ? "B" : isel_reg_name(moves[i].src);
                 emit_mov(isel, dst, src, ins);
                 done[i] = true;
                 remaining--;
@@ -639,7 +642,7 @@ void emit_parallel_reg_moves(ISelContext* isel, RegMove* moves, int n, Instr* in
 
         int cyc = -1;
         for (int i = 0; i < n; i++) {
-            if (!done[i] && moves[i].src >= 0) {
+            if (!done[i] && (moves[i].src >= 0 || moves[i].src == ACC_REG)) {
                 cyc = i;
                 break;
             }
@@ -647,11 +650,14 @@ void emit_parallel_reg_moves(ISelContext* isel, RegMove* moves, int n, Instr* in
         if (cyc < 0) break;
 
         int saved_src = moves[cyc].src;
-        emit_mov(isel, "A", isel_reg_name(saved_src), ins);
+        if (saved_src == ACC_REG)
+            emit_mov(isel, "B", "A", ins);
+        else
+            emit_mov(isel, "B", isel_reg_name(saved_src), ins);
 
         for (int j = 0; j < n; j++) {
             if (!done[j] && moves[j].src == saved_src) {
-                moves[j].src = -2;
+                moves[j].src = SAVED_B_SRC;
             }
         }
     }
