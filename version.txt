@@ -803,3 +803,13 @@ version: 0.3.14 (c51 溢出目标位运算直写, 2026-12-30)
   - c51 suite 汇编指令总数 21785 → 21767；130_xdata_spill_ops 424→418
   - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
     sim test-all 全绿；Keil 对比总指令 66818 / 65926 = 101.4%
+
+version: 0.3.15 (c51 旋转循环归纳比较 + NE 比较安全操作数, 2026-12-30)
+  - pass_induction_cmp 支持循环旋转后的 lt/le(add(phi,k), C) 形式，改写为 NE
+    并修复 step 判定误用 compare lhs 的问题（17_do_while / 18_nested_loop 等受益）
+  - emit_ne 分支融合改用 get_s16cmp_lo/hi_operand，IDATA/DATA 溢出操作数不再重复
+    reload 到寄存器；XDATA 溢出走安全 scratch 操作数
+  - c51 suite 汇编指令总数 21767 → 21686；17_do_while 61→58、18_nested_loop 48→45
+  - Keil 对比总指令 66299 / 65926 = 100.6%（代码 85.3%）
+  - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
+    sim test-all 全绿

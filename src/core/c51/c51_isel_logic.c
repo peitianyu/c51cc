@@ -858,8 +858,8 @@ void emit_ne(ISelContext* isel, Instr* ins, Instr* next) {
             if (!src2_is_const && src2_is_imm) { cst2 = imm_val; src2_is_const = true; }
 
             if (src2_is_const && cmp_is_16 && ((cst2 >> 8) & 0xFF) == 0) {
-                const char* s1_lo = isel_get_extended_lo_reg(isel, src1, 2);
-                const char* s1_hi = isel_get_extended_hi_reg(isel, src1, 2);
+                const char* s1_lo = get_s16cmp_lo_operand(isel, src1);
+                const char* s1_hi = get_s16cmp_hi_operand(isel, src1);
                 char imm_lo[16];
                 snprintf(imm_lo, sizeof(imm_lo), "#%d", (int)(cst2 & 0xFF));
                 emit_mov(isel, "A", s1_lo, ins);
@@ -867,7 +867,7 @@ void emit_ne(ISelContext* isel, Instr* ins, Instr* next) {
                 isel_emit(isel, "ORL", "A", s1_hi, NULL);
                 isel_emit(isel, "JNZ", l_taken, NULL, NULL);
             } else {
-                const char* s1_lo = isel_get_extended_lo_reg(isel, src1, cmp_is_16 ? 2 : 1);
+                const char* s1_lo = get_s16cmp_lo_operand(isel, src1);
                 emit_mov(isel, "A", s1_lo, ins);
                 if (src2_is_const) {
                     char arg2[64];
@@ -875,13 +875,13 @@ void emit_ne(ISelContext* isel, Instr* ins, Instr* next) {
                     isel_emit(isel, "CJNE", "A", arg2, NULL);
                 } else {
                     const char* s2_lo = save_acc_operand_in_b(isel,
-                        isel_get_extended_lo_reg(isel, src2, cmp_is_16 ? 2 : 1));
+                        get_s16cmp_lo_operand(isel, src2));
                     char arg2[64];
                     snprintf(arg2, sizeof(arg2), "%s, %s", s2_lo, l_taken);
                     isel_emit(isel, "CJNE", "A", arg2, NULL);
                 }
                 if (cmp_is_16) {
-                    const char* s1_hi = isel_get_extended_hi_reg(isel, src1, 2);
+                    const char* s1_hi = get_s16cmp_hi_operand(isel, src1);
                     emit_mov(isel, "A", s1_hi, NULL);
                     if (src2_is_const) {
                         char arg2[64];
@@ -889,7 +889,7 @@ void emit_ne(ISelContext* isel, Instr* ins, Instr* next) {
                         isel_emit(isel, "CJNE", "A", arg2, NULL);
                     } else {
                         const char* s2_hi = save_acc_operand_in_b(isel,
-                            isel_get_extended_hi_reg(isel, src2, 2));
+                            get_s16cmp_hi_operand(isel, src2));
                         char arg2[64];
                         snprintf(arg2, sizeof(arg2), "%s, %s", s2_hi, l_taken);
                         isel_emit(isel, "CJNE", "A", arg2, NULL);
@@ -1049,8 +1049,8 @@ void emit_ne(ISelContext* isel, Instr* ins, Instr* next) {
                     int cmp_is_16 = (get_value_size(isel, src1) == 2);
 
                     if (src2_is_const && cmp_is_16 && ((cst2 >> 8) & 0xFF) == 0) {
-                        const char* s1_lo = isel_get_extended_lo_reg(isel, src1, 2);
-                        const char* s1_hi = isel_get_extended_hi_reg(isel, src1, 2);
+                        const char* s1_lo = get_s16cmp_lo_operand(isel, src1);
+                        const char* s1_hi = get_s16cmp_hi_operand(isel, src1);
                         char imm_lo[16];
                         snprintf(imm_lo, sizeof(imm_lo), "#%d", (int)(cst2 & 0xFF));
                         emit_mov(isel, "A", s1_lo, ins);
@@ -1058,7 +1058,7 @@ void emit_ne(ISelContext* isel, Instr* ins, Instr* next) {
                         isel_emit(isel, "ORL", "A", s1_hi, NULL);
                         isel_emit(isel, "JNZ", l_ne_taken, NULL, NULL);
                     } else {
-                        const char* s1_lo = isel_get_extended_lo_reg(isel, src1, cmp_is_16 ? 2 : 1);
+                        const char* s1_lo = get_s16cmp_lo_operand(isel, src1);
                         emit_mov(isel, "A", s1_lo, ins);
                         if (src2_is_const) {
                             char arg2[64];
@@ -1066,20 +1066,20 @@ void emit_ne(ISelContext* isel, Instr* ins, Instr* next) {
                             isel_emit(isel, "CJNE", "A", arg2, NULL);
                         } else {
                             const char* s2_lo = save_acc_operand_in_b(isel,
-                                isel_get_extended_lo_reg(isel, src2, cmp_is_16 ? 2 : 1));
+                                get_s16cmp_lo_operand(isel, src2));
                             char arg2[64];
                             snprintf(arg2, sizeof(arg2), "%s, %s", s2_lo, l_ne_taken);
                             isel_emit(isel, "CJNE", "A", arg2, NULL);
                         }
                         if (cmp_is_16) {
-                            const char* s1_hi = isel_get_extended_hi_reg(isel, src1, 2);
+                            const char* s1_hi = get_s16cmp_hi_operand(isel, src1);
                             emit_mov(isel, "A", s1_hi, NULL);
                             if (src2_is_const) {
                                 char arg2[64];
                                 snprintf(arg2, sizeof(arg2), "#%d, %s", (int)((cst2 >> 8) & 0xFF), l_ne_taken);
                                 isel_emit(isel, "CJNE", "A", arg2, NULL);
                             } else {
-                                const char* s2_hi = save_acc_operand_in_b(isel, isel_get_extended_hi_reg(isel, src2, 2));
+                                const char* s2_hi = save_acc_operand_in_b(isel, get_s16cmp_hi_operand(isel, src2));
                                 char arg2[64];
                                 snprintf(arg2, sizeof(arg2), "%s, %s", s2_hi, l_ne_taken);
                                 isel_emit(isel, "CJNE", "A", arg2, NULL);
@@ -1129,8 +1129,8 @@ void emit_ne(ISelContext* isel, Instr* ins, Instr* next) {
 
                 if (src2_is_const && cmp_is_16 && ((cst2 >> 8) & 0xFF) == 0) {
                     /* 16-bit NE constant (hi==0): XRL+ORL+JNZ �?taken trampoline */
-                    const char* s1_lo = isel_get_extended_lo_reg(isel, src1, 2);
-                    const char* s1_hi = isel_get_extended_hi_reg(isel, src1, 2);
+                    const char* s1_lo = get_s16cmp_lo_operand(isel, src1);
+                    const char* s1_hi = get_s16cmp_hi_operand(isel, src1);
                     char imm_lo[16];
                     snprintf(imm_lo, sizeof(imm_lo), "#%d", (int)(cst2 & 0xFF));
 
@@ -1140,27 +1140,27 @@ void emit_ne(ISelContext* isel, Instr* ins, Instr* next) {
                     isel_emit(isel, "JNZ", l_ne_taken, NULL, NULL);
                 } else {
                     /* General CJNE path */
-                    const char* s1_lo = isel_get_extended_lo_reg(isel, src1, cmp_is_16 ? 2 : 1);
+                    const char* s1_lo = get_s16cmp_lo_operand(isel, src1);
                     emit_mov(isel, "A", s1_lo, ins);
                     if (src2_is_const) {
                         char arg2[64];
                         snprintf(arg2, sizeof(arg2), "#%d, %s", (int)(cst2 & 0xFF), l_ne_taken);
                         isel_emit(isel, "CJNE", "A", arg2, NULL);
                     } else {
-                        const char* s2_lo = save_acc_operand_in_b(isel, isel_get_extended_lo_reg(isel, src2, cmp_is_16 ? 2 : 1));
+                        const char* s2_lo = save_acc_operand_in_b(isel, get_s16cmp_lo_operand(isel, src2));
                         char arg2[64];
                         snprintf(arg2, sizeof(arg2), "%s, %s", s2_lo, l_ne_taken);
                         isel_emit(isel, "CJNE", "A", arg2, NULL);
                     }
                     if (cmp_is_16) {
-                        const char* s1_hi = isel_get_extended_hi_reg(isel, src1, 2);
+                        const char* s1_hi = get_s16cmp_hi_operand(isel, src1);
                         emit_mov(isel, "A", s1_hi, NULL);
                         if (src2_is_const) {
                             char arg2[64];
                             snprintf(arg2, sizeof(arg2), "#%d, %s", (int)((cst2 >> 8) & 0xFF), l_ne_taken);
                             isel_emit(isel, "CJNE", "A", arg2, NULL);
                         } else {
-                            const char* s2_hi = save_acc_operand_in_b(isel, isel_get_extended_hi_reg(isel, src2, 2));
+                            const char* s2_hi = save_acc_operand_in_b(isel, get_s16cmp_hi_operand(isel, src2));
                             char arg2[64];
                             snprintf(arg2, sizeof(arg2), "%s, %s", s2_hi, l_ne_taken);
                             isel_emit(isel, "CJNE", "A", arg2, NULL);

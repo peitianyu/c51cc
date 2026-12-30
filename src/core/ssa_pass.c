@@ -4910,6 +4910,34 @@ static bool pass_induction_cmp(Func *f, Stats *s) {
                 Instr *p = iter_next(&pit);
                 if (p && p->op == IROP_PHI && p->dest == lhs) { phi = p; break; }
             }
+            int64_t lhs_off = 0;
+            if (!phi) {
+                /* 循环旋转后条件可能比较 (phi + k)，如 lt(add(phi,1), C) */
+                Instr *ldef = find_def_instr(f, lhs);
+                if (!ldef || ldef->op != IROP_ADD || !ldef->args) continue;
+                ValueName a0 = ldef->args->len > 0 ? *(ValueName *)list_get(ldef->args, 0) : 0;
+                ValueName a1 = ldef->args->len > 1 ? *(ValueName *)list_get(ldef->args, 1) : 0;
+                ValueName base = 0;
+                int64_t k = 0;
+                bool have_k = false;
+                if (ldef->labels && ldef->labels->len > 0) {
+                    const char *dt = (const char *)list_get(ldef->labels, 0);
+                    if (dt && strcmp(dt, "imm") == 0) { k = ldef->imm.ival; have_k = true; base = a0; }
+                }
+                if (!have_k) {
+                    Instr *d1 = a1 > 0 ? find_def_instr(f, a1) : NULL;
+                    if (d1 && d1->op == IROP_CONST) { k = d1->imm.ival; have_k = true; base = a0; }
+                    else {
+                        Instr *d0 = a0 > 0 ? find_def_instr(f, a0) : NULL;
+                        if (d0 && d0->op == IROP_CONST) { k = d0->imm.ival; have_k = true; base = a1; }
+                    }
+                }
+                if (!have_k || base <= 0 || k < 0) continue;
+                for (Iter pit = list_iter(b->phis); !iter_end(pit);) {
+                    Instr *p = iter_next(&pit);
+                    if (p && p->op == IROP_PHI && p->dest == base) { phi = p; lhs_off = k; break; }
+                }
+            }
             if (!phi || !phi->args || !phi->labels || phi->args->len < 2) continue;
             if (!phi->type || phi->type->size != 2) continue;
 
@@ -4926,13 +4954,14 @@ static bool pass_induction_cmp(Func *f, Stats *s) {
                     ValueName a1 = (d->args && d->args->len > 1) ?
                         *(ValueName *)list_get(d->args, 1) : 0;
                     bool add_ok = false;
-                    if (a0 == lhs || a1 == lhs) {
+                    ValueName pdst = phi->dest;
+                    if (a0 == pdst || a1 == pdst) {
                         if (d->labels && d->labels->len > 0) {
                             const char *dt = (const char *)list_get(d->labels, 0);
                             if (dt && strcmp(dt, "imm") == 0 && d->imm.ival == 1)
                                 add_ok = true;
                         }
-                        ValueName other = (a0 == lhs) ? a1 : a0;
+                        ValueName other = (a0 == pdst) ? a1 : a0;
                         if (other > 0) {
                             Instr *od = find_def_instr(f, other);
                             if (od && od->op == IROP_CONST && od->imm.ival == 1)
@@ -4945,7 +4974,7 @@ static bool pass_induction_cmp(Func *f, Stats *s) {
             if (!init_val || !step_val) continue;
             Instr *idef = find_def_instr(f, init_val);
             if (!idef || idef->op != IROP_CONST) continue;
-            int64_t initv = idef->imm.ival;
+            int64_t initv = idef->imm.ival + lhs_off;
             if (initv < 0) continue;
 
             int64_t C = ins->imm.ival;
