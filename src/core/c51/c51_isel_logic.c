@@ -392,7 +392,6 @@ void emit_bitwise(ISelContext* isel, Instr* ins, Instr* next, const char* op_mne
     if (size >= 1 && size <= 2 && isel_value_is_spilled(isel, ins->dest)) {
         const char* dsym = lookup_value_addr_symbol(isel, ins->dest);
         if (dsym) {
-            c51_long_ensure_scratch(isel);
             for (int i = 0; i < size; i++) {
                 if (src2_is_imm) {
                     int b = (int)((imm_val >> (8 * i)) & 0xFF);
@@ -414,14 +413,6 @@ void emit_bitwise(ISelContext* isel, Instr* ins, Instr* next, const char* op_mne
                     c51_long_read_byte_a(isel, src1, i, size, (i == 0) ? ins : NULL);
                     isel_emit(isel, op_mnem, "A", "B", NULL);
                 }
-                char ref[64];
-                c51_long_scratch_ref(i, ref, sizeof(ref));
-                isel_emit(isel, "MOV", ref, "A", NULL);
-            }
-            for (int i = 0; i < size; i++) {
-                char ref[64];
-                c51_long_scratch_ref(i, ref, sizeof(ref));
-                isel_emit(isel, "MOV", "A", ref, NULL);
                 emit_store_symbol_byte(isel, dsym, i, "A", (i == 0) ? ins : NULL);
             }
             return;

@@ -797,3 +797,9 @@ version: 0.3.13 (c51 UIDIV 保留 R2/R3 + phi 合并安全修复, 2026-12-30)
     禁止把回边更新值合并进旧 phi 寄存器，避免旧值被提前覆盖
   - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
     sim test-all 全绿；Keil 对比总指令 66838 / 65926 = 101.4%
+
+version: 0.3.14 (c51 溢出目标位运算直写, 2026-12-30)
+  - emit_bitwise 溢出目标路径逐字节直接写入目标符号，去掉 __c51_lscr 中转
+  - c51 suite 汇编指令总数 21785 → 21767；130_xdata_spill_ops 424→418
+  - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
+    sim test-all 全绿；Keil 对比总指令 66818 / 65926 = 101.4%
