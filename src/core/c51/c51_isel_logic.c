@@ -2078,6 +2078,68 @@ bool is_unsigned_compare(ISelContext* isel, ValueName a, ValueName b) {
     return false;
 }
 
+/* unsigned 16-bit 与 0..255 常量的比较分支: 利用高位为 0 简化 */
+static void emit_unsigned_cmp_const_branch(ISelContext* isel, Instr* ins, ValueName var,
+                                           int64_t C, int cmp, int id_t, int id_f) {
+    const char* lo = get_s16cmp_lo_operand(isel, var);
+    const char* hi = get_s16cmp_hi_operand(isel, var);
+    if (!lo || !hi) {
+        emit_block_jump(isel, ins, id_f);
+        return;
+    }
+    if (cmp == 0 && C == 0) { emit_block_jump(isel, ins, id_f); return; }
+    if (cmp == 2 && C == 0) { emit_block_jump(isel, ins, id_t); return; }
+    char* l_true = isel_new_label(isel, "Lucmp_true");
+    char* l_false = isel_new_label(isel, "Lucmp_false");
+    char imm[16];
+
+    if (cmp == 0) { /* var < C, C in 1..255 */
+        emit_mov(isel, "A", hi, ins);
+        isel_emit(isel, "JNZ", l_false, NULL, NULL);
+        isel_emit(isel, "CLR", "C", NULL, NULL);
+        emit_mov(isel, "A", lo, NULL);
+        snprintf(imm, sizeof(imm), "#%d", (int)C);
+        isel_emit(isel, "SUBB", "A", imm, NULL);
+        isel_emit(isel, "JC", l_true, NULL, NULL);
+    } else if (cmp == 1) { /* var > C */
+        emit_mov(isel, "A", hi, ins);
+        isel_emit(isel, "JNZ", l_true, NULL, NULL);
+        if (C < 255) {
+            isel_emit(isel, "CLR", "C", NULL, NULL);
+            emit_mov(isel, "A", lo, NULL);
+            snprintf(imm, sizeof(imm), "#%d", (int)(C + 1));
+            isel_emit(isel, "SUBB", "A", imm, NULL);
+            isel_emit(isel, "JNC", l_true, NULL, NULL);
+        }
+    } else if (cmp == 2) { /* var >= C, C in 1..255 */
+        emit_mov(isel, "A", hi, ins);
+        isel_emit(isel, "JNZ", l_true, NULL, NULL);
+        isel_emit(isel, "CLR", "C", NULL, NULL);
+        emit_mov(isel, "A", lo, NULL);
+        snprintf(imm, sizeof(imm), "#%d", (int)C);
+        isel_emit(isel, "SUBB", "A", imm, NULL);
+        isel_emit(isel, "JNC", l_true, NULL, NULL);
+    } else { /* var <= C */
+        emit_mov(isel, "A", hi, ins);
+        if (C == 255) {
+            isel_emit(isel, "JZ", l_true, NULL, NULL);
+        } else {
+            isel_emit(isel, "JNZ", l_false, NULL, NULL);
+            isel_emit(isel, "CLR", "C", NULL, NULL);
+            emit_mov(isel, "A", lo, NULL);
+            snprintf(imm, sizeof(imm), "#%d", (int)(C + 1));
+            isel_emit(isel, "SUBB", "A", imm, NULL);
+            isel_emit(isel, "JC", l_true, NULL, NULL);
+        }
+    }
+    isel_emit_label(isel, l_false);
+    emit_block_jump(isel, ins, id_f);
+    isel_emit_label(isel, l_true);
+    emit_block_jump(isel, ins, id_t);
+    free(l_true);
+    free(l_false);
+}
+
 void emit_cmp_lt_gt(ISelContext* isel, Instr* ins, Instr* next, bool is_gt) {
     ValueName a = get_src1_value(ins);
     ValueName b = get_src2_value(ins);
@@ -2228,9 +2290,23 @@ void emit_cmp_lt_gt(ISelContext* isel, Instr* ins, Instr* next, bool is_gt) {
             const char* lbl_f = (const char*)list_get(next->labels, 1);
             int id_t = parse_block_id(lbl_t);
             int id_f = parse_block_id(lbl_f);
+            bool br_inv_u = false;
+            if (br_invert_get(isel, next, &br_inv_u) && br_inv_u) {
+                int tmp = id_t; id_t = id_f; id_f = tmp;
+            }
             char target_t[32]; char target_f[32];
             block_label_name(target_t, sizeof(target_t), id_t);
             block_label_name(target_f, sizeof(target_f), id_f);
+
+            int64_t lconst_tmp = 0;
+            if (w == 2 && rhs_is_imm && rhs_imm_val >= 0 && rhs_imm_val <= 0xFF &&
+                !(lhs > 0 && try_get_value_const(isel, lhs, &lconst_tmp))) {
+                emit_unsigned_cmp_const_branch(isel, ins, lhs, rhs_imm_val,
+                                               is_gt ? 1 : 0, id_t, id_f);
+                next->op = IROP_NOP;
+                if (temp_result) free_temp_reg(isel, dst_reg, size);
+                return;
+            }
 
             if (w == 1) {
                 char rlo_imm_buf[16];
@@ -2526,9 +2602,29 @@ void emit_cmp_le_ge(ISelContext* isel, Instr* ins, Instr* next, bool is_ge) {
             const char* lbl_f = (const char*)list_get(next->labels, 1);
             int id_t = parse_block_id(lbl_t);
             int id_f = parse_block_id(lbl_f);
+            bool br_inv_u = false;
+            if (br_invert_get(isel, next, &br_inv_u) && br_inv_u) {
+                int tmp = id_t; id_t = id_f; id_f = tmp;
+            }
             char target_t[32]; char target_f[32];
             block_label_name(target_t, sizeof(target_t), id_t);
             block_label_name(target_f, sizeof(target_f), id_f);
+
+            int64_t vconst_tmp = 0;
+            if (w == 2) {
+                if (is_ge && rhs_is_imm && rhs_imm_val >= 0 && rhs_imm_val <= 0xFF &&
+                    !(lhs > 0 && try_get_value_const(isel, lhs, &vconst_tmp))) {
+                    emit_unsigned_cmp_const_branch(isel, ins, lhs, rhs_imm_val, 2, id_t, id_f);
+                    next->op = IROP_NOP;
+                    return;
+                }
+                if (!is_ge && lhs_is_imm && lhs_imm_val >= 0 && lhs_imm_val <= 0xFF &&
+                    !(rhs > 0 && try_get_value_const(isel, rhs, &vconst_tmp))) {
+                    emit_unsigned_cmp_const_branch(isel, ins, rhs, lhs_imm_val, 2, id_t, id_f);
+                    next->op = IROP_NOP;
+                    return;
+                }
+            }
 
             if (w == 1) {
                 char llo_imm_buf[16], rlo_imm_buf[16];

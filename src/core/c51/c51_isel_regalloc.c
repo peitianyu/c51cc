@@ -411,7 +411,7 @@ void linscan_compute_intervals(LinearScanContext* lsc, Func* func, C51GenContext
             for (int ii = 0; ii < lsc->interval_count; ii++) {
                 LiveInterval* iv = &lsc->intervals[ii];
                 if (iv->val <= 0) continue;
-                if (iv->start <= hdr_start && iv->end >= hdr_start && iv->end < backedge_end)
+                if (iv->start < hdr_start && iv->end >= hdr_start && iv->end < backedge_end)
                     iv->end = backedge_end;
             }
         }
@@ -484,8 +484,9 @@ static int find_reusable_spill_slot(SpillSlotInfo* slots, int slot_count,
     return -1;
 }
 
-static bool interval_crosses_call(Func* func, int start, int end) {
-    if (!func || end <= start) return false;
+static unsigned int interval_call_clobber_mask(Func* func, int start, int end) {
+    unsigned int mask = 0;
+    if (!func || end <= start) return 0;
 
     int instr_idx = 0;
     for (Iter bit = list_iter(func->blocks); !iter_end(bit);) {
@@ -500,18 +501,17 @@ static bool interval_crosses_call(Func* func, int start, int end) {
                 if (!ins) continue;
 
                 if (instr_idx > start && instr_idx < end) {
-                    /* Direct function calls */
                     if (ins->op == IROP_CALL) {
-                        return true;
-                    }
-                    /* DIV/MOD/MUL on integers wider than 1 byte
-                     * are lowered to LCALL runtime helpers (?C?SIDIV etc.)
-                     * which clobber R0-R7, so treat them like calls. */
-                    if (ins->op == IROP_DIV || ins->op == IROP_MOD || ins->op == IROP_MUL) {
+                        mask |= 0xFF;
+                    } else if (ins->op == IROP_MUL) {
                         int op_size = ins->type ? c51_abi_type_size(ins->type) : 1;
-                        if (op_size > 1) {
-                            return true;
-                        }
+                        if (op_size >= 3) mask |= 0xFF;
+                        else if (op_size == 2) mask |= 0xF3;
+                    } else if (ins->op == IROP_DIV || ins->op == IROP_MOD) {
+                        int op_size = ins->type ? c51_abi_type_size(ins->type) : 1;
+                        if (op_size >= 3) mask |= 0xFF;
+                        else if (op_size == 2) mask |= 0xFD;
+                        else mask |= 0x07;
                     }
                 }
 
@@ -519,7 +519,17 @@ static bool interval_crosses_call(Func* func, int start, int end) {
             }
         }
     }
+    return mask;
+}
 
+static bool interval_crosses_call(Func* func, int start, int end) {
+    return interval_call_clobber_mask(func, start, end) != 0;
+}
+
+static bool interval_reg_range_clobbered(unsigned int clobber, int reg, int size) {
+    if (reg < 0 || size <= 0) return false;
+    for (int i = 0; i < size; i++)
+        if (reg + i < 8 && (clobber & (1u << (reg + i)))) return true;
     return false;
 }
 
@@ -700,15 +710,17 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
 
         /* 参数值：它们已经被预先分配到参数约定的寄存器 */
         if (interval->is_param) {
-            bool crosses_call = false;
+            unsigned int clobber_mask = 0;
             if (genctx && genctx->current_func) {
-                crosses_call = interval_crosses_call(genctx->current_func, interval->start, interval->end);
+                clobber_mask = interval_call_clobber_mask(genctx->current_func, interval->start, interval->end);
             }
 
             char* key = int_to_key(interval->val);
             int* param_reg_ptr = (int*)dict_get(genctx->value_to_reg, key);
             free(key);
-            if (crosses_call) {
+            bool param_clobbered = param_reg_ptr &&
+                interval_reg_range_clobbered(clobber_mask, *param_reg_ptr, interval->size);
+            if (param_clobbered) {
                 interval->reg = SPILL_REG;
                 if (genctx && genctx->value_to_reg) {
                     int* rptr = malloc(sizeof(int));
@@ -752,13 +764,10 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
         /* 返回值寄存器保护：如果是函数返回值，生命周期内禁止分配R7/R6�?*/
         // TODO: 可根据函数返回类型进一步保护R7/R6/R5/R4�?
 
-        bool crosses_call = false;
+        unsigned int clobber_mask = 0;
         if (genctx && genctx->current_func) {
-            crosses_call = interval_crosses_call(genctx->current_func, interval->start, interval->end);
+            clobber_mask = interval_call_clobber_mask(genctx->current_func, interval->start, interval->end);
         }
-        /* Values that cross a call must be spilled: all R0-R7 are clobbered
-         * by LCALL/runtime helpers. There is no callee-save in C51 ABI. */
-        bool force_spill = crosses_call;
 
         /* Attempt register allocation.
          * Priority: R0-R5 first (non-ABI temps), then R6-R7 when no call crossing.
@@ -766,18 +775,19 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
          * for the current function's return value - still allocate here and let
          * the caller handle the move at RET if needed. */
         bool allocated = false;
-        if (!force_spill) {
+        if (1) {
             /* First try R0-R5 (prefer lower regs to leave R6/R7 for return) */
-            int max_r = (crosses_call) ? C51_TEMP_REG_MAX_NOCALL : k_temp_reg_max;
+            int max_r = k_temp_reg_max;
             if (dbg) {
-                fprintf(stderr, "  [linscan] v%d start=%d end=%d size=%d crosses_call=%d force_spill=%d\n",
-                        interval->val, interval->start, interval->end, interval->size, (int)crosses_call, (int)force_spill);
+                fprintf(stderr, "  [linscan] v%d start=%d end=%d size=%d clobber=%02X\n",
+                        interval->val, interval->start, interval->end, interval->size, clobber_mask);
                 for (int rr = 0; rr < 8; rr++) {
                     if (lsc->active_regs[rr] >= 0)
                         fprintf(stderr, "    active_regs[R%d]=v%d end=%d\n", rr, lsc->active_regs[rr], lsc->active_reg_end[rr]);
                 }
             }
             for (int r = k_temp_reg_min; r <= max_r; r++) {
+                if (interval_reg_range_clobbered(clobber_mask, r, interval->size)) continue;
                 if (!interval_fits_regs(lsc, r, interval->size, interval->start)) continue;
                 occupy_interval_regs(lsc, interval, r);
                 allocated = true;
@@ -1082,10 +1092,9 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
         LiveInterval* iv = &lsc->intervals[i];
         if (iv->reg != SPILL_REG) continue;
         if (iv->is_param) continue;
-        /* Skip intervals that cross a function call: the call would clobber
-         * any register we assign (C51 has no callee-saved registers). */
-        if (genctx && genctx->current_func &&
-            interval_crosses_call(genctx->current_func, iv->start, iv->end)) continue;
+        unsigned int clobber_mask = 0;
+        if (genctx && genctx->current_func)
+            clobber_mask = interval_call_clobber_mask(genctx->current_func, iv->start, iv->end);
         if (iv->size <= 0 || iv->size > 8) continue;
 
         /* Build a bitmask of registers that conflict with this interval */
@@ -1108,6 +1117,7 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
         /* Try to find a free register slot */
         for (int r = k_temp_reg_min; r <= k_temp_reg_max; r++) {
             if (r + iv->size - 1 > k_temp_reg_max) break;
+            if (interval_reg_range_clobbered(clobber_mask, r, iv->size)) continue;
             bool ok = true;
             for (int ri = 0; ri < iv->size; ri++) {
                 if (reg_busy[r + ri]) { ok = false; break; }

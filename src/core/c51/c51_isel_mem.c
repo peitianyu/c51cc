@@ -1645,6 +1645,31 @@ static void emit_scale_idx_16(ISelContext* isel, const char* dst_lo, const char*
     }
 }
 
+/* 指针值是否只被 LOAD/STORE 作为地址使用（此时 DATA/IDATA 目标只需低字节） */
+static bool offset_result_only_mem_use(ISelContext* isel, ValueName dest) {
+    if (!isel || !isel->ctx || !isel->ctx->current_func || dest <= 0) return false;
+    Func* f = isel->ctx->current_func;
+    bool used = false;
+    for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+        Block* blk = iter_next(&bit);
+        if (!blk || !blk->instrs) continue;
+        for (Iter it = list_iter(blk->instrs); !iter_end(it);) {
+            Instr* u = iter_next(&it);
+            if (!u || !u->args) continue;
+            for (int j = 0; j < u->args->len; j++) {
+                ValueName* pv = list_get(u->args, j);
+                if (!pv || *pv != dest) continue;
+                if ((u->op == IROP_LOAD || u->op == IROP_STORE) && j == 0) {
+                    used = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    return used;
+}
+
 void emit_offset(ISelContext* isel, Instr* ins) {
     if (!ins->args || ins->args->len < 2) return;
     ValueName base = *(ValueName*)list_get(ins->args, 0);
@@ -1755,6 +1780,33 @@ void emit_offset(ISelContext* isel, Instr* ins) {
         const char* bsym = addr_def_symbol(isel, base);
         if (bsym && idx_lo_buf[0] && idx_hi_buf[0]
             && strcmp(idx_lo_buf, "A") != 0 && strcmp(idx_hi_buf, "A") != 0) {
+            SectionKind bsec = get_symbol_section_kind(isel, bsym);
+            int low_k = 0;
+            bool scale_pow2_any = scale > 0 && (scale & (scale - 1)) == 0;
+            if (scale_pow2_any) {
+                int v = 1; while (v < scale) { v <<= 1; low_k++; }
+            }
+            if ((bsec == SEC_DATA || bsec == SEC_IDATA || bsec == SEC_PDATA)
+                && scale_pow2_any && offset_result_only_mem_use(isel, ins->dest)) {
+                bool dest_spilled = temp_dst || isel_value_is_spilled(isel, ins->dest);
+                const char* dsym = NULL;
+                if (dest_spilled) {
+                    dsym = lookup_value_addr_symbol(isel, ins->dest);
+                    if (!dsym) goto offset_normal_path;
+                }
+                char dptr_val[256];
+                snprintf(dptr_val, sizeof(dptr_val), "#%s", bsym);
+                isel_emit(isel, "MOV", "DPTR", dptr_val, NULL);
+                emit_mov(isel, "A", idx_lo_buf, ins);
+                for (int s = 0; s < low_k; s++)
+                    isel_emit(isel, "ADD", "A", "A", NULL);
+                isel_emit(isel, "ADD", "A", "DPL", NULL);
+                if (dest_spilled) emit_store_symbol_byte(isel, dsym, 0, "A", ins);
+                else emit_mov(isel, dst_lo, "A", ins);
+                if (temp_dst) free_temp_reg(isel, dst_reg, ptr_size);
+                return;
+            }
+offset_normal_path: ;
             int scale_k = 0;
             if (offset_scale_pow2(scale, &scale_k)) {
                 emit_scale_idx_16(isel, dst_lo, dst_hi, idx_lo_buf, idx_hi_buf, scale_k, ins);

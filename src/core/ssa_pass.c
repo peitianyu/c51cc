@@ -4887,6 +4887,89 @@ static void clear_dead_subtree(Func *f, Block *dead) {
     }
 }
 
+/* 规范循环归纳变量比较: i=init; ... i=i+1 ... while(i<C / i<=C)
+ * 当步长为 1 且 init<=目标值时，可改写为 i != 目标值，代码生成更紧凑。 */
+static bool pass_induction_cmp(Func *f, Stats *s) {
+    if (!f || !f->blocks) return false;
+    bool changed = false;
+    for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+        Block *b = iter_next(&bit);
+        if (!b || !b->instrs || !b->phis) continue;
+        for (Iter it = list_iter(b->instrs); !iter_end(it);) {
+            Instr *ins = iter_next(&it);
+            if (!ins || (ins->op != IROP_LT && ins->op != IROP_LE)) continue;
+            if (!ins->args || ins->args->len < 1) continue;
+            if (!ins->labels || ins->labels->len < 1) continue;
+            const char *tag = (const char *)list_get(ins->labels, 0);
+            if (!tag || strcmp(tag, "imm") != 0) continue;
+            ValueName lhs = *(ValueName *)list_get(ins->args, 0);
+            if (lhs <= 0) continue;
+
+            Instr *phi = NULL;
+            for (Iter pit = list_iter(b->phis); !iter_end(pit);) {
+                Instr *p = iter_next(&pit);
+                if (p && p->op == IROP_PHI && p->dest == lhs) { phi = p; break; }
+            }
+            if (!phi || !phi->args || !phi->labels || phi->args->len < 2) continue;
+            if (!phi->type || phi->type->size != 2) continue;
+
+            ValueName init_val = 0, step_val = 0;
+            for (int k = 0; k < phi->args->len; k++) {
+                ValueName v = *(ValueName *)list_get(phi->args, k);
+                Instr *d = find_def_instr(f, v);
+                if (!d) continue;
+                if (d->op == IROP_CONST) {
+                    init_val = v;
+                } else if (d->op == IROP_ADD) {
+                    ValueName a0 = (d->args && d->args->len > 0) ?
+                        *(ValueName *)list_get(d->args, 0) : 0;
+                    ValueName a1 = (d->args && d->args->len > 1) ?
+                        *(ValueName *)list_get(d->args, 1) : 0;
+                    bool add_ok = false;
+                    if (a0 == lhs || a1 == lhs) {
+                        if (d->labels && d->labels->len > 0) {
+                            const char *dt = (const char *)list_get(d->labels, 0);
+                            if (dt && strcmp(dt, "imm") == 0 && d->imm.ival == 1)
+                                add_ok = true;
+                        }
+                        ValueName other = (a0 == lhs) ? a1 : a0;
+                        if (other > 0) {
+                            Instr *od = find_def_instr(f, other);
+                            if (od && od->op == IROP_CONST && od->imm.ival == 1)
+                                add_ok = true;
+                        }
+                    }
+                    if (add_ok) step_val = v;
+                }
+            }
+            if (!init_val || !step_val) continue;
+            Instr *idef = find_def_instr(f, init_val);
+            if (!idef || idef->op != IROP_CONST) continue;
+            int64_t initv = idef->imm.ival;
+            if (initv < 0) continue;
+
+            int64_t C = ins->imm.ival;
+            bool uns = is_unsigned_type(phi->type);
+            int64_t maxc = uns ? 65535 : 32767;
+            int64_t target;
+            if (ins->op == IROP_LT) {
+                if (C < 1 || C > maxc) continue;
+                target = C;
+            } else {
+                if (C < 0 || C >= maxc) continue;
+                target = C + 1;
+            }
+            if (initv > target) continue;
+
+            ins->op = IROP_NE;
+            ins->imm.ival = target;
+            changed = true;
+            if (s) s->fold++;
+        }
+    }
+    return changed;
+}
+
 static bool pass_const_branch(Func *f, Stats *s) {
     bool changed = false;
     for (Iter it = list_iter(f->blocks); !iter_end(it);) {
@@ -6290,12 +6373,24 @@ static void ssa_infer_phi_types(Func *f) {
             if (!b || !b->phis) continue;
             for (Iter pit = list_iter(b->phis); !iter_end(pit);) {
                 Instr *p = iter_next(&pit);
-                if (!p || p->op != IROP_PHI || p->type || !p->args) continue;
+                if (!p || p->op != IROP_PHI || !p->args) continue;
+                Ctype *best = p->type;
                 for (int k = 0; k < p->args->len; k++) {
                     ValueName v = *(ValueName*)list_get(p->args, k);
                     if (v <= 0 || v == p->dest) continue;
                     Instr *d = find_def_instr(f, v);
-                    if (d && d->type) { p->type = d->type; changed = true; break; }
+                    if (!d || !d->type) continue;
+                    if (!best) { best = d->type; continue; }
+                    int bsz = best->size > 0 ? best->size : 2;
+                    int dsz = d->type->size > 0 ? d->type->size : 2;
+                    bool buns = is_unsigned_type(best) || best->type == CTYPE_PTR || best->type == CTYPE_BOOL;
+                    bool duns = is_unsigned_type(d->type) || d->type == CTYPE_PTR || d->type == CTYPE_BOOL;
+                    if (dsz > bsz || (dsz == bsz && duns && !buns))
+                        best = d->type;
+                }
+                if (best && best != p->type) {
+                    p->type = best;
+                    changed = true;
                 }
             }
         }
@@ -6384,6 +6479,7 @@ void ssa_optimize_func(Func *f, int level) {
         RUN_PASS(pass_local_opts);
         RUN_PASS(pass_bool_return_simplify);
         RUN_PASS(pass_loop_invariant_accum);
+        RUN_PASS(pass_induction_cmp);
         RUN_PASS(pass_const_branch);
         RUN_PASS(pass_br_same_target);
         RUN_PASS(pass_jump_threading);

@@ -776,3 +776,16 @@ version: 0.3.11 (c51 long 指针读取直通 + 源码 NUL 清理, 2026-12-30)
     131_large_data_layout 322→284、133_far_ptr 280→258
   - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
     sim test-all 全绿；Keil 对比总指令 67885 / 65926 = 103.0%
+
+version: 0.3.12 (c51 比较/寄存器分配/循环/动态下标优化, 2026-12-30)
+  - SSA phi 类型推断优先更宽/无符号类型，避免 unsigned 循环变量退化为有符号比较
+  - unsigned 16-bit 与 0..255 常量比较分支优化；unsigned 分支补齐 br_invert 处理
+  - 寄存器分配按 helper 精确 clobber 位图：?C?IMUL 保留 R2/R3、?C?UIDIV/SIDIV 保留 R1、
+    ?C?SCDIV 仅破坏 R0-R2；不再一律按全 R0-R7 破坏处理
+  - 循环归纳变量比较 canonicalize: i=init; i+=1 下 i<C / i<=C 改写为 i!=C / i!=C+1
+  - 动态 DATA/IDATA 数组下标寻址仅计算低字节，避免无用的 DPTR 高字节/16 位指针运算
+  - c51 suite 汇编指令总数 22045 → 21898；80_postdec 89→79、81_predec 85→75、
+    79_while_nminus 88→80、17_do_while 63→61、110_long_array 758→719
+  - Keil 对比总指令 67098 / 65926 = 101.8%（原 103.0%）
+  - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
+    sim test-all 全绿（251/8051/IR/RISC-V/外设）
