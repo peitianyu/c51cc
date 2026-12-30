@@ -665,17 +665,125 @@ static void long_scratch_st_a(ISelContext* isel, int off) {
 
 /* 4 字节 (long) 经指针加载: 指针和结果都先放固定 scratch, 避免读写目标寄存器
  * 与间接寻址 scratch/指针寄存器重叠。结果字节在 scratch 8..11 (低字节在前)。 */
+static void format_ptr_spill_operand_xdata(ISelContext* isel, const char* psym, int idx,
+                                            char* out, size_t out_size, Instr* ins);
+
+/* long 指针直接读取: 尽量直接从指针寄存器/DPTR 读入目标寄存器或溢出槽 */
+static bool emit_long_ptr_load_direct(ISelContext* isel, Instr* ins, ValueName ptr,
+                                      Ctype* ptr_type, int ptr_size, int space) {
+    if (!isel || !ins || ptr_size < 1 || ptr_size > 2) return false;
+    int ptr_reg = isel_get_value_reg(isel, ptr);
+    char ptr_spill_lo[192], ptr_spill_hi[192];
+    const char* ptr_mem_lo = NULL;
+    const char* ptr_mem_hi = NULL;
+    if (ptr_reg == SPILL_REG) {
+        const char* psym = NULL;
+        if (isel->ctx && isel->ctx->value_to_spill) {
+            char* k = int_to_key(ptr);
+            psym = (const char*)dict_get(isel->ctx->value_to_spill, k);
+            free(k);
+        }
+        if (!psym) psym = lookup_value_addr_symbol(isel, ptr);
+        if (!psym) return false;
+        format_ptr_spill_operand_xdata(isel, psym, 0, ptr_spill_lo, sizeof(ptr_spill_lo), ins);
+        format_ptr_spill_operand_xdata(isel, psym, 1, ptr_spill_hi, sizeof(ptr_spill_hi), NULL);
+        ptr_mem_lo = ptr_spill_lo;
+        ptr_mem_hi = ptr_spill_hi;
+        ptr_reg = -2;
+    }
+    if (ptr_reg < 0 && !ptr_mem_lo) return false;
+    const char* ptr_lo = ptr_mem_lo ? ptr_mem_lo :
+        (ptr_size == 1 ? (ptr_reg >= 0 ? isel_reg_name(ptr_reg) : NULL) : isel_get_lo_reg(isel, ptr));
+    const char* ptr_hi = ptr_mem_hi ? ptr_mem_hi :
+        (ptr_size == 2 ? isel_get_hi_reg(isel, ptr) : NULL);
+    if (!ptr_lo) return false;
+    if (ptr_size == 2 && !ptr_hi) return false;
+
+    int dreg = c51_long_prepare_dest_width(isel, ins, NULL, 4);
+    const char* dsym = NULL;
+    bool dest_regs = (dreg >= 0 && dreg + 3 <= 7);
+    if (dreg == SPILL_REG) {
+        dsym = lookup_value_addr_symbol(isel, ins->dest);
+        if (!dsym) return false;
+    } else if (!dest_regs) {
+        return false;
+    }
+
+    if (ptr_size <= 2 && (space == 1 || space == 2 || space == 3)) {
+        int scratch_reg = -1;
+        const char* scratch_restore = NULL;
+        if (dest_regs)
+            scratch_reg = alloc_indirect_scratch_reg_avoid(isel, &scratch_restore, dreg, dreg + 3);
+        else
+            scratch_reg = alloc_indirect_scratch_reg(isel, &scratch_restore);
+        int scratch_idx = (scratch_reg >= 0) ? scratch_reg : 0;
+        const char* scratch = isel_reg_name(scratch_idx);
+        bool direct_ok = (!dest_regs) ||
+            (scratch_idx < dreg || scratch_idx > dreg + 3);
+        if (!direct_ok) c51_long_ensure_scratch(isel);
+        if (strcmp(scratch, ptr_lo) != 0)
+            emit_mov(isel, scratch, ptr_lo, ins);
+        for (int b = 0; b < 4; b++) {
+            if (b > 0) isel_emit(isel, "INC", scratch, NULL, NULL);
+            char ref[16];
+            snprintf(ref, sizeof(ref), "@%s", scratch);
+            if (space == 3) isel_emit(isel, "MOVX", "A", ref, (b == 0) ? NULL : NULL);
+            else isel_emit(isel, "MOV", "A", ref, NULL);
+            if (direct_ok && dest_regs) {
+                emit_mov(isel, isel_reg_name(dreg + b), "A", (b == 0) ? NULL : NULL);
+            } else if (direct_ok && dsym) {
+                emit_store_symbol_byte(isel, dsym, b, "A", (b == 0) ? ins : NULL);
+            } else {
+                c51_long_ensure_scratch(isel);
+                char sref[64];
+                c51_long_scratch_ref(8 + b, sref, sizeof(sref));
+                isel_emit(isel, "MOV", sref, "A", NULL);
+            }
+        }
+        if (scratch_reg >= 0) free_indirect_scratch_reg(isel, scratch_reg, scratch_restore);
+        if (!direct_ok) c51_long_store_scratch_to_dest(isel, ins->dest, 4, 8, ins);
+        if (dest_regs)
+            for (int j = 0; j < 4; j++) isel->reg_val[dreg + j] = ins->dest;
+        return true;
+    }
+
+    if (ptr_size == 2 && (space == 4 || space == 6)) {
+        emit_mov(isel, "DPL", ptr_lo, ins);
+        emit_mov(isel, "DPH", ptr_hi, NULL);
+        for (int b = 0; b < 4; b++) {
+            if (b > 0) isel_emit(isel, "INC", "DPTR", NULL, NULL);
+            if (space == 6) {
+                isel_emit(isel, "CLR", "A", NULL, NULL);
+                isel_emit(isel, "MOVC", "A", "@A+DPTR", NULL);
+            } else {
+                isel_emit(isel, "MOVX", "A", "@DPTR", NULL);
+            }
+            if (dest_regs) {
+                emit_mov(isel, isel_reg_name(dreg + b), "A", NULL);
+            } else {
+                emit_store_symbol_byte(isel, dsym, b, "A", (b == 0) ? ins : NULL);
+            }
+        }
+        if (dest_regs)
+            for (int j = 0; j < 4; j++) isel->reg_val[dreg + j] = ins->dest;
+        return true;
+    }
+    return false;
+}
+
 static bool emit_long_ptr_load(ISelContext* isel, Instr* ins, ValueName ptr,
                                Ctype* ptr_type, int load_size) {
     if (!isel || !ins || load_size != 4) return false;
     int ptr_size = c51_abi_type_size(ptr_type);
     if (ptr_size <= 0 || ptr_size > 3) ptr_size = 2;
+    int space = resolve_ptr_space(isel, ptr, ptr_type);
+    if (emit_long_ptr_load_direct(isel, ins, ptr, ptr_type, ptr_size, space))
+        return true;
     c51_long_ensure_scratch(isel);
     for (int i = 0; i < ptr_size; i++) {
         c51_long_read_byte_a(isel, ptr, i, ptr_size, (i == 0) ? ins : NULL);
         long_scratch_st_a(isel, i);
     }
-    int space = resolve_ptr_space(isel, ptr, ptr_type);
 
     bool need_indirect = false;
     if (ptr_size == 1) need_indirect = true;
@@ -1091,7 +1199,7 @@ static void store_ptr_emit_byte(ISelContext* isel, const char* scratch, const ch
     if (strcmp(space_kind, "data") == 0) {
         char ref[16];
         snprintf(ref, sizeof(ref), "@%s", scratch);
-        bool is_reg = (voperand && voperand[0] == 'R' && voperand[1] >= '0' && voperand[1] <= '7' && voperand[2] == ' ');
+        bool is_reg = (voperand && voperand[0] == 'R' && voperand[1] >= '0' && voperand[1] <= '7' && voperand[2] == '\0');
         if (voperand && (voperand[0] == '#' || (!is_reg && strcmp(voperand, "A") != 0))) {
             /* MOV @Ri,#imm 或 MOV @Ri,direct 均为单指令 */
             isel_emit(isel, "MOV", ref, voperand, first ? ssa : NULL);
