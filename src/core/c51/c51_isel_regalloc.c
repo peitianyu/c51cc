@@ -411,7 +411,7 @@ void linscan_compute_intervals(LinearScanContext* lsc, Func* func, C51GenContext
             for (int ii = 0; ii < lsc->interval_count; ii++) {
                 LiveInterval* iv = &lsc->intervals[ii];
                 if (iv->val <= 0) continue;
-                if (iv->start < hdr_start && iv->end >= hdr_start && iv->end < backedge_end)
+                if (iv->start <= hdr_start && iv->end >= hdr_start && iv->end < backedge_end)
                     iv->end = backedge_end;
             }
         }
@@ -510,7 +510,7 @@ static unsigned int interval_call_clobber_mask(Func* func, int start, int end) {
                     } else if (ins->op == IROP_DIV || ins->op == IROP_MOD) {
                         int op_size = ins->type ? c51_abi_type_size(ins->type) : 1;
                         if (op_size >= 3) mask |= 0xFF;
-                        else if (op_size == 2) mask |= 0xFD;
+                        else if (op_size == 2) mask |= 0xF3;
                         else mask |= 0x07;
                     }
                 }
@@ -1030,6 +1030,23 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
                             }
                             if (!src_is_backedge_update) {
                                 conflict = true;
+                            }
+                        }
+                    }
+
+                    /* 同一边上若有其它 phi 需要读取旧 phi 值 (如 a,b 交换),
+                     * 不能把回边更新值合并进旧 phi 的寄存器，否则旧值会被提前覆盖。 */
+                    if (!conflict && phi->labels && ai < phi->labels->len) {
+                        const char* edge_lbl = (const char*)list_get(phi->labels, ai);
+                        for (Iter qit = list_iter(blk->phis); !iter_end(qit) && !conflict;) {
+                            Instr* q = iter_next(&qit);
+                            if (!q || q == phi || q->op != IROP_PHI || !q->args || !q->labels) continue;
+                            int qn = q->labels->len < q->args->len ? q->labels->len : q->args->len;
+                            for (int qk = 0; qk < qn; qk++) {
+                                const char* ql = (const char*)list_get(q->labels, qk);
+                                if (!ql || !edge_lbl || strcmp(ql, edge_lbl) != 0) continue;
+                                ValueName qv = *(ValueName*)list_get(q->args, qk);
+                                if (qv == dst_val) { conflict = true; break; }
                             }
                         }
                     }
