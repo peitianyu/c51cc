@@ -745,3 +745,17 @@ version: 0.3.8 (代码整理: sim251 并入 sim + 清理未使用脚本, 2026-12
   - 回归: 251 functional 103 PASS、suite 133 OK、execute 106/106；
     8051 差分 133/133 + 104/104；IR oracle 0 差异；RISC-V 16/16；
     STC32G 外设模型 14/14；c51 suite 133/133
+
+version: 0.3.9 (sim51 热路径优化 + c51 long/指针/比较优化, 2026-12-30)
+  - sim 8051 核心: 奇偶校验位运算、寄存器组基址 PSW&0x18、删除重复 set_p、
+    add8/sub8 单次 PSW 写回、fetch16 合并、定时器停用快路径、无设备 tick 时
+    跳过设备 tick 循环、arch_step 内维护 cycles；100M 指令基准约提升 15%
+  - c51 long: 4 字节转换/截断直拷、乘除 helper 直接装载 R4-R7/R0-R3 与结果直写、
+    long 相等比较 B 累加与比较-分支融合、spill↔spill 直拷、符号加载直写
+  - c51 内存/窥孔: 2 的幂下标缩放（含溢出回退路径）、间接 long store 跳过 scratch、
+    常量移位 0/1 优化、DPTR 重复加载删除；修复窥孔 instr_reads_acc 对 ORL direct,A
+    读 A 判定
+  - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS；
+    s51 对照 128/133（5 个 STC32G ISR 时序用例差异不变）；
+    sim test-all 全绿 (251/8051/IR/RISC-V/外设)；c51 suite 汇编指令数
+    25649 → 22292 (-13.1%)

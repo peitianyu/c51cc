@@ -302,14 +302,17 @@ static bool instr_reads_acc(AsmInstr* ins) {
         if (src && strncmp(src, "ACC.", 4) == 0) return true;
         return false;
     }
-    /* Arithmetic/logic with A as implicit source */
+    /* Arithmetic/logic with A as implicit source or explicit second operand */
     if (strcmp(op, "ADD") == 0 || strcmp(op, "ADDC") == 0 ||
         strcmp(op, "SUBB") == 0 || strcmp(op, "ANL") == 0 ||
         strcmp(op, "ORL") == 0 || strcmp(op, "XRL") == 0 ||
         strcmp(op, "CJNE") == 0 || strcmp(op, "JNZ") == 0 ||
         strcmp(op, "JZ") == 0) {
         const char* dst = get_operand(ins, 0);
-        return dst && operands_equal(dst, "A");
+        const char* src = get_operand(ins, 1);
+        if (dst && operands_equal(dst, "A")) return true;
+        if (src && operands_equal(src, "A")) return true;
+        return false;
     }
     /* Instructions that always read A */
     if (strcmp(op, "CPL") == 0 || strcmp(op, "RL") == 0 || strcmp(op, "RR") == 0 ||

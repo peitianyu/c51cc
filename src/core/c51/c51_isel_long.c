@@ -1138,6 +1138,27 @@ enum {
     LCMP_GE,
 };
 
+/* long 比较结果仅被紧随的 BR 使用时可跳过 bool 物化 */
+static bool long_cmp_only_br_use(ISelContext* isel, Instr* cmp, Instr* br) {
+    if (!isel || !isel->ctx || !isel->ctx->current_func) return false;
+    if (!cmp || !br || br->op != IROP_BR) return false;
+    if (!br->args || br->args->len < 1 || !br->labels || br->labels->len < 2) return false;
+    ValueName cond = *(ValueName*)list_get(br->args, 0);
+    if (cond != cmp->dest) return false;
+    Func* f = isel->ctx->current_func;
+    for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+        Block* blk = iter_next(&bit);
+        if (!blk || !blk->instrs) continue;
+        for (Iter it = list_iter(blk->instrs); !iter_end(it);) {
+            Instr* t = iter_next(&it);
+            if (!t || t == br || t == cmp) continue;
+            if (t->op == IROP_NOP || t->op == IROP_CONST) continue;
+            if (instr_uses_value(t, cmp->dest)) return false;
+        }
+    }
+    return true;
+}
+
 static bool long_emit_cmp_fast(ISelContext* isel, Instr* ins, Instr* next,
                                ValueName lhs, ValueName rhs, int kind, bool is_unsigned) {
     int64_t imm = 0;
@@ -1167,16 +1188,12 @@ static bool long_emit_cmp_fast(ISelContext* isel, Instr* ins, Instr* next,
             isel_emit(isel, "MOV", "A", lb[i], ssa);
             if (ssa) free(ssa);
             isel_emit(isel, "XRL", "A", rb[i], NULL);
-            if (i == 0) {
-                isel_emit(isel, "MOV", s14, "A", NULL);
-            } else {
+            if (i == 0)
                 isel_emit(isel, "MOV", "B", "A", NULL);
-                isel_emit(isel, "MOV", "A", s14, NULL);
-                isel_emit(isel, "ORL", "A", "B", NULL);
-                isel_emit(isel, "MOV", s14, "A", NULL);
-            }
+            else
+                isel_emit(isel, "ORL", "B", "A", NULL);
         }
-        isel_emit(isel, "MOV", "A", s14, NULL);
+        isel_emit(isel, "MOV", "A", "B", NULL);
     } else {
         bool swap = (kind == LCMP_GT || kind == LCMP_LE);
         char (*minb)[192] = swap ? rb : lb;
@@ -1203,6 +1220,36 @@ static bool long_emit_cmp_fast(ISelContext* isel, Instr* ins, Instr* next,
         }
     }
 
+    bool taken_on_carry = false;
+    if (long_cmp_only_br_use(isel, ins, next)) {
+        const char* lbl_t = (const char*)list_get(next->labels, 0);
+        const char* lbl_f = (const char*)list_get(next->labels, 1);
+        int id_t = parse_block_id(lbl_t);
+        int id_f = parse_block_id(lbl_f);
+        if (id_t >= 0 && id_f >= 0) {
+            char target_t[32], target_f[32];
+            block_label_name(target_t, sizeof(target_t), id_t);
+            block_label_name(target_f, sizeof(target_f), id_f);
+            char* l_taken = isel_new_label(isel, "Llcmp_br_taken");
+            const char* jcc;
+            if (is_eq) {
+                jcc = (kind == LCMP_EQ) ? "JZ" : "JNZ";
+            } else {
+                taken_on_carry = (kind == LCMP_LT || kind == LCMP_GT);
+                jcc = taken_on_carry ? "JC" : "JNC";
+            }
+            isel_emit(isel, jcc, l_taken, NULL, NULL);
+            emit_phi_copies_for_edge(isel, isel->current_block_id, id_f, ins);
+            isel_emit(isel, "LJMP", target_f, NULL, NULL);
+            isel_emit_label(isel, l_taken);
+            emit_phi_copies_for_edge(isel, isel->current_block_id, id_t, ins);
+            isel_emit(isel, "LJMP", target_t, NULL, NULL);
+            free(l_taken);
+            next->op = IROP_NOP;
+            return true;
+        }
+    }
+
     int dsize = ins->type ? c51_abi_type_size(ins->type) : get_value_size(isel, ins->dest);
     if (dsize < 1) dsize = 1;
     bool dest_spilled = isel_value_is_spilled(isel, ins->dest);
@@ -1222,13 +1269,10 @@ static bool long_emit_cmp_fast(ISelContext* isel, Instr* ins, Instr* next,
     char lb_true[64], lb_end[64];
     snprintf(lb_true, sizeof(lb_true), "%s:", l_true);
     snprintf(lb_end, sizeof(lb_end), "%s:", l_end);
-    bool taken_on_carry = false;
     if (is_eq) {
         if (kind == LCMP_EQ) isel_emit(isel, "JZ", l_true, NULL, NULL);
         else isel_emit(isel, "JNZ", l_true, NULL, NULL);
     } else {
-        bool swap = (kind == LCMP_GT || kind == LCMP_LE);
-        (void)swap;
         taken_on_carry = (kind == LCMP_LT || kind == LCMP_GT);
         isel_emit(isel, taken_on_carry ? "JC" : "JNC", l_true, NULL, NULL);
     }

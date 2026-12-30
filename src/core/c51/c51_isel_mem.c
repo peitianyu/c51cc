@@ -644,6 +644,8 @@ static void emit_materialize_pointer_symbol(ISelContext* isel, const char* sym,
 static void c51_fmt_ref(char* out, size_t n, const char* sym, int off);
 static void spilled_fallback_operand(ISelContext* isel, ValueName v, int byte_idx,
                                      char* out, size_t n);
+static bool offset_scale_pow2(int scale, int* out_k);
+
 static bool emit_offset_spilled_fallback(ISelContext* isel, Instr* ins,
                                          ValueName base, ValueName idx,
                                          bool idx_is_imm, int64_t idx_imm,
@@ -1086,6 +1088,19 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
 
 static void store_ptr_emit_byte(ISelContext* isel, const char* scratch, const char* space_kind,
                                 const char* voperand, bool first, const char* ssa) {
+    if (strcmp(space_kind, "data") == 0) {
+        char ref[16];
+        snprintf(ref, sizeof(ref), "@%s", scratch);
+        bool is_reg = (voperand && voperand[0] == 'R' && voperand[1] >= '0' && voperand[1] <= '7' && voperand[2] == ' ');
+        if (voperand && (voperand[0] == '#' || (!is_reg && strcmp(voperand, "A") != 0))) {
+            /* MOV @Ri,#imm 或 MOV @Ri,direct 均为单指令 */
+            isel_emit(isel, "MOV", ref, voperand, first ? ssa : NULL);
+            return;
+        }
+        if (strcmp(voperand, "A") != 0) emit_mov(isel, "A", voperand, NULL);
+        isel_emit(isel, "MOV", ref, "A", first ? ssa : NULL);
+        return;
+    }
     if (strcmp(voperand, "A") != 0) emit_mov(isel, "A", voperand, first ? NULL : NULL);
     if (strcmp(space_kind, "xdata") == 0) {
         isel_emit(isel, "MOVX", "@DPTR", "A", first ? ssa : NULL);
@@ -1138,20 +1153,46 @@ static bool emit_store_to_pointer_value(ISelContext* isel, Instr* ins, ValueName
 
     char vbytes[4][192];
     bool direct_byte = false;
-    if (store_size == 1) {
+    {
         int64_t immv = 0;
         if (try_get_value_const(isel, val, &immv)) {
-            snprintf(vbytes[0], sizeof(vbytes[0]), "#%d", (int)(immv & 0xFF));
+            for (int b = 0; b < store_size; b++)
+                snprintf(vbytes[b], sizeof(vbytes[b]), "#%d", (int)((immv >> (8 * b)) & 0xFF));
             direct_byte = true;
         } else {
             int vr = isel_get_value_reg(isel, val);
             int vsize = get_value_size(isel, val);
-            int rb = (vsize == 2) ? vr + 1 : vr;
-            int pbegin = (ptr_reg >= 0) ? ptr_reg : 99;
-            int pend = (ptr_reg >= 0) ? ptr_reg + ptr_abi_size - 1 : 99;
-            if (vr >= 0 && rb >= 2 && rb < 8 && !(rb >= pbegin && rb <= pend)) {
-                snprintf(vbytes[0], sizeof(vbytes[0]), "R%d", rb);
-                direct_byte = true;
+            bool uses_indirect = (ptr_abi_size == 1 || ptr_abi_size == 3 ||
+                (ptr_abi_size == 2 && (ptr_space == 1 || ptr_space == 2 || ptr_space == 3)));
+            if (vr >= 0 && vr < 8 && vsize >= store_size) {
+                int regs[4];
+                bool ok = true;
+                int pbegin = (ptr_reg >= 0) ? ptr_reg : 99;
+                int pend = (ptr_reg >= 0) ? ptr_reg + ptr_abi_size - 1 : 99;
+                for (int b = 0; b < store_size; b++) {
+                    int r;
+                    if (vsize == 2) r = (b == 0) ? vr + 1 : vr;
+                    else if (vsize >= 3) r = vr + b;
+                    else r = vr;
+                    if (r < 0 || r >= 8) { ok = false; break; }
+                    if (r >= pbegin && r <= pend) { ok = false; break; }
+                    if (uses_indirect && (r == 0 || r == 1)) { ok = false; break; }
+                    regs[b] = r;
+                }
+                if (ok) {
+                    for (int b = 0; b < store_size; b++)
+                        snprintf(vbytes[b], sizeof(vbytes[b]), "R%d", regs[b]);
+                    direct_byte = true;
+                }
+            } else if (vr == SPILL_REG) {
+                const char* vsym = lookup_value_addr_symbol(isel, val);
+                if (vsym && get_symbol_section_kind(isel, vsym) != SEC_XDATA) {
+                    for (int b = 0; b < store_size; b++) {
+                        if (b == 0) snprintf(vbytes[b], sizeof(vbytes[b]), "%s", vsym);
+                        else snprintf(vbytes[b], sizeof(vbytes[b]), "(%s + %d)", vsym, b);
+                    }
+                    direct_byte = true;
+                }
             }
         }
     }
@@ -1420,13 +1461,31 @@ static bool emit_offset_spilled_fallback(ISelContext* isel, Instr* ins,
         isel_emit(isel, "MOV", r14, "A", NULL);
         c51_long_read_byte_a(isel, idx, 1, 2, NULL);
         isel_emit(isel, "MOV", r15, "A", NULL);
-        for (int k = 0; k < scale; k++) {
+        int scale_k = 0;
+        if (offset_scale_pow2(scale, &scale_k)) {
+            for (int s = 0; s < scale_k; s++) {
+                isel_emit(isel, "MOV", "A", r14, NULL);
+                isel_emit(isel, "ADD", "A", r14, NULL);
+                isel_emit(isel, "MOV", r14, "A", NULL);
+                isel_emit(isel, "MOV", "A", r15, NULL);
+                isel_emit(isel, "ADDC", "A", r15, NULL);
+                isel_emit(isel, "MOV", r15, "A", NULL);
+            }
             isel_emit(isel, "MOV", "A", r12, NULL);
             isel_emit(isel, "ADD", "A", r14, NULL);
             isel_emit(isel, "MOV", r12, "A", NULL);
             isel_emit(isel, "MOV", "A", r13, NULL);
             isel_emit(isel, "ADDC", "A", r15, NULL);
             isel_emit(isel, "MOV", r13, "A", NULL);
+        } else {
+            for (int k = 0; k < scale; k++) {
+                isel_emit(isel, "MOV", "A", r12, NULL);
+                isel_emit(isel, "ADD", "A", r14, NULL);
+                isel_emit(isel, "MOV", r12, "A", NULL);
+                isel_emit(isel, "MOV", "A", r13, NULL);
+                isel_emit(isel, "ADDC", "A", r15, NULL);
+                isel_emit(isel, "MOV", r13, "A", NULL);
+            }
         }
     }
 

@@ -1750,6 +1750,49 @@ static bool emit_long_cast_direct4(ISelContext* isel, Instr* ins, ValueName src,
     return true;
 }
 
+/* long -> 窄类型截断: 直接取低 dst_size 字节, 避免 scratch 往返 */
+static bool emit_long_trunc_direct(ISelContext* isel, Instr* ins, ValueName src, int dst_size) {
+    int sreg = isel_get_value_reg(isel, src);
+    bool src_is_reg = (sreg >= 0 && sreg < 8);
+    char ops[2][192];
+    if (!src_is_reg) {
+        if (sreg == ACC_REG) return false;
+        if (sreg != SPILL_REG && !lookup_value_addr_symbol(isel, src)) return false;
+        for (int i = 0; i < dst_size; i++) {
+            resolve_value_byte_operand(isel, src, i, ops[i], sizeof(ops[i]));
+            if (!ops[i][0] || strcmp(ops[i], "A") == 0) return false;
+        }
+    }
+    int dreg = c51_long_prepare_dest_width(isel, ins, NULL, dst_size);
+    if (dreg != SPILL_REG && !(dreg >= 0 && dreg + dst_size - 1 <= 7)) return false;
+    const char* dsym = NULL;
+    if (dreg == SPILL_REG) {
+        dsym = lookup_value_addr_symbol(isel, ins->dest);
+        if (!dsym) return false;
+    }
+    for (int i = 0; i < dst_size; i++) {
+        char tmp[192];
+        const char* src_op;
+        if (src_is_reg) {
+            int r = sreg + i;
+            if (r >= 8) return false;
+            snprintf(tmp, sizeof(tmp), "%s", isel_reg_name(r));
+            src_op = tmp;
+        } else {
+            src_op = ops[i];
+        }
+        if (dreg == SPILL_REG) {
+            emit_store_symbol_byte(isel, dsym, i, src_op, (i == 0) ? ins : NULL);
+        } else {
+            int dr = (dst_size == 2) ? ((i == 0) ? dreg + 1 : dreg) : dreg;
+            emit_mov(isel, isel_reg_name(dr), src_op, (i == 0) ? ins : NULL);
+        }
+    }
+    if (dreg >= 0 && dreg < 8)
+        for (int j = 0; j < dst_size; j++) isel->reg_val[dreg + j] = ins->dest;
+    return true;
+}
+
 static void emit_long_cast(ISelContext* isel, Instr* ins, ValueName src,
                            int src_size, int dst_size, bool sign_extend) {
     if (dst_size > 4) dst_size = 4;
@@ -1805,6 +1848,8 @@ static void emit_long_cast(ISelContext* isel, Instr* ins, ValueName src,
     }
 
     if (dst_size == 4 && emit_long_cast_direct4(isel, ins, src, src_size, sign_extend))
+        return;
+    if (src_size == 4 && dst_size <= 2 && emit_long_trunc_direct(isel, ins, src, dst_size))
         return;
 
     c51_long_ensure_scratch(isel);
