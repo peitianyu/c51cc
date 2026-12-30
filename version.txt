@@ -730,3 +730,18 @@ version: 0.3.7 (统一仿真器 Phase 3/4/6 收尾 + 外设测试接入, 2026-12
       间接 store 单字节常量/安全寄存器值跳过 lscr 暂存
     * c51_isel_long: __c51_swsp 仅递归程序预留, 非递归程序释放 1B IRAM
     效果: c51cc 相对 Keil C51 指令数由 180.8% 降至 104.7%, 代码字节 85.1%
+
+
+version: 0.3.8 (代码整理: sim251 并入 sim + 清理未使用脚本, 2026-12-30)
+  - sim251 独立解释器源码/兼容二进制/文档目录移除；功能测试
+    (functional.py) 与外设模型测试 (periph/) 迁入 sim/tests/；
+    Makefile 仅使用 sim/c51sim，移除 mcs251 兼容目标
+  - scripts/c251/*.py、functional.py、run_periph.py 默认路径只指向
+    sim/c51sim 与 .tmp/build/c251cc；README/设计文档同步更新
+  - devices 按芯片分目录: sim/src/devices/{8051,stc32g,riscv}/
+  - 删除未使用脚本: debug_trace.py、disasm.py、run3.py、compare_output.py、
+    compare_sdcc.py、run_sdcc_tests.py；删除旧二进制 c251cc_dbg.exe /
+    c251cc_new.exe 与 __pycache__ 残留
+  - 回归: 251 functional 103 PASS、suite 133 OK、execute 106/106；
+    8051 差分 133/133 + 104/104；IR oracle 0 差异；RISC-V 16/16；
+    STC32G 外设模型 14/14；c51 suite 133/133

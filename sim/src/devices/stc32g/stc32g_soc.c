@@ -2,7 +2,7 @@
  * stc32g_soc.c — STC32G 机器胶水: 外设设备聚合/绑定 + XFR 副作用 +
  *                中断控制器 (向量/优先级/入栈)。
  *
- * 外设行为已拆入 sim/src/devices/stc32g_*.c 独立设备 (reset/tick 由 core
+ * 外设行为已拆入 sim/src/devices/stc32g/stc32g_*.c 独立设备 (reset/tick 由 core
  * 设备表按注册顺序分派，顺序与原 mcs251_soc_cycle 一致):
  *   EXTI/LVD -> Timer T0-T4 -> UART -> WDT -> ADC -> SPI -> RTC ->
  *   PWM -> DMA -> CMP -> I2C -> IAP。

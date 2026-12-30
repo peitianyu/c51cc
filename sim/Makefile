@@ -2,7 +2,7 @@
 #
 # Build:  make            -> ./c51sim
 #         make debug      -> ./c51sim_o0
-# Test:   make test-251   (使用 ../sim251 的测试脚本，指向 ./c51sim)
+# Test:   make test-251   (测试脚本在 sim/tests/，指向 ./c51sim)
 
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -Wextra -std=c99
@@ -27,7 +27,8 @@ else
 endif
 
 INCLUDES := -Iinclude -Isrc/core -Isrc/arch/mcs251 -Isrc/arch/8051 \
-	-Isrc/arch/riscv -Isrc/devices -Isrc/soc/stc32g -Isrc/soc/plain8051 \
+	-Isrc/arch/riscv -Isrc/devices/8051 -Isrc/devices/stc32g \
+	-Isrc/devices/riscv -Isrc/soc/stc32g -Isrc/soc/plain8051 \
 	-Isrc/soc/riscv_virt
 
 CORE_SRCS := \
@@ -49,22 +50,22 @@ ARCH_SRCS := \
 	src/arch/riscv/riscv.c
 
 DEVICE_SRCS := \
-	src/devices/timer8051.c \
-	src/devices/stc32g_timer.c \
-	src/devices/stc32g_uart.c \
-	src/devices/stc32g_wdt.c \
-	src/devices/stc32g_adc.c \
-	src/devices/stc32g_spi.c \
-	src/devices/stc32g_i2c.c \
-	src/devices/stc32g_rtc.c \
-	src/devices/stc32g_pwm.c \
-	src/devices/stc32g_dma.c \
-	src/devices/stc32g_cmp.c \
-	src/devices/stc32g_iap.c \
-	src/devices/stc32g_exti.c \
-	src/devices/stc32g_soc.c \
-	src/devices/clint.c \
-	src/devices/uart16550.c
+	src/devices/8051/timer8051.c \
+	src/devices/stc32g/stc32g_timer.c \
+	src/devices/stc32g/stc32g_uart.c \
+	src/devices/stc32g/stc32g_wdt.c \
+	src/devices/stc32g/stc32g_adc.c \
+	src/devices/stc32g/stc32g_spi.c \
+	src/devices/stc32g/stc32g_i2c.c \
+	src/devices/stc32g/stc32g_rtc.c \
+	src/devices/stc32g/stc32g_pwm.c \
+	src/devices/stc32g/stc32g_dma.c \
+	src/devices/stc32g/stc32g_cmp.c \
+	src/devices/stc32g/stc32g_iap.c \
+	src/devices/stc32g/stc32g_exti.c \
+	src/devices/stc32g/stc32g_soc.c \
+	src/devices/riscv/clint.c \
+	src/devices/riscv/uart16550.c
 
 SOC_SRCS := \
 	src/soc/stc32g/stc32g_machine.c \
@@ -103,14 +104,10 @@ $(LIB): $(LIB_OBJS)
 debug: $(SRCS) include/sim.h
 	$(CC) -O0 -g -Wall -Wextra -std=c99 $(INCLUDES) $(SRCS) -o $(BIN_DBG)
 
-# 兼容入口: 以 mcs251 名称输出一份（旧脚本硬编码 sim251/mcs251 时可直接复制）
-mcs251: $(BIN)
-	cp $(BIN) $(BIN).mcs251.tmp && mv $(BIN).mcs251.tmp mcs251
-
 # 用新二进制跑现有 251 回归（functional + c251_sim + execute）
 # 注意: 测试脚本按仓库根目录相对路径工作, 因此先 cd .. 再运行。
 test-251: $(BIN)
-	cd .. && MCS251=$(abspath $(BIN)) $(PYTHON) sim251/tests/functional.py
+	cd .. && MCS251=$(abspath $(BIN)) $(PYTHON) sim/tests/functional.py
 	cd .. && MCS251=$(abspath $(BIN)) C251CC=$(C251CC) $(PYTHON) scripts/c251/c251_sim.py
 	cd .. && MCS251=$(abspath $(BIN)) C251CC=$(C251CC) $(PYTHON) scripts/c251/execute_runner.py
 
@@ -129,13 +126,13 @@ test-ir: $(BIN) $(LIB)
 test-riscv: $(BIN)
 	cd .. && $(PYTHON) sim/tests/test_riscv.py
 
-# STC32G 外设模型测试 (sim251/tests/periph/*, 用 c251cc 编译 + c51sim 运行)
+# STC32G 外设模型测试 (sim/tests/periph/*, 用 c251cc 编译 + c51sim 运行)
 test-periph: $(BIN)
-	cd .. && SIM=$(abspath $(BIN)) C251CC=$(C251CC) $(PYTHON) sim251/tests/periph/run_periph.py
+	cd .. && SIM=$(abspath $(BIN)) C251CC=$(C251CC) $(PYTHON) sim/tests/periph/run_periph.py
 
 # 全量回归 (需要 c251cc/c51cc 位于 .tmp/build/)
 test-all: test-251 test-8051 test-ir test-riscv test-periph
 
-.PHONY: all clean debug test-251 test-8051 test-ir test-riscv test-periph test-all mcs251
+.PHONY: all clean debug test-251 test-8051 test-ir test-riscv test-periph test-all
 clean:
-	rm -rf $(OBJDIR) $(BIN) $(BIN_DBG) $(LIB) mcs251
+	rm -rf $(OBJDIR) $(BIN) $(BIN_DBG) $(LIB)

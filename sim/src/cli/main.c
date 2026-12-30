@@ -1,5 +1,5 @@
 /*
- * main.c — 统一仿真器 CLI（当前默认 mcs251/stc32g，保留 sim251 兼容选项）
+ * main.c — 统一仿真器 CLI（当前默认 mcs251/stc32g，兼容旧选项）
  *
  * 公共部分经 sim/core（sim_new/sim_load_firmware/sim_run_ex/sim_dump_state/
  * sim_dump_ram）完成；mcs251 专属 trace/符号/覆盖等选项在过渡期直接访问

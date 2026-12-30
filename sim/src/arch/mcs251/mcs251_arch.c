@@ -1,7 +1,7 @@
 /*
  * mcs251_arch.c — MCS-251 (Source Mode / STC32G) 架构适配层
  *
- * 把现有 sim251 实现包装成统一仿真内核的 SimArchOps：
+ * 把 MCS-251 实现包装成统一仿真内核的 SimArchOps：
  *   - 状态 = MCS251 (即 struct SimCpu)
  *   - 执行 = mcs251_execute_one (外设 tick 由机器设备表驱动)
  *   - 内存/加载/dump/返回值/终止判定 经 ops 暴露给 sim/core

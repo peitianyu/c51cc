@@ -123,7 +123,7 @@ struct SimCpu {
     Sim *sim;
     struct SimTimer32G *timer;
 
-    /* STC32G 外设状态在机器设备 Stc32gSoc 中 (sim/src/devices/stc32g_soc.c) */
+    /* STC32G 外设状态在机器设备 Stc32gSoc 中 (sim/src/devices/stc32g/stc32g_soc.c) */
     struct Stc32gSoc *soc;
 
     /* 中断处理中标志: 8051 中断响应时硬件自动清 EA (屏蔽所有中断),

@@ -1,22 +1,22 @@
 # -*- coding: utf-8 -*-
-"""外设验证测试框架驱动 (sim251/tests/periph/)。
+"""外设验证测试框架驱动 (sim/tests/periph/)。
 
 三层验证框架 (见 docs/hex-verification-plan.md Part C) 的 Tier A 模型级:
   每个外设一个子目录 (uart/ timer/ adc/ ...), 内含独立 C 测试源码,
   run_periph.py 负责:
     1. 用 TCC C251 后端编译 C → Intel HEX
        (build/tcc_c251.exe -O0 -nostdlib <src> -Iinclude -o <hex>)
-    2. 用 sim251 (mcs251.exe) 运行:
+    2. 用 c51sim (mcs251.exe) 运行:
        mcs251.exe -bios <hex> --cycles N --serial <ser> --dump-ram <dmp>
     3. 解析 --dump-ram 全状态 (SFR/IRAM/XRAM) 与 --serial 串口输出
     4. 按每测试的期望规格断言外设行为 (串口字节 / SFR 标志 / 定时器周期)
 
 用法 (Windows: cmd /c 前缀, Python38):
-  python sim251/tests/periph/run_periph.py             # 全部
-  python sim251/tests/periph/run_periph.py uart        # 只跑 uart 组
-  python sim251/tests/periph/run_periph.py --compile   # 只编译不运行
-  python sim251/tests/periph/run_periph.py --list      # 列出测试
-  python sim251/tests/periph/run_periph.py --report    # 读上次报告
+  python sim/tests/periph/run_periph.py             # 全部
+  python sim/tests/periph/run_periph.py uart        # 只跑 uart 组
+  python sim/tests/periph/run_periph.py --compile   # 只编译不运行
+  python sim/tests/periph/run_periph.py --list      # 列出测试
+  python sim/tests/periph/run_periph.py --report    # 读上次报告
 """
 import os
 import sys
@@ -34,9 +34,7 @@ ROOT = os.environ.get(
     os.path.dirname(os.path.dirname(os.path.dirname(PERIPH))))
 SIM = os.environ.get('SIM') or os.environ.get('MCS251')
 if not SIM:
-    _cand = os.path.join(ROOT, 'sim', 'c51sim.exe' if os.name == 'nt' else 'c51sim')
-    SIM = _cand if os.path.exists(_cand) else os.path.join(
-        ROOT, 'sim251', 'mcs251.exe' if os.name == 'nt' else 'mcs251')
+    SIM = os.path.join(ROOT, 'sim', 'c51sim.exe' if os.name == 'nt' else 'c51sim')
 TCC = os.environ.get('C251CC') or os.environ.get('TCC')
 if not TCC:
     _cand = os.path.join(ROOT, '.tmp', 'build',
@@ -53,7 +51,7 @@ os.makedirs(TMP, exist_ok=True)
 # ================================================================== #
 # 测试规格表: 每项 = 一个外设验证点
 #   src      : C 源文件 (相对 periph/), 单个文件自包含
-#   cycles   : sim251 运行周期数
+#   cycles   : c51sim 运行周期数
 #   checks   : 断言列表, 每项 (kind, arg):
 #                ('serial_exact', bytes)    串口输出 == arg
 #                ('serial_contains', bytes) 串口输出包含 arg
@@ -63,7 +61,7 @@ os.makedirs(TMP, exist_ok=True)
 #                ('iram_bits',{0x20: 0x01}) IRAM 全部位掩码置位
 #                ('iram_ne',  {0x20: 0x00}) IRAM 终值不等于
 #                ('no_escape', None)        程序无逃逸/栈违规 (跑满周期)
-#   expect    : 可选 'known-bug' — 预期失败 (记录 sim251 已知缺口, 不算框架错误)
+#   expect    : 可选 'known-bug' — 预期失败 (记录已知缺口, 不算框架错误)
 #   note      : 说明文字
 # ================================================================== #
 TESTS = [
@@ -268,7 +266,7 @@ def compile_test(test):
 
 
 def run_sim(test):
-    """跑 sim251, 返回 (status, serial, dump, anomalies)"""
+    """跑 c51sim, 返回 (status, serial, dump, anomalies)"""
     hexp = os.path.join(TMP, test['name'] + '.hex')
     ser = os.path.join(TMP, test['name'] + '.ser')
     dmp = os.path.join(TMP, test['name'] + '.dmp')
@@ -401,7 +399,7 @@ def run_test(test, do_compile=True):
             return name, 'KNOWN-BUG', why
         return name, 'FAIL', why
     if test.get('expect') == 'known-bug':
-        # 预期失败的测试现在全过 → sim251 bug 已修
+        # 预期失败的测试现在全过 → c51sim bug 已修
         return name, 'PASS(修复!)', '已知 bug 已不再复现'
     why = '; '.join(d for k, d in passed)
     return name, 'PASS', why
@@ -425,7 +423,7 @@ def main():
 
     # 编译缺失工具检查
     if not only_run:
-        for exe, tag in ((SIM, 'sim251'), (TCC, 'tcc_c251')):
+        for exe, tag in ((SIM, 'c51sim'), (TCC, 'tcc_c251')):
             if not os.path.exists(exe):
                 print('缺少 %s: %s (请先构建)' % (tag, exe))
                 return 1
@@ -452,7 +450,7 @@ def main():
     n_bug = sum(1 for r in rows if r[1] == 'KNOWN-BUG')
     n_fail = sum(1 for r in rows if r[1] == 'FAIL' or r[1] == 'COMPILE-FAIL')
     print('\n===== 外设验证总结 =====')
-    print('PASS: %d   KNOWN-BUG(sim251 已知缺口): %d   FAIL: %d   (共 %d)'
+    print('PASS: %d   KNOWN-BUG(已知缺口): %d   FAIL: %d   (共 %d)'
           % (n_pass, n_bug, n_fail, len(rows)))
     return 1 if n_fail else 0
 

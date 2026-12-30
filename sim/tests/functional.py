@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""sim251 功能测试套件 — 逐个检测各功能模块是否存在问题。
+"""MCS-251 功能测试套件 (sim/c51sim) — 逐个检测各功能模块是否存在问题。
 
 模块:
   A. L0 单指令解码 (每个 opcode 家族的最小执行 + 效果检查)
@@ -8,12 +8,12 @@
   D. 外设 (定时器 / UART / WDT / ADC / SPI / IAP / RTC / PWM / DMA)
   E. CLI / 固件加载 (hex 类型 / bin / 退出码 / 追踪选项)
 
-原理: 每个测试 = 原始字节程序 (bin) → mcs251 --dump-ram 运行 N 周期 →
+原理: 每个测试 = 原始字节程序 (bin) → c51sim --dump-ram 运行 N 周期 →
 解析全状态转储 → 检查期望值。
 
 用法:
-  python sim251/tests/functional.py            # 全部
-  python sim251/tests/functional.py <前缀>      # 只跑指定前缀
+  python sim/tests/functional.py            # 全部
+  python sim/tests/functional.py <前缀>      # 只跑指定前缀
 """
 import os
 import re
@@ -23,10 +23,11 @@ import subprocess
 
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
-ROOT = os.environ.get('TCC_C251_ROOT',
-                      (r'd:\work\tinycc_c251' if os.name == 'nt'
-                       else '/data/data/com.termux/files/home/ws/tcc_c251'))
-_SIM = os.environ.get('MCS251', os.path.join(ROOT, 'sim251', 'mcs251.exe' if os.name == 'nt' else 'mcs251'))
+ROOT = os.environ.get(
+    'C51CC_ROOT',
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+_SIM = (os.environ.get('MCS251') or os.environ.get('SIM')
+        or os.path.join(ROOT, 'sim', 'c51sim.exe' if os.name == 'nt' else 'c51sim'))
 TMP = os.path.join(ROOT, 'tmp')
 os.makedirs(TMP, exist_ok=True)
 
@@ -256,7 +257,7 @@ def irq_test(mainp, vec, val, extra=None):
 
 
 # ------------------------------------------------------------------ #
-# 运行辅助: bin → mcs251 --dump-ram → 状态字典
+# 运行辅助: bin → c51sim --dump-ram → 状态字典
 # ------------------------------------------------------------------ #
 class State:
     def __init__(self, text):

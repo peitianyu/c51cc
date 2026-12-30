@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""c251cc hex → sim251 执行 → 断言返回值 (R6:R7 大端)。
+"""c251cc hex → sim/c51sim 执行 → 断言返回值 (R6:R7 大端)。
 
 用法:
   python scripts/c251/c251_sim.py                    # 跑 test/suite/ 全部
@@ -34,8 +34,7 @@ def _find_tool(env_name, *candidates):
 
 MCS251 = _find_tool(
     "MCS251",
-    os.path.join(ROOT, "sim", "c51sim.exe" if os.name == "nt" else "c51sim"),
-    os.path.join(ROOT, "sim251", "mcs251.exe" if os.name == "nt" else "mcs251"))
+    os.path.join(ROOT, "sim", "c51sim.exe" if os.name == "nt" else "c51sim"))
 C251CC = _find_tool(
     "C251CC",
     os.path.join(ROOT, ".tmp", "build",
@@ -109,7 +108,7 @@ def run_hex(hex_path, max_cycles=MAX_CYCLES, ret_reg="WR6"):
         regs = {}
         if os.path.exists(dump):
             for line in open(dump):
-                # sim251 每行打印 8 个寄存器 (R[00]..R[07] 同行) → 用 finditer 捕获全部
+                # c51sim 每行打印 8 个寄存器 (R[00]..R[07] 同行) → 用 finditer 捕获全部
                 for m in re.finditer(r"R\[(\d+)\]\s*:\s*([0-9a-fA-F]{2})", line):
                     regs[int(m.group(1))] = int(m.group(2), 16)
         if ret_reg == "A":
@@ -173,7 +172,7 @@ def main():
         ret_reg = parse_retreg(src_text) or args.ret_reg
         ret, rerr = run_hex(hexp, ret_reg=ret_reg)
         if ret is None:
-            print(f"FAIL {os.path.basename(src):<40} sim251 错误: {rerr}")
+            print(f"FAIL {os.path.basename(src):<40} c51sim 错误: {rerr}")
             fail += 1
             continue
         if ret == exp:

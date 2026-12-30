@@ -42,7 +42,8 @@
   `@mem=N` 注解，`-ssa` 打印后直接退出（不再误报 undefined main）。
   收尾：更新根 `README.md`、`sim/README.md`、`sim251/README.md`、`version.txt`；
   记录性能/已知限制；旧纯 Python 8051 解释器保留作差分 oracle/回退（`diff_8051.py`
-  强制 `SIM8051_BACKEND=python` 作真值对照），旧 `sim251/` 保留为兼容入口。
+  强制 `SIM8051_BACKEND=python` 作真值对照）；旧 `sim251/` 已合并移除，功能/外设测试
+  迁入 `sim/tests/`。
   - IR suite（mcs251/8051）：85 OK / 0 FAIL（46 无 EXPECT + 2 硬件中断 SKIP）
   - IR execute：mcs251 106 OK / 0 FAIL（0041 慢基线 SKIP）；8051 104 OK
   - 跨层 oracle `sim/tests/diff_ir.py`：mcs251 240 用例 0 差异；8051 240 用例
@@ -419,8 +420,8 @@ def run_hex(path, max_steps=500_000) -> (ret_signed, icount, timed_out): ...
 ### Phase 4：C API / CLI / Python 兼容层
 - 产出 `libc51sim` 与统一 CLI；保留 `mcs251` 入口；`scripts/sim8051.py` 切到
   ctypes 后端并保留原 API/属性；所有现有脚本不改调用方式即可运行。
-- 验收：`run_suite.py`、`suite_check.py`、`compare_output.py`、`compare_sdcc.py`、
-  `run_sdcc_tests.py`、`debug_trace.py`、`disasm.py` 全部通过；c51/c251 回归全绿。
+- 验收：`run_suite.py`、`suite_check.py`、`sim8051.py` 等保留脚本可用；
+  c51/c251 回归全绿（旧一次性调试/对比脚本已清理）。
 
 ### Phase 5：清理与文档
 - 移除或归档旧 Python 解释器实现；更新 `README.md`、`sim251/README.md`、

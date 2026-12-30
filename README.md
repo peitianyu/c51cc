@@ -1,8 +1,8 @@
 # c51cc — 8051 / MCS-251 C 编译器
 
-`c51cc` 是一个用 C 语言编写的开源 **8051 / MCS-251 (Intel 251 Source Mode)** C 编译器，包含完整前端、SSA 中间表示与优化器、两个代码生成后端（`c51cc` 8051 后端、`c251cc` MCS-251 后端）、对象文件链接、Intel HEX 输出，以及配套的统一指令级仿真器 `sim/c51sim`（8051 / MCS-251 / RISC-V；`sim251/mcs251` 作为兼容入口保留）。
+`c51cc` 是一个用 C 语言编写的开源 **8051 / MCS-251 (Intel 251 Source Mode)** C 编译器，包含完整前端、SSA 中间表示与优化器、两个代码生成后端（`c51cc` 8051 后端、`c251cc` MCS-251 后端）、对象文件链接、Intel HEX 输出，以及配套的统一指令级仿真器 `sim/c51sim`（8051 / MCS-251 / RISC-V）。
 
-项目以 **可执行语义正确性** 为最高优先级：`sim/c51sim`（兼容 `sim251`）的行为断言是唯一真值；Keil C251 (`OPTIMIZE(9,SIZE)`) 的代码尺寸仅用于优化对标。Keil 工具链不可用时以自身基线对比：0.3.5 后 240 个 suite+execute 用例代码+数据字节合计 **24753B**（0.3.4 为 25977B，-1224B / -4.7%）；0.3.4 时在 106 个可比用例上合计 10794B vs Keil 13838B (78.0%)，其中 2 个用例略超标（`130_xdata_spill_ops` / `60_bubble_sort`，0.3.5 后 `60_bubble_sort` 175B→154B）。
+项目以 **可执行语义正确性** 为最高优先级：`sim/c51sim` 的行为断言是唯一真值；Keil C251 (`OPTIMIZE(9,SIZE)`) 的代码尺寸仅用于优化对标。Keil 工具链不可用时以自身基线对比：0.3.5 后 240 个 suite+execute 用例代码+数据字节合计 **24753B**（0.3.4 为 25977B，-1224B / -4.7%）；0.3.4 时在 106 个可比用例上合计 10794B vs Keil 13838B (78.0%)，其中 2 个用例略超标（`130_xdata_spill_ops` / `60_bubble_sort`，0.3.5 后 `60_bubble_sort` 175B→154B）。
 
 ## 特性
 
@@ -25,7 +25,7 @@
   - 递归/互递归: 共享 `_swcall` 软件返回地址栈 + 按函数隔离的 XRAM 局部栈帧
   - IRAM 溢出自动降级 XDATA (溢出槽/局部数组/参数/phi 临时) 与 XDATA 全局初值复制
 - **输出格式**：AST、SSA IR、汇编、Intel HEX；支持多文件编译与链接
-- **统一仿真器 `sim/c51sim`**：公共内核 `sim/core` + 独立架构后端（`mcs251` / `8051` / `riscv`）+ 设备/机器层（`sim/devices`、`sim/soc`）；STC32G 外设拆分为独立设备（Timer/UART/WDT/ADC/SPI/I2C/RTC/PWM/DMA/CMP/IAP/EXTI+LVD），RISC-V 支持 RV32I+RV32C/CSR/trap/Sv32 MMIO/ELF；旧 `sim251/mcs251` 保留为兼容入口，`scripts/sim8051.py` 自动优先 `libc51sim` 原生后端（详见 [sim/README.md](sim/README.md) 与 [sim251/README.md](sim251/README.md)）
+- **统一仿真器 `sim/c51sim`**：公共内核 `sim/core` + 独立架构后端（`mcs251` / `8051` / `riscv`）+ 设备/机器层（`sim/devices`、`sim/soc`）；STC32G 外设拆分为独立设备（Timer/UART/WDT/ADC/SPI/I2C/RTC/PWM/DMA/CMP/IAP/EXTI+LVD），RISC-V 支持 RV32I+RV32C/CSR/trap/Sv32 MMIO/ELF；`scripts/sim8051.py` 自动优先 `libc51sim` 原生后端（详见 [sim/README.md](sim/README.md)）
 
 ## 当前状态
 
@@ -53,17 +53,17 @@ src/
     c51/                 8051 后端（isel / 编码 / 窥孔 / 全局变量 / 目标输出）
     c251/                MCS-251 后端（isel / 编码 / 窥孔 / 库例程 / 启动与 HEX）
   minitest_end.c, core/minitest.h   内置单元测试框架
-sim251/                  独立 MCS-251 指令级仿真器（C99，零依赖）
+sim/                     统一指令级仿真器（8051 / MCS-251 / RISC-V，C99）
 test/
   suite/                 131 个 C 语言回归用例（返回值断言）
   execute/               107 个 C 功能测试（main 返回 0 = 通过）
   ssa/                   多文件/SSA 专项测试
   stc32g/                STC32G 硬件相关测试
-tests/c251/              内联检查脚本等
 scripts/
   build_compiler.bat     Windows 构建脚本（TCC）
   build.sh               Linux 构建脚本（TCC）
   c251/                  C251 测试运行器与 Keil 尺寸对比
+  c51/                   C51 Keil 尺寸对比
   run_suite.py suite_check.py sim8051.py   C51 回归脚本与仿真
 docs/                    设计文档、Keil golden 记录、寄存器分配参考
 version.txt              版本与各轮优化记录
@@ -106,10 +106,6 @@ make test-8051  # 8051 C 后端差分 (vs 旧 Python 解释器)
 make test-ir    # IR/SSA 仿真与跨层 oracle
 make test-riscv # RISC-V 后端验证
 make test-periph # STC32G 外设模型测试
-
-# 旧独立入口（兼容保留）
-cd sim251
-make            # 生成 ./mcs251（也支持 make CC=gcc）
 ```
 
 ## 快速开始
@@ -142,7 +138,6 @@ c251cc -Iinclude -O1 -hex -o app.hex main.c util.c   # 多文件编译与链接
 
 ```bash
 sim/c51sim -bios app.hex -d cpu -D dump.log --cycles 5000000
-# 兼容入口: sim251/mcs251 -bios app.hex -d cpu -D dump.log --cycles 5000000
 ```
 
 其他选项：
@@ -158,7 +153,7 @@ sim/c51sim -bios app.hex -d cpu -D dump.log --cycles 5000000
 `test/suite` 的期望值约定：源码注释 `/* EXPECT N */` 或 `return EXPR; /* N */`，返回寄存器默认为 WR6 (`R6:R7` 大端)，硬件测试风格默认期望返回 0。
 
 ```bash
-# 全量 suite（需要先构建 c251cc 和 sim251；可用 C251CC / MCS251 环境变量指定路径）
+# 全量 suite（需要先构建 c251cc 和 sim/c51sim；可用 C251CC / MCS251 环境变量指定路径）
 python scripts/c251/c251_sim.py
 python scripts/c251/c251_sim.py test/suite/112_long_stress.c
 python scripts/c251/c251_sim.py --filter "1[0-2]"
@@ -176,7 +171,7 @@ python scripts/c251/execute_runner.py --O0       # 指定优化级别
 python scripts/c251/execute_runner.py --limit 20
 ```
 
-> `scripts/c251/*.py` 默认自动优先当前仓库的 `sim/c51sim` 与 `.tmp/build/c251cc`，找不到时回退到 `sim251/mcs251(.exe)` 与 `scripts/c251cc(.exe)`；也可用 `MCS251` / `C251CC` 环境变量覆盖。
+> `scripts/c251/*.py` 默认自动优先当前仓库的 `sim/c51sim` 与 `.tmp/build/c251cc`，找不到时回退到 `scripts/c251cc(.exe)`；也可用 `MCS251` / `C251CC` 环境变量覆盖。
 
 ### Keil 尺寸对比
 
@@ -195,12 +190,12 @@ python scripts/c51/keil_compare.py suite --limit 20
 ### 8051 后端 / 其它测试
 
 ```bash
-python scripts/suite_check.py scripts/c51cc_clang   # suite 返回值快速检查
+python scripts/suite_check.py .tmp/build/c51cc     # suite 返回值快速检查
 python scripts/run_suite.py --suite-only            # 8051 完整回归（含 Keil/sim8051 对比）
 python scripts/regress8051.py                       # 8051 回归辅助
 ```
 
-`sim251` 自身测试见 [sim251/README.md](sim251/README.md)（`make test` / `make stc32g`）。
+仿真器测试见 [sim/README.md](sim/README.md)（`make -C sim test-all`）。
 
 ## 可选：硬件安全与启动模式
 
@@ -220,7 +215,6 @@ python scripts/regress8051.py                       # 8051 回归辅助
 - [docs/c251-寄存器分配参考-keil.md](docs/c251-寄存器分配参考-keil.md) — 寄存器分配与 Keil 参考
 - [version.txt](version.txt) — 各版本特性与优化记录
 - [sim/README.md](sim/README.md) — 统一仿真器（8051 / MCS-251 / RISC-V）说明
-- [sim251/README.md](sim251/README.md) — 旧 MCS-251 独立解释器（兼容入口）说明
 
 ## 已知限制
 

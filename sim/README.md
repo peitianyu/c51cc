@@ -6,8 +6,8 @@
 
 ## 当前进度
 
-- **Phase 0/1 已完成**：统一骨架 + `mcs251` 后端 + `stc32g` 机器；行为与旧
-  `sim251/mcs251` 逐字节一致（`-d cpu` dump / `--dump-ram` / `--run-list` /
+- **Phase 0/1 已完成**：统一骨架 + `mcs251` 后端 + `stc32g` 机器；行为与旧独立 MCS-251 解释器
+  逐字节一致（`-d cpu` dump / `--dump-ram` / `--run-list` /
   cycles / 退出码）。
 - **Phase 2 已完成**：`arch/8051` + `soc/plain8051`（C 实现）；与旧
   `scripts/sim8051.py` 差分测试：suite 133/133、execute 104/104（排除 c51
@@ -53,7 +53,7 @@
   - 8051/251 为逐指令周期计数模型，不做逐周期精确时序；SFR/XFR 设备通过寄存器
     窗口指针接线（非完整 MMIO Region）。
   - 旧纯 Python 8051 解释器保留在 `scripts/sim8051.py` 作差分 oracle/回退
-    （`SIM8051_BACKEND=python`）；旧 `sim251/` 保留为兼容入口。
+    （`SIM8051_BACKEND=python`）；旧 `sim251/` 目录已移除，测试集并入 `sim/tests/`。
 
 ## 构建
 
@@ -65,7 +65,7 @@ make test-251   # 用 ./c51sim 跑现有 251 functional + suite + execute
 make test-8051  # C 8051 后端 vs 旧 scripts/sim8051.py 全状态差分
 make test-ir    # IR/SSA 仿真 (mcs251) + IR vs 机器仿真 oracle
 make test-riscv # RV32IM(+C/CSR/trap/Sv32/ELF/MMIO) 后端验证
-make test-periph # STC32G 外设模型测试 (sim251/tests/periph/*)
+make test-periph # STC32G 外设模型测试 (sim/tests/periph/*)
 make test-all   # 上述全部回归
 ```
 
@@ -75,9 +75,12 @@ make test-all   # 上述全部回归
 include/sim.h          公共 C API + SimArchOps/SimBus/SimDevice/SimMachineDesc
 src/core/              公共内核（sim/bus/device/load/trace）
 src/arch/mcs251/       MCS-251 Source Mode 后端（自包含）
-src/devices/           通用设备（timer8051 + STC32G 外设 + CLINT/UART16550）
+src/devices/8051/       8051 设备（T0/T1）
+src/devices/stc32g/     STC32G 外设设备（Timer/UART/WDT/ADC/SPI/I2C/RTC/PWM/DMA/CMP/IAP/EXTI+LVD）
+src/devices/riscv/      RISC-V virt 设备（CLINT/UART16550）
 src/soc/stc32g/        STC32G 机器描述（实例化/注册设备）
-src/cli/main.c         统一 CLI（当前默认 mcs251/stc32g，保留 sim251 选项）
+src/cli/main.c         统一 CLI（默认 mcs251/stc32g）
+tests/                 functional/periph/diff/oracle/riscv 测试
 ```
 
 ## 新增架构

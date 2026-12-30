@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""test/execute 接入 C251 — c251cc 编译 + sim251 跑 + 返回值判定。
+"""test/execute 接入 C251 — c251cc 编译 + sim/c51sim 跑 + 返回值判定。
 
 tests/execute 是 C 功能测试 (107 个), main 返回 0 = 成功。
 判定:
@@ -38,8 +38,7 @@ C251CC = _find_tool(
     os.path.join(ROOT, 'scripts', 'c251cc.exe'))
 SIM = _find_tool(
     'MCS251',
-    os.path.join(ROOT, 'sim', 'c51sim.exe' if os.name == 'nt' else 'c51sim'),
-    os.path.join(ROOT, 'sim251', 'mcs251.exe' if os.name == 'nt' else 'mcs251'))
+    os.path.join(ROOT, 'sim', 'c51sim.exe' if os.name == 'nt' else 'c51sim'))
 SRC = os.path.join(ROOT, 'test', 'execute')
 OPT = os.environ.get('C251_OPT', '-O1')
 REPORT = os.path.join(ROOT, '.tmp', 'c251_execute_report.txt')
@@ -48,7 +47,7 @@ TIMEOUT = int(os.environ.get('C251_TIMEOUT', '120'))
 
 
 def run(t, outdir):
-    """编译单个 execute 测试并跑 sim251, 返回 (判定, 分类, 说明)。"""
+    """编译单个 execute 测试并跑 c51sim, 返回 (判定, 分类, 说明)。"""
     src = os.path.join(SRC, t + '.c')
     hexf = os.path.join(outdir, t + '.hex')
     libc = os.path.join(ROOT, 'src', 'core', 'c251', 'c251_libc.c')
@@ -82,11 +81,11 @@ def run(t, outdir):
                        errors='replace', timeout=TIMEOUT)
     if p.returncode != 0:
         why = 'TIMEOUT' if p.returncode == 2 else 'SIM-ERROR(%d)' % p.returncode
-        return 'FAIL', why, 'sim251 非零退出 (死循环/模拟器故障, 非正常返回)'
+        return 'FAIL', why, 'c51sim 非零退出 (死循环/模拟器故障, 非正常返回)'
     regs = {}
     if os.path.exists(dump):
         for line in open(dump, encoding='utf-8', errors='replace'):
-            # sim251 每行 8 个寄存器 → finditer 捕获全部 (R[06]=高字节 R[07]=低字节)
+            # c51sim 每行 8 个寄存器 → finditer 捕获全部 (R[06]=高字节 R[07]=低字节)
             for m in re.finditer(r'R\[(\d+)\]:\s*([0-9a-fA-F]{2})', line):
                 regs[int(m.group(1))] = int(m.group(2), 16)
     r6 = regs.get(6, 0)

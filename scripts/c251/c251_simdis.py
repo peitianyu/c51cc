@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""c251_simdis.py — 基于 sim251 decode_impl.inc 权威映射的 C251 source-mode 反汇编器。
+"""c251_simdis.py — 基于 sim/src/arch/mcs251/decode_impl.inc 权威映射的 C251 source-mode 反汇编器。
 
 用途 (TCC 编译器调试辅助):
   1. 反汇编 TCC/Keil hex → 直接对照两边发射的指令
@@ -12,7 +12,7 @@
 用法:
   python c251_simdis.py <hex> [--check-jumps] [--range lo hi] [-sym file] [--at ADDR]
 
-映射来源: sim251/src/decode_impl.inc (已对照 Keil source+xsmall 验证)。
+映射来源: sim/src/arch/mcs251/decode_impl.inc (已对照 Keil source+xsmall 验证)。
 """
 import sys, re
 
@@ -20,7 +20,7 @@ import sys, re
 # Intel HEX 加载
 # ------------------------------------------------------------------
 def load_hex(path):
-    """与 sim251 load_hex 相同的路由规则:
+    """与 sim/c51sim load_hex 相同的路由规则:
     裸低地址 (无 type-04/02 扩展地址记录) → 代码区;
     显式 type-04 之后: 0xFFxxxx → 代码, 0x00xxxx → IRAM/EDATA (不覆盖代码), 0x01xxxx → XRAM。
     (c251cc 的 hex 在代码记录之后用 `:020000040000FA` 引出 EDATA 记录 — 旧实现把它们

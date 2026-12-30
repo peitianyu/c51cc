@@ -1,6 +1,6 @@
 /* stc32g_soc.h — STC32G 机器外设聚合 (设备层)
  *
- * 各外设状态已从 MCS251 移入独立设备 (sim/src/devices/stc32g_*.c)：
+ * 各外设状态已从 MCS251 移入独立设备 (sim/src/devices/stc32g/stc32g_*.c)：
  *   Timer T0-T4 (stc32g_timer) / UART1-4 / WDT / ADC / SPI / I2C / RTC /
  *   PWMA-PWMB / DMA / CMP / IAP / EXTI+LVD。
  * Stc32gSoc 仅作为机器实例化与设备接线容器，并保留 stc32g 机器级
