@@ -550,10 +550,27 @@ void c51_long_copy_to_dest(ISelContext* isel, Instr* ins, Instr* next, ValueName
         const char* ssym = lookup_value_addr_symbol(isel, src);
         int dreg = c51_long_prepare_dest_width(isel, ins, next, width);
         if (ssym && dreg >= 0 && dreg + width - 1 <= 7) {
-            for (int i = 0; i < width; i++)
-                emit_load_symbol_byte(isel, ssym, i, isel_reg_name(dreg + i),
+            for (int i = 0; i < width; i++) {
+                int r;
+                if (width == 2) r = (i == 0) ? dreg + 1 : dreg;
+                else if (width >= 3) r = dreg + i;
+                else r = dreg;
+                emit_load_symbol_byte(isel, ssym, i, isel_reg_name(r),
                                       (i == 0) ? ins : NULL);
+            }
             return;
+        }
+        if (ssym && dreg == SPILL_REG && src_size >= width) {
+            const char* dsym = lookup_value_addr_symbol(isel, ins->dest);
+            if (dsym) {
+                for (int i = 0; i < width; i++) {
+                    char op[192];
+                    resolve_value_byte_operand(isel, src, i, op, sizeof(op));
+                    if (!op[0]) break;
+                    emit_store_symbol_byte(isel, dsym, i, op, (i == 0) ? ins : NULL);
+                }
+                return;
+            }
         }
     }
     c51_long_ensure_scratch(isel);
@@ -580,6 +597,28 @@ void c51_long_store_value_to_symbol(ISelContext* isel, ValueName val, const char
 void c51_long_load_symbol_to_dest(ISelContext* isel, Instr* ins, Instr* next,
                                   const char* sym, int base_off, int size) {
     if (!isel || !ins || !sym || size <= 0) return;
+    int dreg = c51_long_prepare_dest_width(isel, ins, next, size);
+    if (dreg >= 0 && dreg + size - 1 <= 7) {
+        for (int i = 0; i < size; i++) {
+            int r;
+            if (size == 2) r = (i == 0) ? dreg + 1 : dreg;
+            else if (size >= 3) r = dreg + i;
+            else r = dreg;
+            emit_load_symbol_byte(isel, sym, base_off + i, isel_reg_name(r),
+                                  (i == 0) ? ins : NULL);
+        }
+        return;
+    }
+    if (dreg == SPILL_REG) {
+        const char* dsym = lookup_value_addr_symbol(isel, ins->dest);
+        if (dsym) {
+            for (int i = 0; i < size; i++) {
+                emit_load_symbol_byte(isel, sym, base_off + i, "A", (i == 0) ? ins : NULL);
+                emit_store_symbol_byte(isel, dsym, i, "A", NULL);
+            }
+            return;
+        }
+    }
     c51_long_ensure_scratch(isel);
     for (int i = 0; i < size; i++) {
         emit_load_symbol_byte(isel, sym, base_off + i, "A", (i == 0) ? ins : NULL);
@@ -824,6 +863,34 @@ void c51_long_emit_shift(ISelContext* isel, Instr* ins, Instr* next, bool is_shr
     if (!cnt_is_imm) cnt_is_imm = try_get_value_const(isel, cntv, &cnt_imm);
 
     if (cnt_is_imm) {
+        int cnt = (int)(cnt_imm & 0xFF);
+        if (cnt == 0) return;
+        if (cnt == 1) {
+            if (!is_shr) {
+                isel_emit(isel, "CLR", "C", NULL, NULL);
+                for (int i = 0; i < 4; i++) {
+                    c51_long_read_byte_a(isel, ins->dest, i, 4, NULL);
+                    isel_emit(isel, "RLC", "A", NULL, NULL);
+                    c51_long_store_a_to_loc(isel, ins->dest, 4, i, NULL);
+                }
+            } else {
+                if (!is_unsigned) {
+                    c51_long_read_byte_a(isel, ins->dest, 3, 4, NULL);
+                    isel_emit(isel, "MOV", "C", "ACC.7", NULL);
+                } else {
+                    isel_emit(isel, "CLR", "C", NULL, NULL);
+                }
+                for (int i = 3; i >= 0; i--) {
+                    c51_long_read_byte_a(isel, ins->dest, i, 4, NULL);
+                    isel_emit(isel, "RRC", "A", NULL, NULL);
+                    c51_long_store_a_to_loc(isel, ins->dest, 4, i, NULL);
+                }
+            }
+            return;
+        }
+    }
+
+    if (cnt_is_imm) {
         char buf[16];
         snprintf(buf, sizeof(buf), "#%d", (int)(cnt_imm & 0xFF));
         isel_emit(isel, "MOV", "B", buf, NULL);
@@ -888,7 +955,92 @@ static void long_snapshot_reg_to_scratch(ISelContext* isel, const char* reg, int
     isel_emit(isel, "MOV", ref, "A", NULL);
 }
 
+/* 快速装载 long helper 参数: R4..R7 = lhs(MSB..LSB), R0..R3 = rhs(MSB..LSB) */
+static bool long_helper_load_operands_fast(ISelContext* isel, Instr* ins,
+                                           ValueName lhs, ValueName rhs,
+                                           bool rhs_const, int64_t rhs_imm) {
+    char lb[4][192], rb[4][192];
+    if (!long_fill_operand_bytes_fast(isel, ins, lhs, false, lb)) return false;
+    for (int i = 0; i < 4; i++) {
+        if (lb[i][0] == 'R' && lb[i][1] >= '4' && lb[i][1] <= '7') return false;
+        if (strcmp(lb[i], "A") == 0) return false;
+    }
+    if (rhs_const) {
+        for (int i = 0; i < 4; i++) {
+            int b = (int)(((uint64_t)rhs_imm >> (8 * i)) & 0xFF);
+            snprintf(rb[i], 192, "#%d", b);
+        }
+    } else {
+        if (!long_fill_operand_bytes_fast(isel, ins, rhs, true, rb)) return false;
+        for (int i = 0; i < 4; i++) {
+            if (rb[i][0] == 'R' || strcmp(rb[i], "A") == 0) return false;
+        }
+    }
+    emit_mov(isel, "R4", lb[3], ins);
+    emit_mov(isel, "R5", lb[2], NULL);
+    emit_mov(isel, "R6", lb[1], NULL);
+    emit_mov(isel, "R7", lb[0], NULL);
+    emit_mov(isel, "R0", rb[3], NULL);
+    emit_mov(isel, "R1", rb[2], NULL);
+    emit_mov(isel, "R2", rb[1], NULL);
+    emit_mov(isel, "R3", rb[0], NULL);
+    return true;
+}
+
+/* 把 helper 返回寄存器 (src_regs[0..3] = 结果 byte0..3) 写到 ins->dest */
+static void long_store_helper_result(ISelContext* isel, Instr* ins, int dreg,
+                                     const char* dsym, const int src_regs[4]) {
+    if (dreg == SPILL_REG) {
+        for (int i = 0; i < 4; i++)
+            emit_store_symbol_byte(isel, dsym, i, isel_reg_name(src_regs[i]),
+                                   (i == 0) ? ins : NULL);
+        return;
+    }
+    bool overlap = false;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            if (dreg + i == src_regs[j]) overlap = true;
+    if (!overlap) {
+        for (int i = 0; i < 4; i++)
+            emit_mov(isel, isel_reg_name(dreg + i), isel_reg_name(src_regs[i]),
+                     (i == 0) ? ins : NULL);
+    } else {
+        c51_long_ensure_scratch(isel);
+        char refs[4][64];
+        for (int i = 0; i < 4; i++) {
+            c51_long_scratch_ref(8 + i, refs[i], sizeof(refs[i]));
+            emit_mov(isel, refs[i], isel_reg_name(src_regs[i]), (i == 0) ? ins : NULL);
+        }
+        for (int i = 0; i < 4; i++)
+            emit_mov(isel, isel_reg_name(dreg + i), refs[i], NULL);
+    }
+    for (int j = 0; j < 4; j++) isel->reg_val[dreg + j] = ins->dest;
+}
+
+static bool long_emit_mul_fast(ISelContext* isel, Instr* ins, Instr* next) {
+    ValueName a = get_src1_value(ins);
+    ValueName b = get_src2_value(ins);
+    int64_t imm = 0;
+    bool b_const = ins && is_imm_operand(ins, &imm);
+    if (!b_const && b > 0 && try_get_value_const(isel, b, &imm)) b_const = true;
+    int dreg = c51_long_prepare_dest(isel, ins, next);
+    if (dreg != SPILL_REG && !(dreg >= 0 && dreg + 3 <= 7)) return false;
+    const char* dsym = NULL;
+    if (dreg == SPILL_REG) {
+        dsym = lookup_value_addr_symbol(isel, ins->dest);
+        if (!dsym) return false;
+    }
+    if (!long_helper_load_operands_fast(isel, ins, a, b, b_const, imm)) return false;
+    char* ssa = instr_to_ssa_str(ins);
+    isel_emit(isel, "LCALL", "?C?LMUL", NULL, ssa);
+    free(ssa);
+    static const int map[4] = { 7, 6, 5, 4 };
+    long_store_helper_result(isel, ins, dreg, dsym, map);
+    return true;
+}
+
 void c51_long_emit_mul(ISelContext* isel, Instr* ins, Instr* next) {
+    if (long_emit_mul_fast(isel, ins, next)) return;
     ValueName a = get_src1_value(ins);
     ValueName b = get_src2_value(ins);
     c51_long_ensure_scratch(isel);
@@ -916,7 +1068,32 @@ void c51_long_emit_mul(ISelContext* isel, Instr* ins, Instr* next) {
     c51_long_store_scratch_to_dest(isel, ins->dest, 4, 8, ins);
 }
 
+static bool long_emit_divmod_fast(ISelContext* isel, Instr* ins, Instr* next,
+                                  bool want_mod, bool is_unsigned) {
+    ValueName num = get_src1_value(ins);
+    ValueName den = get_src2_value(ins);
+    int64_t imm = 0;
+    bool den_const = ins && is_imm_operand(ins, &imm);
+    if (!den_const && den > 0 && try_get_value_const(isel, den, &imm)) den_const = true;
+    int dreg = c51_long_prepare_dest(isel, ins, next);
+    if (dreg != SPILL_REG && !(dreg >= 0 && dreg + 3 <= 7)) return false;
+    const char* dsym = NULL;
+    if (dreg == SPILL_REG) {
+        dsym = lookup_value_addr_symbol(isel, ins->dest);
+        if (!dsym) return false;
+    }
+    if (!long_helper_load_operands_fast(isel, ins, num, den, den_const, imm)) return false;
+    char* ssa = instr_to_ssa_str(ins);
+    isel_emit(isel, "LCALL", is_unsigned ? "?C?ULDIV" : "?C?SLDIV", NULL, ssa);
+    free(ssa);
+    const int qmap[4] = { 7, 6, 5, 4 };
+    const int rmap[4] = { 3, 2, 1, 0 };
+    long_store_helper_result(isel, ins, dreg, dsym, want_mod ? rmap : qmap);
+    return true;
+}
+
 void c51_long_emit_divmod(ISelContext* isel, Instr* ins, Instr* next, bool want_mod, bool is_unsigned) {
+    if (long_emit_divmod_fast(isel, ins, next, want_mod, is_unsigned)) return;
     ValueName num = get_src1_value(ins);
     ValueName den = get_src2_value(ins);
     c51_long_ensure_scratch(isel);

@@ -1451,6 +1451,33 @@ static const char* addr_def_symbol(ISelContext* isel, ValueName v) {
     return lbl;
 }
 
+/* 指针下标缩放: scale 为 2 的幂且 >=4 时用左移替代 scale 次 16 位加法 */
+static bool offset_scale_pow2(int scale, int* out_k) {
+    if (scale < 4 || (scale & (scale - 1)) != 0) return false;
+    int k = 0, v = 1;
+    while (v < scale) { v <<= 1; k++; }
+    *out_k = k;
+    return true;
+}
+
+static void emit_scale_idx_16(ISelContext* isel, const char* dst_lo, const char* dst_hi,
+                              const char* idx_lo, const char* idx_hi, int k, Instr* ins) {
+    emit_mov(isel, "A", idx_lo, ins);
+    isel_emit(isel, "ADD", "A", idx_lo, NULL);
+    emit_mov(isel, dst_lo, "A", NULL);
+    emit_mov(isel, "A", idx_hi, NULL);
+    isel_emit(isel, "ADDC", "A", idx_hi, NULL);
+    emit_mov(isel, dst_hi, "A", NULL);
+    for (int s = 1; s < k; s++) {
+        emit_mov(isel, "A", dst_lo, NULL);
+        isel_emit(isel, "ADD", "A", dst_lo, NULL);
+        emit_mov(isel, dst_lo, "A", NULL);
+        emit_mov(isel, "A", dst_hi, NULL);
+        isel_emit(isel, "ADDC", "A", dst_hi, NULL);
+        emit_mov(isel, dst_hi, "A", NULL);
+    }
+}
+
 void emit_offset(ISelContext* isel, Instr* ins) {
     if (!ins->args || ins->args->len < 2) return;
     ValueName base = *(ValueName*)list_get(ins->args, 0);
@@ -1561,6 +1588,22 @@ void emit_offset(ISelContext* isel, Instr* ins) {
         const char* bsym = addr_def_symbol(isel, base);
         if (bsym && idx_lo_buf[0] && idx_hi_buf[0]
             && strcmp(idx_lo_buf, "A") != 0 && strcmp(idx_hi_buf, "A") != 0) {
+            int scale_k = 0;
+            if (offset_scale_pow2(scale, &scale_k)) {
+                emit_scale_idx_16(isel, dst_lo, dst_hi, idx_lo_buf, idx_hi_buf, scale_k, ins);
+                char dptr_val[256];
+                snprintf(dptr_val, sizeof(dptr_val), "#%s", bsym);
+                isel_emit(isel, "MOV", "DPTR", dptr_val, NULL);
+                emit_mov(isel, "A", "DPL", NULL);
+                isel_emit(isel, "ADD", "A", dst_lo, NULL);
+                emit_mov(isel, dst_lo, "A", NULL);
+                emit_mov(isel, "A", "DPH", NULL);
+                isel_emit(isel, "ADDC", "A", dst_hi, NULL);
+                emit_mov(isel, dst_hi, "A", NULL);
+                store_spilled_mem_result(isel, ins, dst_reg, ptr_size);
+                if (temp_dst) free_temp_reg(isel, dst_reg, ptr_size);
+                return;
+            }
             char dptr_val[256];
             snprintf(dptr_val, sizeof(dptr_val), "#%s", bsym);
             isel_emit(isel, "MOV", "DPTR", dptr_val, NULL);
@@ -1656,15 +1699,60 @@ void emit_offset(ISelContext* isel, Instr* ins) {
             }
         }
     } else {
-        /* 动态 index: 直接在 dst 上累加 scale 次 idx (无需额外 temp 寄存器) */
-        int reps = scale > 0 ? scale : 1;
-        for (int k = 0; k < reps; k++) {
-            emit_mov(isel, "A", dst_lo, NULL);
-            isel_emit(isel, "ADD", "A", idx_lo_buf, NULL);
-            emit_mov(isel, dst_lo, "A", NULL);
-            emit_mov(isel, "A", dst_hi, NULL);
-            isel_emit(isel, "ADDC", "A", idx_hi_buf, NULL);
-            emit_mov(isel, dst_hi, "A", NULL);
+        int scale_k = 0;
+        bool scaled = false;
+        if (offset_scale_pow2(scale, &scale_k) && idx_lo_buf[0] && idx_hi_buf[0]
+            && strcmp(idx_lo_buf, "A") != 0 && strcmp(idx_hi_buf, "A") != 0) {
+            char b_lo[192], b_hi[192];
+            b_lo[0] = b_hi[0] = 0;
+            bool base_ok = false;
+            int64_t bimm = 0;
+            if (try_get_value_const(isel, base, &bimm)) {
+                snprintf(b_lo, sizeof(b_lo), "#%d", (int)(bimm & 0xFF));
+                snprintf(b_hi, sizeof(b_hi), "#%d", (int)((bimm >> 8) & 0xFF));
+                base_ok = true;
+            } else {
+                int br = isel_get_value_reg(isel, base);
+                int bsize = get_value_size(isel, base);
+                if (br >= 0 && br < 8 && br + 1 < 8 && bsize >= 2) {
+                    const char* lo = (bsize == 2) ? isel_reg_name(br + 1) : isel_reg_name(br);
+                    const char* hi = (bsize == 2) ? isel_reg_name(br) : isel_reg_name(br + 1);
+                    snprintf(b_lo, sizeof(b_lo), "%s", lo);
+                    snprintf(b_hi, sizeof(b_hi), "%s", hi);
+                    base_ok = true;
+                } else if (br == SPILL_REG) {
+                    const char* bsym = lookup_value_addr_symbol(isel, base);
+                    if (bsym && get_symbol_section_kind(isel, bsym) != SEC_XDATA) {
+                        snprintf(b_lo, sizeof(b_lo), "%s", bsym);
+                        snprintf(b_hi, sizeof(b_hi), "(%s + 1)", bsym);
+                        base_ok = true;
+                    }
+                }
+            }
+            if (base_ok && strcmp(b_lo, "A") != 0 && strcmp(b_hi, "A") != 0
+                && strcmp(b_lo, dst_lo) != 0 && strcmp(b_hi, dst_lo) != 0
+                && strcmp(b_lo, dst_hi) != 0 && strcmp(b_hi, dst_hi) != 0) {
+                emit_scale_idx_16(isel, dst_lo, dst_hi, idx_lo_buf, idx_hi_buf, scale_k, NULL);
+                emit_mov(isel, "A", dst_lo, NULL);
+                isel_emit(isel, "ADD", "A", b_lo, NULL);
+                emit_mov(isel, dst_lo, "A", NULL);
+                emit_mov(isel, "A", dst_hi, NULL);
+                isel_emit(isel, "ADDC", "A", b_hi, NULL);
+                emit_mov(isel, dst_hi, "A", NULL);
+                scaled = true;
+            }
+        }
+        if (!scaled) {
+            /* 动态 index: 直接在 dst 上累加 scale 次 idx (无需额外 temp 寄存器) */
+            int reps = scale > 0 ? scale : 1;
+            for (int k = 0; k < reps; k++) {
+                emit_mov(isel, "A", dst_lo, NULL);
+                isel_emit(isel, "ADD", "A", idx_lo_buf, NULL);
+                emit_mov(isel, dst_lo, "A", NULL);
+                emit_mov(isel, "A", dst_hi, NULL);
+                isel_emit(isel, "ADDC", "A", idx_hi_buf, NULL);
+                emit_mov(isel, dst_hi, "A", NULL);
+            }
         }
     }
 

@@ -2787,6 +2787,48 @@ static int peephole_self_mov(List* instrs, int start) {
     return 0;
 }
 
+/* 窥孔优化：连续相同的 MOV DPTR,#imm，中间无 DPTR 写/控制流则删后者 */
+static bool instr_writes_dptr(AsmInstr* ins) {
+    if (!ins || !ins->op) return false;
+    if (is_control_transfer_instr(ins)) return true;
+    if (strcmp(ins->op, "INC") == 0 && operands_equal(get_operand(ins, 0), "DPTR"))
+        return true;
+    if (strcmp(ins->op, "MOV") == 0) {
+        const char* d = get_operand(ins, 0);
+        if (d && (strcmp(d, "DPTR") == 0 || strcmp(d, "DPL") == 0 || strcmp(d, "DPH") == 0))
+            return true;
+    }
+    if (strcmp(ins->op, "POP") == 0) {
+        const char* d = get_operand(ins, 0);
+        if (d && (strcmp(d, "DPL") == 0 || strcmp(d, "DPH") == 0))
+            return true;
+    }
+    return false;
+}
+
+static int peephole_redundant_dptr_load(List* instrs, int start) {
+    AsmInstr* i0 = (AsmInstr*)list_get(instrs, start);
+    if (!is_mov(i0)) return 0;
+    if (!operands_equal(get_operand(i0, 0), "DPTR")) return 0;
+    const char* v = get_operand(i0, 1);
+    if (!v || v[0] != '#') return 0;
+    for (int j = start + 1; j < instrs->len && j <= start + 64; j++) {
+        AsmInstr* ij = (AsmInstr*)list_get(instrs, j);
+        if (!ij) break;
+        if (is_label_instr(ij) || is_control_transfer_instr(ij)) return 0;
+        if (is_mov(ij) && operands_equal(get_operand(ij, 0), "DPTR")) {
+            const char* v2 = get_operand(ij, 1);
+            if (v2 && v2[0] == '#' && strcmp(v2, v) == 0) {
+                remove_instr(instrs, j);
+                return 1;
+            }
+            return 0;
+        }
+        if (instr_writes_dptr(ij)) return 0;
+    }
+    return 0;
+}
+
 static int peephole_jump_to_next_label(List* instrs, int start) {
     AsmInstr* ins;
     AsmInstr* next;
@@ -3332,6 +3374,8 @@ static void optimize_section(Section* sec) {
             RUN_PEEP(peephole_dead_code);
 
             RUN_PEEP(peephole_dead_after_jump);
+
+            RUN_PEEP(peephole_redundant_dptr_load);
 
             RUN_PEEP(peephole_self_mov);
 
