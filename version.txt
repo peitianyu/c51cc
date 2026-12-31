@@ -881,3 +881,12 @@ version: 0.3.22 (c51 XDATA 动态下标溢出回退直算, 2026-12-30)
   - Keil 对比总指令 65767 / 65926 = 99.8%（代码 17481 / 21012 = 83.2%）
   - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
     sim test-all 全绿
+
+version: 0.3.23 (c51 2 的幂常量除模内联, 2026-12-30)
+  - size==2 且除数为 2 的幂常量时内联生成移位/掩码，避免调用 ?C?UIDIV/SIDIV：
+    unsigned div 用右移 k 次、mod 用 AND 掩码；signed div 对负值加 (2^k-1) 后
+    算术右移 k 次（C99 向零截断）
+  - c51 suite 汇编指令总数 21400 → 21240；Keil 对比总指令 65555 / 65926 = 99.4%，
+    代码 17353 / 21012 = 82.6%
+  - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
+    sim test-all 全绿

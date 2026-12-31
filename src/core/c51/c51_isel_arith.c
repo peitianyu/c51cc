@@ -1151,6 +1151,81 @@ void emit_div_mod(ISelContext* isel, Instr* ins, bool want_mod) {
         if (td2 && td2->type != CTYPE_PTR && get_attr(td2->attr).ctype_unsigned) is_unsigned = true;
     }
 
+    if (size == 2 && dst_reg >= 0 && dst_reg + 1 <= 7) {
+        int64_t dconst = 0;
+        bool d_ok = is_imm_operand(ins, &dconst) ||
+                    (den > 0 && try_get_value_const(isel, den, &dconst));
+        if (d_ok && dconst != 0) {
+            if (is_unsigned) {
+                uint64_t du = (uint64_t)dconst & 0xFFFF;
+                if (du > 0 && du <= 32768 && (du & (du - 1)) == 0) {
+                    int k = 0;
+                    while ((1ULL << k) < du) k++;
+                    if (want_mod) {
+                        emit_copy_value(isel, ins, num, dst_reg, 2);
+                        int mask = (int)(du - 1);
+                        if ((mask & 0xFF) != 0xFF) {
+                            char imm[16];
+                            snprintf(imm, sizeof(imm), "#%d", mask & 0xFF);
+                            isel_emit(isel, "ANL", dst_lo, imm, NULL);
+                        }
+                        int him = (mask >> 8) & 0xFF;
+                        if (him == 0) emit_mov(isel, dst_hi, "#0", NULL);
+                        else if (him != 0xFF) {
+                            char imm[16];
+                            snprintf(imm, sizeof(imm), "#%d", him);
+                            isel_emit(isel, "ANL", dst_hi, imm, NULL);
+                        }
+                    } else {
+                        emit_copy_value(isel, ins, num, dst_reg, 2);
+                        for (int s = 0; s < k; s++) {
+                            isel_emit(isel, "CLR", "C", NULL, NULL);
+                            emit_mov(isel, "A", dst_hi, NULL);
+                            isel_emit(isel, "RRC", "A", NULL, NULL);
+                            emit_mov(isel, dst_hi, "A", NULL);
+                            emit_mov(isel, "A", dst_lo, NULL);
+                            isel_emit(isel, "RRC", "A", NULL, NULL);
+                            emit_mov(isel, dst_lo, "A", NULL);
+                        }
+                    }
+                    return;
+                }
+            } else if (!want_mod && dconst > 0 && dconst <= 16384 &&
+                       (((uint64_t)dconst) & ((uint64_t)dconst - 1)) == 0) {
+                int k = 0;
+                while ((1LL << k) < dconst) k++;
+                emit_copy_value(isel, ins, num, dst_reg, 2);
+                char* l_pos = isel_new_label(isel, "Ldiv_pow2_pos");
+                emit_mov(isel, "A", dst_hi, NULL);
+                isel_emit(isel, "JNB", "ACC.7", l_pos, NULL);
+                int mask = (int)(dconst - 1);
+                if (mask != 0) {
+                    char lo[16], hi[16];
+                    snprintf(lo, sizeof(lo), "#%d", mask & 0xFF);
+                    snprintf(hi, sizeof(hi), "#%d", (mask >> 8) & 0xFF);
+                    emit_mov(isel, "A", dst_lo, NULL);
+                    isel_emit(isel, "ADD", "A", lo, NULL);
+                    emit_mov(isel, dst_lo, "A", NULL);
+                    emit_mov(isel, "A", dst_hi, NULL);
+                    isel_emit(isel, "ADDC", "A", hi, NULL);
+                    emit_mov(isel, dst_hi, "A", NULL);
+                }
+                isel_emit_label(isel, l_pos);
+                for (int s = 0; s < k; s++) {
+                    emit_mov(isel, "A", dst_hi, NULL);
+                    isel_emit(isel, "MOV", "C", "ACC.7", NULL);
+                    isel_emit(isel, "RRC", "A", NULL, NULL);
+                    emit_mov(isel, dst_hi, "A", NULL);
+                    emit_mov(isel, "A", dst_lo, NULL);
+                    isel_emit(isel, "RRC", "A", NULL, NULL);
+                    emit_mov(isel, dst_lo, "A", NULL);
+                }
+                free(l_pos);
+                return;
+            }
+        }
+    }
+
     if (size == 1) {
         if (is_unsigned) {
             // unsigned 8-bit: use DIV AB
