@@ -2,3 +2,4 @@
 -hex
 -o quickstart_c251.hex
 main.c
+util.c

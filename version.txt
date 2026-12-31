@@ -1038,3 +1038,10 @@ version: 0.4.4 (工程布局整理: compiler/ + sim/ 独立工程, @list 进工�
   - 发布准备: 新增 examples/quickstart (main.c + c51.list + c251.list + README.md),
     根 README 链接示例; 发布流程: 提交 -> tag v0.4.4 -> dist/ 源码包 +
     Linux x86_64 二进制包 (bin/{c51cc,c251cc,c51sim,libc51sim.so} + examples + 文档)
+  - fix: 多文件链接的跨 TU 全局变量支持 —— SSA 现在把 extern 声明记录为
+    is_extern 全局 (去重; 定义覆盖声明); c51 不再把 extern 全局误按局部名
+    修饰成 __loc_*, c251 为 extern 全局注册 EXTERN 符号 (此前被当成本地槽
+    读成 0); global_readonly 对 extern 全局禁止常量折叠
+  - examples/quickstart 扩展为多文件示例: main.c + util.c + util.h
+    (跨文件函数 sum_to + 跨文件全局 g_base), c251.list/c51.list 同时编译
+    两个源文件; 说明文档补充多文件编译/链接用法

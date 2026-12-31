@@ -700,6 +700,27 @@ static GlobalVar* ssa_find_global(SSAUnit *unit, const char *name) {
     return NULL;
 }
 
+/* 添加全局定义/声明, 同名去重:
+ *  - 已有 extern 声明时, 定义就地升级 (不产生重复条目)
+ *  - 已有定义时, 重复 extern 声明忽略 */
+static void ssa_define_global(SSABuild *b, const char *name, Ctype *type,
+                              long init_value, bool has_init, Instr *init_instr,
+                              bool is_static, bool is_extern) {
+    if (!b || !b->unit) return;
+    GlobalVar *prev = ssa_find_global(b->unit, name);
+    if (prev && prev->is_extern && !is_extern) {
+        prev->type = type;
+        prev->init_value = init_value;
+        prev->has_init = has_init;
+        prev->init_instr = init_instr;
+        prev->is_static = is_static;
+        prev->is_extern = false;
+        return;
+    }
+    if (prev && is_extern) return;
+    ssa_add_global(b, name, type, init_value, has_init, init_instr, is_static, is_extern);
+}
+
 void ssa_build_destroy(SSABuild *b) {
     if (!b) return;
     // 简化：不递归释放所有节点，由OS回收或后续添加arena释放
@@ -1988,9 +2009,15 @@ static void gen_stmt(SSABuild *b, Ast *ast) {
                 }
             }
             CtypeAttr gattr = get_attr(var->ctype->attr);
-            if (gattr.ctype_extern && !has_init) break;
-            ssa_add_global(b, var->varname, var->ctype, init_val, has_init,
-                           init_instr, gattr.ctype_static, gattr.ctype_extern);
+            if (gattr.ctype_extern && !has_init) {
+                /* extern 声明 (无定义): 记录为 is_extern 全局, 供跨 TU 符号名
+                 * 判定与后端 extern 符号声明使用 (不产生数据段) */
+                ssa_define_global(b, var->varname, var->ctype, 0, false, NULL,
+                                  gattr.ctype_static, true);
+                break;
+            }
+            ssa_define_global(b, var->varname, var->ctype, init_val, has_init,
+                              init_instr, gattr.ctype_static, gattr.ctype_extern);
             break;
         }
         if (var && var->type == AST_LVAR) {
@@ -2703,10 +2730,14 @@ void ast_to_ssa(SSABuild *b, Ast *ast) {
                 has_init = true;
             }
             CtypeAttr attr = get_attr(var->ctype->attr);
-            if (attr.ctype_extern && !has_init) break;
-            ssa_add_global(b, var->varname, var->ctype, init_val, has_init,
-                           init_instr,
-                           attr.ctype_static, attr.ctype_extern);
+            if (attr.ctype_extern && !has_init) {
+                ssa_define_global(b, var->varname, var->ctype, 0, false, NULL,
+                                  attr.ctype_static, true);
+                break;
+            }
+            ssa_define_global(b, var->varname, var->ctype, init_val, has_init,
+                              init_instr,
+                              attr.ctype_static, attr.ctype_extern);
         }
         break;
     }

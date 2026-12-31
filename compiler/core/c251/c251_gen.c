@@ -197,9 +197,15 @@ static void c251_fill_ptr_addr(C251GenContext *ctx, Section *sec, int pos, const
 /* M1: 整数全局变量 → SEC_EDATA + 符号 + 初始化字节 */
 static void process_global_var(C251GenContext *ctx, GlobalVar *g) {
     if (!g || !g->name) return;
-    if (g->is_extern) return;
     int size = g->type ? g->type->size : 1;
     if (size < 1) size = 1;
+    if (g->is_extern) {
+        /* 外部全局变量 (定义在另一编译单元): 只注册 EXTERN 符号, 不分配存储;
+         * isel 见到已有符号即按全局名引用, 链接期由重定位解析到定义所在偏移 */
+        obj_add_symbol(ctx->obj, g->name, SYM_DATA, -1, 0, size,
+                       SYM_FLAG_GLOBAL | SYM_FLAG_EXTERN);
+        return;
+    }
     /* M3: sfr/sbit — 特殊功能寄存器 (固定直接地址 0x80-0xFF), 不进 EDATA.
      * ctype_register 标记 + bit_offset 存 SFR 地址; isel 用 sfr_addr 生成 MOV dir8.
      * sfr_addr 值编码: 低 8 位 = SFR 地址, bit16+ = sbit 位号 (-1 表示 sfr 整字节). */

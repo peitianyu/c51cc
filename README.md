@@ -56,7 +56,7 @@ sim/                     统一指令级仿真器工程（8051 / MCS-251 / RISC-
   include/ core/ arch/ devices/ soc/ cli/   C 源码（详见 sim/README.md）
   README.md              仿真器说明
 examples/
-  quickstart/            最小 c51 / c251 通用示例 + 说明（见 examples/quickstart/README.md）
+  quickstart/            最小 c51 / c251 通用多文件示例 (main.c + util.c + @list) + 说明
 test/
   suite/                 133 个 C 语言回归用例（返回值断言）
   execute/               107 个 C 功能测试（main 返回 0 = 通过）

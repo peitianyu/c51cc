@@ -709,6 +709,8 @@ static bool global_readonly(const char *name) {
     if (!g_unit || !name) return false;
     GlobalVar *g = find_global(name);
     if (!g) return false;
+    /* extern 全局可能被其它编译单元修改 — 不可折叠 */
+    if (g->is_extern) return false;
     /* static 变量 (含函数内 static 局部) 有跨调用状态 — 不可折叠 */
     if (get_attr(g->type ? g->type->attr : 0).ctype_static) return false;
     /* blob 指针 reloc: 其他全局初始化 (int *p = &x) 使 x 逃逸 */
