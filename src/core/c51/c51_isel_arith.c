@@ -1915,21 +1915,12 @@ void emit_simple_cast(ISelContext* isel, Instr* ins, bool sign_extend) {
                     emit_store_symbol_byte(isel, spill_sym, 1, src_hi, NULL);
                 }
             } else if (sign_extend) {
-                char* l_neg = isel_new_label(isel, "Lsext_neg");
-                char* l_end = isel_new_label(isel, "Lsext_end");
-                char lb_neg[64], lb_end[64];
-                snprintf(lb_neg, sizeof(lb_neg), "%s:", l_neg);
-                snprintf(lb_end, sizeof(lb_end), "%s:", l_end);
                 emit_mov(isel, "A", src_lo, ins);
                 emit_store_symbol_byte(isel, spill_sym, 0, "A", NULL);
-                isel_emit(isel, "ANL", "A", "#128", NULL);
-                isel_emit(isel, "JNZ", l_neg, NULL, NULL);
-                emit_store_symbol_imm_byte(isel, spill_sym, 1, 0, NULL);
-                isel_emit(isel, "SJMP", l_end, NULL, NULL);
-                isel_emit(isel, lb_neg, NULL, NULL, NULL);
-                emit_store_symbol_imm_byte(isel, spill_sym, 1, 255, NULL);
-                isel_emit(isel, lb_end, NULL, NULL, NULL);
-                free(l_neg); free(l_end);
+                isel_emit(isel, "MOV", "C", "ACC.7", NULL);
+                isel_emit(isel, "CLR", "A", NULL, NULL);
+                isel_emit(isel, "SUBB", "A", "#0", NULL);
+                emit_store_symbol_byte(isel, spill_sym, 1, "A", NULL);
             } else {
                 emit_store_symbol_byte(isel, spill_sym, 0, src_lo, ins);
                 emit_store_symbol_imm_byte(isel, spill_sym, 1, 0, NULL);
@@ -1950,20 +1941,11 @@ void emit_simple_cast(ISelContext* isel, Instr* ins, bool sign_extend) {
             if (src_size == 2) {
                 emit_mov(isel, dst_hi, isel_get_hi_reg(isel, src), NULL);
             } else if (sign_extend) {
-                char* l_neg = isel_new_label(isel, "Lsext_neg");
-                char* l_end = isel_new_label(isel, "Lsext_end");
-                char lb_neg[64], lb_end[64];
-                snprintf(lb_neg, sizeof(lb_neg), "%s:", l_neg);
-                snprintf(lb_end, sizeof(lb_end), "%s:", l_end);
                 emit_mov(isel, "A", dst_lo, NULL);
-                isel_emit(isel, "ANL", "A", "#128", NULL);
-                isel_emit(isel, "JNZ", l_neg, NULL, NULL);
-                emit_mov(isel, dst_hi, "#0", NULL);
-                isel_emit(isel, "SJMP", l_end, NULL, NULL);
-                isel_emit(isel, lb_neg, NULL, NULL, NULL);
-                emit_mov(isel, dst_hi, "#255", NULL);
-                isel_emit(isel, lb_end, NULL, NULL, NULL);
-                free(l_neg); free(l_end);
+                isel_emit(isel, "MOV", "C", "ACC.7", NULL);
+                isel_emit(isel, "CLR", "A", NULL, NULL);
+                isel_emit(isel, "SUBB", "A", "#0", NULL);
+                emit_mov(isel, dst_hi, "A", NULL);
             } else {
                 emit_mov(isel, dst_hi, "#0", NULL);
             }
@@ -2007,22 +1989,13 @@ void emit_simple_cast(ISelContext* isel, Instr* ins, bool sign_extend) {
                 emit_mov(isel, dst_hi, safe_src_hi, NULL);
             }
         } else if (sign_extend) {
-            char* l_neg = isel_new_label(isel, "Lsext_neg");
-            char* l_end = isel_new_label(isel, "Lsext_end");
-            char lb_neg[64], lb_end[64];
-            snprintf(lb_neg, sizeof(lb_neg), "%s:", l_neg);
-            snprintf(lb_end, sizeof(lb_end), "%s:", l_end);
             /* Use dst_lo (already a copy of src_lo) so sign check is safe
              * even when dst_hi == src_lo (original src value not clobbered). */
             emit_mov(isel, "A", dst_lo, NULL);
-            isel_emit(isel, "ANL", "A", "#128", NULL);
-            isel_emit(isel, "JNZ", l_neg, NULL, NULL);
-            emit_mov(isel, dst_hi, "#0", NULL);
-            isel_emit(isel, "SJMP", l_end, NULL, NULL);
-            isel_emit(isel, lb_neg, NULL, NULL, NULL);
-            emit_mov(isel, dst_hi, "#255", NULL);
-            isel_emit(isel, lb_end, NULL, NULL, NULL);
-            free(l_neg); free(l_end);
+            isel_emit(isel, "MOV", "C", "ACC.7", NULL);
+            isel_emit(isel, "CLR", "A", NULL, NULL);
+            isel_emit(isel, "SUBB", "A", "#0", NULL);
+            emit_mov(isel, dst_hi, "A", NULL);
         } else {
             emit_mov(isel, dst_hi, "#0", NULL);
         }
