@@ -33,3 +33,8 @@ code/
 include/
 !sim/include/
 !sim/include/sim.h
+
+# 发布产物与示例生成物
+dist/
+examples/quickstart/*.hex
+examples/quickstart/*.dump

@@ -1,0 +1,4 @@
+-O1
+-hex
+-o quickstart_c251.hex
+main.c

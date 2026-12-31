@@ -30,7 +30,7 @@
 | 项目 | 结果 |
 |------|------|
 | `test/suite` 回归 | **133 OK / 0 FAIL**（c251 / c51 均通过） |
-| `test/execute` 功能测试 | **c251 106/106 PASS**（含系统库自动补链；`--include-slow` 107/107）；**c51 103 PASS**（1 已知缺口 + 1 不支持 64 位字面量 + 2 慢基线跳过） |
+| `test/execute` 功能测试 | **c251 106/106 PASS**（含系统库自动补链；`--include-slow` 107/107）；**c51 105/105 PASS**（2 个慢基线默认跳过） |
 | 仿真器 `c51sim` | functional 103 PASS、suite 133 OK、execute 106 PASS；8051 差分 133+104；IR oracle 240 用例 0 差异；RISC-V 16/16；外设模型 14/14 |
 | Keil 对比 | `scripts/keil_compare.py`（`--arch c51\|c251`，尺寸/指令数/`--size`）；历史尺寸与优化记录见 [version.txt](version.txt) |
 
@@ -55,6 +55,8 @@ sim/                     统一指令级仿真器工程（8051 / MCS-251 / RISC-
   sim.list simcli.list   仿真器源文件列表 (@list 响应文件, 路径相对 sim/)
   include/ core/ arch/ devices/ soc/ cli/   C 源码（详见 sim/README.md）
   README.md              仿真器说明
+examples/
+  quickstart/            最小 c51 / c251 通用示例 + 说明（见 examples/quickstart/README.md）
 test/
   suite/                 133 个 C 语言回归用例（返回值断言）
   execute/               107 个 C 功能测试（main 返回 0 = 通过）
@@ -120,6 +122,8 @@ scripts\build_compiler.bat c51cc.exe      REM -> build\c51cc.exe
 > 推荐依赖自动补链（同 TU 合并编译）而不是独立传入 `libc.c`。
 
 ## 快速开始
+
+完整可运行示例见 [examples/quickstart/](examples/quickstart/)（c251 / c51 通用，含编译、仿真与期望输出说明）。
 
 编写一个 C 文件 `main.c`：
 
@@ -242,7 +246,6 @@ python scripts/keil_compare.py --no-cache          # 忽略 build/tmp/c251_keil_
 ## 已知限制
 
 - `test/execute/0041-queen`（C251）可运行但约需 1.04G cycles（~50s），默认跳过，`--include-slow` 可跑（107/107）；c51 `0041-queen`/`0042-prime` 为慢基线
-- c51 `test/execute` 已知缺口：`0039-sizeof`（int=4 期望不适用）、`0106-bnot`（不支持 64 位字面量）
 - `c251cc` 的 32 位库例程为对象内本地定义（与 Keil `?C?` 同名），与 Keil C 库混链可能重复定义
 - 部分寄存器分配策略比 Keil 保守；普通 `bit` 全局变量超过 128 位会报错
 - 默认 sparse HEX 跳过向量表间隙（烧录真实硬件时使用 `C251_HEX_FILL_GAPS=1` 或 `C251_VECTOR_SAFE=1`）
