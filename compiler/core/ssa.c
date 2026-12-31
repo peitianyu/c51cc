@@ -985,13 +985,25 @@ static Ctype *ctype_char = &(Ctype){0, CTYPE_CHAR, 1, NULL};
 static Ctype *ctype_bool = &(Ctype){0, CTYPE_BOOL, 1, NULL};
 static int ssa_temp_var_seq = 0;
 
+/* 取 SSA 值的实际类型 (无 def 时回退到 AST 类型): 用于让 && / || 两侧的
+ * "与 0 比较" 与被比较值同宽度 (AST 的比较结果 ctype 可能是 long, 而 SSA 值
+ * 实际是 int —— 直接用 AST 类型会造成混合宽度 ne) */
+static Ctype *ssa_value_ctype(SSABuild *b, ValueName v, Ctype *fallback) {
+    Instr *d = ssa_find_def_instr_current_func(b, v);
+    if (d && d->type) return d->type;
+    return fallback ? fallback : ctype_int;
+}
+
 static ValueName gen_logical_short_circuit(SSABuild *b, Ast *ast, bool is_and) {
-    Ctype *rtype = (ast && ast->ctype) ? ast->ctype : ctype_int;
+    /* && / || 的结果恒为 int (0/1); 两侧各自与"同宽度的 0"比较,
+     * 避免 long 操作数配上 int 结果形成混合宽度 ne (112_long_stress 比较链) */
+    Ctype *rtype = ctype_int;
     char tmp_name[32];
     snprintf(tmp_name, sizeof(tmp_name), "__sc_tmp_%d", ++ssa_temp_var_seq);
 
     ValueName lhs = gen_expr(b, ast->left);
-    ValueName lhs_zero = ssa_build_const_t(b, 0, rtype);
+    Ctype *lty = ssa_value_ctype(b, lhs, ast->left ? ast->left->ctype : NULL);
+    ValueName lhs_zero = ssa_build_const_t(b, 0, lty);
     ValueName lhs_bool = ssa_build_binop_t(b, IROP_NE, lhs, lhs_zero, rtype);
 
     Block *rhs_b = ssa_build_block(b);
@@ -1006,7 +1018,8 @@ static ValueName gen_logical_short_circuit(SSABuild *b, Ast *ast, bool is_and) {
 
     ssa_build_position(b, rhs_b);
     ValueName rhs = gen_expr(b, ast->right);
-    ValueName rhs_zero = ssa_build_const_t(b, 0, rtype);
+    Ctype *rty = ssa_value_ctype(b, rhs, ast->right ? ast->right->ctype : NULL);
+    ValueName rhs_zero = ssa_build_const_t(b, 0, rty);
     ValueName rhs_bool = ssa_build_binop_t(b, IROP_NE, rhs, rhs_zero, rtype);
     ssa_build_write(b, tmp_name, rhs_bool);
     ssa_build_jmp(b, merge_b);
@@ -1523,6 +1536,14 @@ static ValueName gen_expr(SSABuild *b, Ast *ast) {
             /* C 语义: 比较结果恒为 int (0/1)。曾用操作数类型 (long 比较 → long 结果),
              * 32 位化后下游按 32 位 DR 值消费只写了 16 位的布尔结果 (106_long_cmp 根因)。 */
             rtype = ctype_int;
+            /* 比较的操作数先统一到较宽一侧 (C 通常算术转换): long vs int 时窄侧
+             * 需符号/零扩展到 32 位, 否则后端/IR 按混合宽度比较出错
+             * (122_long_mixed_expr: -5L * 3 != -15 在 -O0 被判不等)。 */
+            if (lt && rt && is_inttype(lt) && is_inttype(rt) && lt->size != rt->size) {
+                Ctype *wide = (lt->size > rt->size) ? lt : rt;
+                if (lt->size < wide->size) lhs = gen_type_cast(b, lhs, lt, wide);
+                if (rt->size < wide->size) rhs = gen_type_cast(b, rhs, rt, wide);
+            }
         } else if (!is_arith) {
             if (lt && rt && lt->type == rt->type) {
                 rtype = lt;

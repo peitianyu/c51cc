@@ -8,7 +8,8 @@ int main(void) {
         sum += P1;
         vflag = 1;  /* volatile 屏障: 禁止编译器跨循环缓存 P1 */
     }
-    if (sum != 0x55 * 4) return 1;
+    /* sum 是 unsigned char: 4 次累加 0x55 溢出截断为 0x54, 按 C 语义比较需显式截断 */
+    if (sum != (unsigned char)(0x55 * 4)) return 1;
     if (!vflag) return 2;
     return 0;
 }

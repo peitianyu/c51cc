@@ -79,6 +79,7 @@ const char* get_sbit_var_name(ISelContext* isel, Instr* ins);
 
 const char* resolve_addr_symbol_in_block(Instr** instrs, int n, ValueName ptr);
 bool instr_uses_value(Instr* ins, ValueName v);
+bool value_used_besides(ISelContext* isel, ValueName v, Instr* except);
 int count_value_uses(Instr** instrs, int n, ValueName v);
 bool find_const_in_block(Instr** instrs, int n, ValueName v, int64_t* out_val);
 bool ne_is_compare_zero(Instr** instrs, int n, Instr* ne, ValueName* out_other);

@@ -1080,4 +1080,26 @@ version: 0.5.0
   - 回归: c251 suite 135/135、execute 106/106; c51 suite 135/135、execute 105/105;
     run.py sim 5/5 (functional/diff8051/ir/riscv/periph);
     examples/quickstart (多文件) 双后端均返回 0x5C;
-    -O0 失败 c251 13→11 / c51 11→9 (剩余为既有后端 bug 待后续处理)
+  - fix: -O0 正确性修复 (c251 13→0, c51 11→4)
+      * c251: 32 位 pinned DR 池顺序/上限改为 {DR12,DR8} 至多 2 个 (临时池
+        至少留 2 对), 避免 isel_temp_dr 强制 unpin 活值后已发射块仍按旧绑定读寄存器
+      * c251: far 指针 OFFSET 的 16 位有符号下标符号扩展到 32 位 (133_far_ptr)
+      * c251: 跨块动态索引绝对折叠要求 index 的 pinned 区间覆盖 dest 全部使用块
+        (82_printf_chain "无寄存器/常量/槽可加载")
+      * c251: 8 位 LOAD 未扩展 (u8_load_held8) 的 LNOT 走字节级测试 (85_interrupt_using)
+      * c251: sbit store / 变量移位的 MOV A,Rn 后补 ORL A,#0 置 Z 标志 (251 的 MOV
+        不改 N/Z); emit_cmp 的临时 DR 避开 dest 寄存器对 (114_long_keil_abi)
+      * ssa: 比较运算的操作数统一到较宽类型 (122_long_mixed_expr); &&/|| 的
+        零常量用操作数自身宽度 (112_long_stress); 移位结果类型取提升后的左操作数
+        (unsigned long >> n 仍是 unsigned long, 115_long_vshift)
+      * c51: compare→branch/select 融合在 dest 还有其它使用 (含跨块) 时禁用
+        (37_ternary/83_lvalue_addr_protect); emit_br 的 ne 重融合在结果寄存器与
+        操作数重叠时禁用 (128_xdata_init); ne-phi 优化要求 phi 只作分支条件
+        (90_multi_isr); 32 位指针 LOAD 先解析 OFFSET 链 (132_struct_value);
+        peephole_eliminate_temp_reg 检查源寄存器未被改写 (132);
+        4 字节 LOAD 折叠路径避免覆盖活值寄存器
+      * test: 92_volatile_loop_sfr 的 unsigned char 累加比较按 C 语义显式截断
+  - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106; c51 suite 135/135
+    (-O1/-O2)、execute 105/105; -O0 c51 131/135 (余 101_fold_offset /
+    118_struct_union_bitfield / 82_printf_chain / 86_sbit_expr 为既有 isel
+    寄存器分配问题, 待后续处理); run.py sim 5/5; quickstart 双后端 0x5C

@@ -923,6 +923,30 @@ bool instr_uses_value(Instr* ins, ValueName v) {
     return false;
 }
 
+/* 值 v 除 except 指令外是否还有其它使用 (同块或跨块)。
+ * compare→branch/select 融合会跳过 dest 的物化, 只有当 dest 仅被该消费者使用时
+ * 才安全 (37_ternary: 比较结果既喂 br 又被另一块的 select 读取)。 */
+bool value_used_besides(ISelContext* isel, ValueName v, Instr* except) {
+    if (!isel || !isel->ctx || !isel->ctx->current_func || v < 0) return false;
+    Func* f = isel->ctx->current_func;
+    for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+        Block* b = iter_next(&bit);
+        if (!b) continue;
+        List* ls[2];
+        ls[0] = b->instrs;
+        ls[1] = b->phis;
+        for (int li = 0; li < 2; li++) {
+            if (!ls[li]) continue;
+            for (Iter iit = list_iter(ls[li]); !iter_end(iit);) {
+                Instr* u = iter_next(&iit);
+                if (!u || u == except || !u->args) continue;
+                if (instr_uses_value(u, v)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 int count_value_uses(Instr** instrs, int n, ValueName v) {
     int count = 0;
     for (int i = 0; i < n; i++) {

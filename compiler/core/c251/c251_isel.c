@@ -199,7 +199,8 @@ static void isel_note_spill_val(ISelContext* isel, ValueName v) {
 static char* alloc_spill_w(ISelContext* isel, ValueName v) {
     C251GenContext *ctx = isel->ctx;
     isel_note_spill_val(isel, v);
-    return c251_alloc_spill_sz(ctx, v, value_is_32(ctx, v) ? 4 : 2);
+    char *sp = c251_alloc_spill_sz(ctx, v, value_is_32(ctx, v) ? 4 : 2);
+    return sp;
 }
 
 static void dr_pair_force(ISelContext* isel, int k);
@@ -641,6 +642,30 @@ static int isel_alloc_wr_avoid(ISelContext* isel, ValueName val, const int *byte
 }
 
 /* 查 ADDR 产物指向的全局符号名（无则 NULL） */
+/* 值 v 在整个函数内被使用的最大块序号 (无使用返回 -1)。
+ * 用于判定 pinned 区间是否覆盖某折叠值的所有使用块。 */
+static int value_max_use_block(ISelContext* isel, ValueName v) {
+    if (!isel || !isel->ctx || !isel->ctx->current_func || v < 0) return -1;
+    int maxb = -1, bi = 0;
+    for (Iter bit = list_iter(isel->ctx->current_func->blocks); !iter_end(bit);) {
+        Block *b = iter_next(&bit);
+        if (b) {
+            List *ls[2]; ls[0] = b->instrs; ls[1] = b->phis;
+            for (int li = 0; li < 2; li++) {
+                if (!ls[li]) continue;
+                for (Iter iit = list_iter(ls[li]); !iter_end(iit);) {
+                    Instr *ins = iter_next(&iit);
+                    if (!ins || !ins->args) continue;
+                    for (int k = 0; k < ins->args->len; k++)
+                        if (*(ValueName*)list_get(ins->args, k) == v) { if (bi > maxb) maxb = bi; break; }
+                }
+            }
+        }
+        bi++;
+    }
+    return maxb;
+}
+
 static char* value_to_addr_lookup(C251GenContext* ctx, ValueName val);
 static const char* ssa_addr_label_lookup(C251GenContext *ctx, ValueName p);
 static int value_size_of_ctx(C251GenContext *ctx, ValueName v);
@@ -3184,9 +3209,12 @@ static void emit_cmp(ISelContext* isel, Instr* ins, ValueName s1, ValueName s2, 
     C251GenContext *ctx = isel->ctx;
     bool is32 = value_is_32(ctx, s1) || value_is_32(ctx, s2);
     if (is32) {
+        /* 临时 DR 必须避开 dest 所在 WR 对: 32 位比较会借 DR 作临时, 若借到
+         * 尚未写入的 dest 寄存器对, dr_pair_force 会把"还没算出来的 dest"当活值
+         * 溢出/解绑 → 结果丢失 (114_long_keil_abi out[13] 根因) */
         int k1 = value_dr_base(ctx, s1);
         if (k1 < 0) {
-            k1 = isel_temp_dr(isel, -1);
+            k1 = isel_temp_dr(isel, avoid_wr);
             if (k1 < 0) { c251_error("c251 isel: DR 耗尽 (CMP32)"); return; }
             if (s1 < 0 && has_imm_label(ins)) materialize_imm32_to_dr(isel, ins->imm.ival, k1);
             else if (load_value_to_dr(isel, s1, k1) < 0) return;
@@ -3203,7 +3231,10 @@ static void emit_cmp(ISelContext* isel, Instr* ins, ValueName s1, ValueName s2, 
                 isel_emit(isel, "CMP", d1, immstr);
                 return;
             }
-            k2 = isel_temp_dr(isel, k1);
+            {
+                int av[2] = { k1, avoid_wr };
+                k2 = isel_temp_dr_avoid(isel, av, 2);
+            }
             if (k2 < 0) { c251_error("c251 isel: DR 耗尽 (CMP32 rhs)"); return; }
             if (s2 < 0 && has_imm_label(ins)) {
                 /* 常量被内联: 值在 ins->imm.ival */
@@ -4296,18 +4327,32 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             free(l1);
             break;
         }
+        /* 仅低字节有效的 8 位源 (u8 LOAD 省了 MOVZ/MOVS): 必须字节级测试,
+         * 否则高字节残留会污染 16 位 CMP/ORL 的 Z (85_interrupt_using) */
+        bool byte_only = u8_load_held8(isel, s1, NULL);
+        int src_r = byte_only ? isel_value_reg(ctx, s1) : -1;
         if (wr >= 0) {
             char wbuf[16]; wr_name(wbuf, sizeof(wbuf), wr);
-            load_value_to_wr(isel, s1, wr);
-            isel_emit(isel, "CMP", wbuf, "#0");
+            if (src_r >= 0) {
+                char rl[8]; snprintf(rl, sizeof(rl), "R%d", src_r + 1);
+                isel_emit(isel, "ORL", rl, rl);
+            } else {
+                load_value_to_wr(isel, s1, wr);
+                isel_emit(isel, "CMP", wbuf, "#0");
+            }
             isel_emit(isel, "MOV", wbuf, "#0");   /* MOV 不破坏标志 */
             isel_emit(isel, "JNE", l1, NULL);
             isel_emit(isel, "MOV", wbuf, "#1");
         } else {
             int tmp = isel_temp_wr(isel, -1, -1);
             char tbuf[16]; wr_name(tbuf, sizeof(tbuf), tmp);
-            load_value_to_wr(isel, s1, tmp);
-            isel_emit(isel, "CMP", tbuf, "#0");
+            if (src_r >= 0) {
+                char rl[8]; snprintf(rl, sizeof(rl), "R%d", src_r + 1);
+                isel_emit(isel, "ORL", rl, rl);
+            } else {
+                load_value_to_wr(isel, s1, tmp);
+                isel_emit(isel, "CMP", tbuf, "#0");
+            }
             isel_emit(isel, "MOV", tbuf, "#0");
             isel_emit(isel, "JNE", l1, NULL);
             isel_emit(isel, "MOV", tbuf, "#1");
@@ -4365,6 +4410,8 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 char *l_skip = isel_new_label(isel, "?VL");
                 char *l_bit  = isel_new_label(isel, "?VL");
                 isel_emit(isel, "MOV", "A", rcnt);
+                /* MOV A,Rn 不置 N/Z 标志 (251): 先 ORL A,#0 让 JZ 判断 A==0 */
+                isel_emit(isel, "ORL", "A", "#0");
                 isel_emit(isel, "JZ", l_skip, NULL);
                 isel_emit_label(isel, l_loop);
                 if (!is_shr) {
@@ -4433,6 +4480,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             char *l_loop = isel_new_label(isel, "?VL");
             char *l_skip = isel_new_label(isel, "?VL");
             isel_emit(isel, "MOV", "A", rcnt);
+            isel_emit(isel, "ORL", "A", "#0");   /* 置 Z (MOV A,Rn 不改标志) */
             isel_emit(isel, "JZ", l_skip, NULL);
             isel_emit_label(isel, l_loop);
             isel_emit(isel, is_shr ? (is_signed_shr ? "SRA" : "SRL") : "SLL", wbuf, NULL);
@@ -5862,6 +5910,8 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                             }
                         }
                     }
+                    /* MOV A,Rn 不改 N/Z 标志 (251): 显式 ORL A,#0 让 JZ 判断 A==0 */
+                    isel_emit(isel, "ORL", "A", "#0");
                     isel_emit(isel, "CLR", ba, NULL);
                     {
                         char *lab = isel_new_label(isel, "sbz");
@@ -6356,6 +6406,16 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 ValueName idxv = src2_of(ins);
                 int kt = isel_temp_dr(isel, k);
                 if (kt >= 0 && idxv > 0 && load_value_to_dr(isel, idxv, kt) == 0) {
+                    /* 16 位有符号下标必须符号扩展到 32 位 (load_value_to_dr 对 16 位源
+                     * 只做零扩展): p[-1] 这类负下标否则会变成 p + 0xFFFF (133_far_ptr) */
+                    if (!value_is_32(ctx, idxv) && !value_decl_unsigned(ctx, idxv)) {
+                        char whi[16], rhi[8], rmask[8];
+                        wr_name(whi, sizeof(whi), kt);
+                        snprintf(rhi, sizeof(rhi), "R%d", kt + 2);   /* 低字高字节 */
+                        snprintf(rmask, sizeof(rmask), "R%d", kt);   /* 高字低字节 */
+                        isel_emit(isel, "MOVS", whi, rhi);
+                        isel_emit(isel, "MOVS", whi, rmask);
+                    }
                     int sz = size, shift = 0;
                     while (sz > 1 && (sz & 1) == 0) { shift++; sz >>= 1; }
                     if (sz == 1) {
@@ -6425,7 +6485,17 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                  && strcmp((char*)list_get(ins->labels, 0), "imm") == 0)) {
             ValueName idxv0 = src2_of(ins);
             char *base_sym = value_to_addr_lookup(ctx, base0);
-            if (base_sym && idxv0 > 0 && value_is_pinned(isel, idxv0)
+            /* 折叠后使用点仍读 index 的寄存器 → index 的 pinned 区间必须覆盖
+             * dest 的全部使用块, 否则使用点 pin 已失效 → 无寄存器/槽可加载 */
+            bool idx_cover = false;
+            if (base_sym && idxv0 > 0 && value_is_pinned(isel, idxv0)) {
+                char *pk = c251_key(idxv0);
+                Pinned *ipn = isel->pinned_wr ? (Pinned*)dict_get(isel->pinned_wr, pk) : NULL;
+                free(pk);
+                int maxub = value_max_use_block(isel, ins->dest);
+                idx_cover = ipn && maxub >= 0 && maxub <= ipn->end;
+            }
+            if (base_sym && idxv0 > 0 && value_is_pinned(isel, idxv0) && idx_cover
                 && !(ctx->sfr_addr && dict_get(ctx->sfr_addr, base_sym))) {
                 OffInfo *oi = malloc(sizeof(OffInfo));
                 oi->sym = strdup(base_sym);
@@ -6444,7 +6514,15 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 && strcmp((char*)list_get(ins->labels, 0), "imm") == 0;
             ValueName idxv0 = src2_of(ins);
             char *bsym = value_to_addr_lookup(ctx, base0);
-            if (!has_imm_idx && bsym && idxv0 >= 0) {
+            bool idx_cover2 = true;
+            if (idxv0 > 0 && value_is_pinned(isel, idxv0)) {
+                char *pk = c251_key(idxv0);
+                Pinned *ipn = isel->pinned_wr ? (Pinned*)dict_get(isel->pinned_wr, pk) : NULL;
+                free(pk);
+                int maxub = value_max_use_block(isel, ins->dest);
+                idx_cover2 = ipn && maxub >= 0 && maxub <= ipn->end;
+            }
+            if (!has_imm_idx && bsym && idxv0 >= 0 && idx_cover2) {
                 OffInfo *oi = malloc(sizeof(OffInfo));
                 oi->sym = strdup(bsym);
                 oi->off = -1;
@@ -8064,7 +8142,7 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
     if (pin_active_cap < 1) pin_active_cap = 1;
     const char *plim32 = cc_getenv("PIN_DR_MAX");
     int pin_max32 = plim32 ? atoi(plim32)
-                           : (dr8_pin_ok ? 4 : (dr_pin2_ok ? 2 : 1));
+                           : (dr8_pin_ok ? 2 : (dr_pin2_ok ? 2 : 1));
     if (!dr_pin_ok) pin_max32 = 0;
     /* PARAM 候选优先固定到其 ABI 入口寄存器 (省入口 MOV pin,reg) */
     int *pref_wr = malloc(sizeof(int) * (size_t)(maxv + 1));
@@ -8092,9 +8170,13 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
         }
     }
     int pin_count = 0, pin_count32 = 0;
-    int drpool[4] = { 12, 4, 8, 0 };
+    /* 32 位 pinned 池顺序: 先占 DR8 (不在临时池 {0,4,12} 内, 不挤占临时寄存器),
+     * 再占 DR12。临时池必须至少留 2 对: 32 位二元运算需要 dest + src2 两个 DR,
+     * 留不够时 isel_temp_dr 只能强制 unpin 活值 —— 已发射块仍按旧绑定读寄存器,
+     * 边拷贝又只写槽, 生成静默错码 (long 用例 -O0 错值根因)。 */
+    int drpool[4] = { 12, 8, 4, 0 };
     int dr_end[4] = { -1, -1, -1, -1 };
-    int ndrpool = dr8_pin_ok ? 4 : (dr_pin2_ok ? 2 : 1);
+    int ndrpool = dr8_pin_ok ? 2 : (dr_pin2_ok ? 2 : 1);
     if (plim32 && atoi(plim32) > 1 && !dr_pin2_ok) ndrpool = 1;
     for (int i = 0; i < nc; i++) {
         if (cands[i].is32) {

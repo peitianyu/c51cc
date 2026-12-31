@@ -980,6 +980,39 @@ void emit_ne(ISelContext* isel, Instr* ins, Instr* next) {
             }
 
             if (target_phi) {
+                /* 仅当 phi 结果只被分支条件消费时才可跳过物化: 若 phi 还被当作
+                 * 普通值使用 (select/算术/返回等), 边拷贝会去读一个从未物化的
+                 * ne 结果寄存器 → 静默错码 (90_multi_isr/c5 根因)。 */
+                bool phi_used_as_value = false;
+                {
+                    char *pk = int_to_key(target_phi->dest);
+                    (void)pk;
+                    free(pk);
+                    for (Iter fbit = list_iter(func->blocks); !iter_end(fbit) && !phi_used_as_value;) {
+                        Block *fb = iter_next(&fbit);
+                        if (!fb) continue;
+                        List *ls[2]; ls[0] = fb->instrs; ls[1] = fb->phis;
+                        for (int li = 0; li < 2 && !phi_used_as_value; li++) {
+                            if (!ls[li]) continue;
+                            for (Iter fit = list_iter(ls[li]); !iter_end(fit);) {
+                                Instr *u = iter_next(&fit);
+                                if (!u || u == target_phi || !u->args) continue;
+                                bool uses = false;
+                                for (int k = 0; k < u->args->len; k++)
+                                    if (*(ValueName*)list_get(u->args, k) == target_phi->dest) { uses = true; break; }
+                                if (!uses) continue;
+                                /* 分支/其上的 ne(phi,0) 属于条件消费, 允许 */
+                                if (u->op == IROP_BR) continue;
+                                if (u->op == IROP_NE || u->op == IROP_EQ) continue;
+                                phi_used_as_value = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (phi_used_as_value) target_phi = NULL;
+            }
+            if (target_phi) {
                 /* Inspect b_merge instrs to find br that uses phi dest */
                 int merge_n = b_merge->instrs ? b_merge->instrs->len : 0;
                 Instr** merge_instrs = NULL;

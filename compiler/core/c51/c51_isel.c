@@ -1033,6 +1033,13 @@ void isel_block(ISelContext* isel, Block* block) {
         isel->lookahead_next2 = next2;
         isel->lookahead_next3 = next3;
         isel->lookahead_next4 = next4;
+        /* compare→branch/select 融合会跳过本指令 dest 的物化: 若 dest 除 next 外
+         * 还有别的使用 (含跨块, 如 select 在另一块), 必须禁用融合走正常物化 */
+        if (next && instrs[i] && instrs[i]->dest >= 0
+            && (next->op == IROP_BR || next->op == IROP_SELECT)
+            && instr_uses_value(next, instrs[i]->dest)
+            && value_used_besides(isel, instrs[i]->dest, next))
+            next = NULL;
         isel_instr(isel, instrs[i], next);
         /* 释放本指令期间分配的临时寄存器 (含溢出重载/XDATA 操作数装载),
          * 防止块内临时寄存器泄漏导致后续只能用 A 回退并相互覆盖。 */

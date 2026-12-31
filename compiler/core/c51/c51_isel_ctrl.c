@@ -679,7 +679,14 @@ void emit_br(ISelContext* isel, Instr* ins) {
             if (csrc2_is_const && csrc1_size == 2 && ((cst >> 8) & 0xFF) == 0) {
                 const char* s1_lo = isel_get_lo_reg(isel, csrc1);
                 const char* s1_hi = isel_get_hi_reg(isel, csrc1);
-                if (s1_lo && s1_hi && strcmp(s1_lo, "A") != 0) {
+                /* 重新比较要求 csrc1 的寄存器仍然有效: 若 compare 结果的寄存器与
+                 * csrc1 重叠 (结果物化覆盖了操作数), 再比较会读到结果本身
+                 * (128_xdata_init: ne 结果落在操作数寄存器上) */
+                int res_r = isel_get_value_reg(isel, cond);
+                int s1_r = isel_get_value_reg(isel, csrc1);
+                bool overlap = (res_r >= 0 && s1_r >= 0
+                                && (res_r == s1_r || res_r == s1_r + 1 || res_r + 1 == s1_r));
+                if (s1_lo && s1_hi && strcmp(s1_lo, "A") != 0 && !overlap) {
                     char imm_lo[16];
                     snprintf(imm_lo, sizeof(imm_lo), "#%d", (int)(cst & 0xFF));
 

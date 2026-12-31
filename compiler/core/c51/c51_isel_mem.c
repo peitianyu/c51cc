@@ -669,6 +669,9 @@ static void format_ptr_spill_operand_xdata(ISelContext* isel, const char* psym, 
                                             char* out, size_t out_size, Instr* ins);
 
 /* long 指针直接读取: 尽量直接从指针寄存器/DPTR 读入目标寄存器或溢出槽 */
+static bool resolve_const_offset_ptr_mem(ISelContext* isel, ValueName ptr,
+                                         ValueName* out_base, int* out_space, int* out_off);
+
 static bool emit_long_ptr_load_direct(ISelContext* isel, Instr* ins, ValueName ptr,
                                       Ctype* ptr_type, int ptr_size, int space) {
     if (!isel || !ins || ptr_size < 1 || ptr_size > 2) return false;
@@ -777,12 +780,36 @@ static bool emit_long_ptr_load(ISelContext* isel, Instr* ins, ValueName ptr,
     int ptr_size = c51_abi_type_size(ptr_type);
     if (ptr_size <= 0 || ptr_size > 3) ptr_size = 2;
     int space = resolve_ptr_space(isel, ptr, ptr_type);
-    if (emit_long_ptr_load_direct(isel, ins, ptr, ptr_type, ptr_size, space))
+    /* OFFSET(ptr, const) 链: 4 字节路径按 ptr 逐字节读, 而 OFFSET 结果常被折叠
+     * (无寄存器/槽) → 读出来是 0 (132_struct_value)。先解析到基指针, 偏移后加。 */
+    int chain_off = 0;
+    {
+        ValueName cb = 0; int cs = 0, co = 0;
+        if (resolve_const_offset_ptr_mem(isel, ptr, &cb, &cs, &co) && cb > 0) {
+            ptr = cb;
+            chain_off = co;
+        }
+    }
+    if (chain_off == 0 && emit_long_ptr_load_direct(isel, ins, ptr, ptr_type, ptr_size, space))
         return true;
     c51_long_ensure_scratch(isel);
     for (int i = 0; i < ptr_size; i++) {
         c51_long_read_byte_a(isel, ptr, i, ptr_size, (i == 0) ? ins : NULL);
         long_scratch_st_a(isel, i);
+    }
+    if (chain_off != 0 && ptr_size == 2) {
+        /* 指针 += chain_off (带进位) */
+        char ref0[64], ref1[64], imm[16];
+        c51_long_scratch_ref(0, ref0, sizeof(ref0));
+        c51_long_scratch_ref(1, ref1, sizeof(ref1));
+        snprintf(imm, sizeof(imm), "#%d", chain_off & 0xFF);
+        isel_emit(isel, "MOV", "A", ref0, NULL);
+        isel_emit(isel, "ADD", "A", imm, NULL);
+        isel_emit(isel, "MOV", ref0, "A", NULL);
+        snprintf(imm, sizeof(imm), "#%d", (chain_off >> 8) & 0xFF);
+        isel_emit(isel, "MOV", "A", ref1, NULL);
+        isel_emit(isel, "ADDC", "A", imm, NULL);
+        isel_emit(isel, "MOV", ref1, "A", NULL);
     }
 
     bool need_indirect = false;
@@ -2778,6 +2805,17 @@ void emit_load(ISelContext* isel, Instr* ins) {
                             if (size < 1) size = 1;
                             if (size > 2) size = 2;
                             int reg = safe_alloc_reg_for_value(isel, ins->dest, size);
+    /* 若分到的寄存器仍被别的活值占用 (兜底抢寄存器), 改用临时寄存器:
+     * 直接写会覆盖活值 (101_fold_offset: 两次 g_i[2] 载入同寄存器) */
+    if (reg >= 0) {
+        for (int j = 0; j < size; j++) {
+            int rr = reg + j;
+            if (rr < 8 && isel->reg_val[rr] >= 0 && isel->reg_val[rr] != ins->dest) {
+                reg = -1;
+                break;
+            }
+        }
+    }
                             bool temp_r = false;
                             if (reg < 0 || reg + size - 1 > 7) {
                                 reg = alloc_temp_reg(isel, ins->dest, size);
@@ -2885,6 +2923,17 @@ void emit_load(ISelContext* isel, Instr* ins) {
                     /* DATA / IDATA / XDATA: load sym+off directly */
                     if (sym_sec == SEC_DATA || sym_sec == SEC_IDATA || sym_sec == SEC_XDATA) {
                         int reg = safe_alloc_reg_for_value(isel, ins->dest, size);
+                        /* 若分到的寄存器仍被别的活值占用 (兜底抢寄存器), 改用临时寄存器:
+                         * 直接写会覆盖活值 (101_fold_offset: 两次 g_i[2] 载入同寄存器) */
+                        if (reg >= 0) {
+                            for (int j = 0; j < size; j++) {
+                                int rr = reg + j;
+                                if (rr < 8 && isel->reg_val[rr] >= 0 && isel->reg_val[rr] != ins->dest) {
+                                    reg = -1;
+                                    break;
+                                }
+                            }
+                        }
                         bool temp_result = false;
                         if (reg < 0 || reg + size - 1 > 7) {
                             reg = alloc_temp_reg(isel, ins->dest, size);

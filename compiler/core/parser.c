@@ -1242,6 +1242,13 @@ static Ctype *result_type_int(jmp_buf *jmp, int op, Ctype *a, Ctype *b)
     }
     if (a->type == CTYPE_ARRAY || b->type == CTYPE_ARRAY) goto err;
 
+    /* C 语义: 移位的类型是【提升后的左操作数】类型 (unsigned long >> n 仍是
+     * unsigned long), 不能用算术提升表 (表里 long 只有有符号一种)。 */
+    if (op == PUNCT_LSHIFT || op == PUNCT_RSHIFT) {
+        Ctype *lt = a;
+        if (lt->type == CTYPE_BOOL || lt->type == CTYPE_CHAR) return ctype_int;
+        return lt;
+    }
     int ai = (a->type==CTYPE_ENUM) ? CTYPE_INT : a->type;
     int bi = (b->type==CTYPE_ENUM) ? CTYPE_INT : b->type;
     if ((unsigned)ai >= CTYPE_DOUBLE+1 || (unsigned)bi >= CTYPE_DOUBLE+1) goto err;

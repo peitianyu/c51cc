@@ -1809,8 +1809,26 @@ static int peephole_eliminate_temp_reg(List* instrs, int start) {
             
             /* Found MOV A, Rx: apply optimization */
             if (operands_equal(dst_next, "A") && operands_equal(src_next, dst1)) {
+                /* 还要确认 src1 (若为寄存器) 在 MOV Rx,src1 与使用点之间没被改写,
+                 * 否则把 MOV A,Rx 改成 MOV A,src1 会读到被覆盖后的值
+                 * (132_struct_value: R5 被 MOV R5,(sym+3) 覆盖后仍被当源) */
+                bool src1_clobbered = false;
+                if (is_register_operand(src1)) {
+                    for (int k = start + 1; k < start + offset; k++) {
+                        AsmInstr* mid = (AsmInstr*)list_get(instrs, k);
+                        if (!mid || !mid->op) continue;
+                        const char* m0 = get_operand(mid, 0);
+                        if (!m0) continue;
+                        if (!is_mov(mid)) {
+                            /* 非 MOV: 只要首操作数是 src1 就保守认为被改写 */
+                            if (operands_equal(m0, src1)) { src1_clobbered = true; break; }
+                            continue;
+                        }
+                        if (operands_equal(m0, src1)) { src1_clobbered = true; break; }
+                    }
+                }
                 /* Check Rx is not used after this point */
-                if (!reg_read_before_write_or_end(instrs, start + offset + 1, dst1)) {
+                if (!src1_clobbered && !reg_read_before_write_or_end(instrs, start + offset + 1, dst1)) {
                     free(ins_next->args->head->next->elem);
                     ins_next->args->head->next->elem = strdup(src1);
                     remove_instr(instrs, start);
@@ -4052,7 +4070,15 @@ static void optimize_section(Section* sec) {
 #define RUN_PEEP(_fn) do { const char *_skip = cc_getenv("SKIP_PEEP"); \
              if (!(_skip && *_skip && strstr(#_fn, _skip))) { \
                  removed = _fn(sec->asminstrs, i); \
-                 if (removed) { changed = 1; continue; } \
+                 if (removed) { \
+                     if (cc_getenv("C51_DBG_PEEP")) { \
+                         AsmInstr *_ai = (AsmInstr*)list_get(sec->asminstrs, i); \
+                         fprintf(stderr, "[peep] %s i=%d it=%d ins=%s", #_fn, i, iterations, \
+                                 (_ai && _ai->op) ? _ai->op : "?"); \
+                         if (_ai && _ai->args) { for (Iter _it = list_iter(_ai->args); !iter_end(_it);) \
+                             fprintf(stderr, " %s", (const char*)iter_next(&_it)); } \
+                         fputc(10, stderr); } \
+                     changed = 1; continue; } \
              } } while (0)
 
             RUN_PEEP(peephole_remove_empty_local_label);
