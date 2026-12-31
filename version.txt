@@ -1118,9 +1118,13 @@ version: 0.5.0
     覆盖问题随之消失) → c51 -O0 131→132/135
   - fix(c51): peephole_eliminate_temp_reg 增加"dst 寄存器在删点与使用点之间未被读"
     的检查 (MOV Rx,src 中间被溢出槽写入读取时不可删除) → 101_fold_offset 修复
+  - fix(c51 encode): 短条件跳转越界扩展补上 JB/JNB/JBC —— 它们是 3 字节
+    (op + bit + rel8), 此前只处理 2 字节的 JZ/JNZ/JC/JNC/SJMP, 大函数里 JB/JNB
+    超 rel8 范围直接报错留空代码 (86_sbit_expr -O0 死循环根因); 现在按
+    "逆条件短跳 + LJMP + 局部标签" 展开 (rel 从指令末尾算) → c51 -O0 133→134/135
   - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106; c51 suite 135/135
-    (-O1/-O2)、execute 105/105; -O0 c51 133/135 (余 82_printf_chain /
-    86_sbit_expr: 均为 c51 isel 寄存器耗尽时 alloc_temp_reg
+    (-O1/-O2)、execute 105/105; -O0 c51 134/135 (仅余 82_printf_chain:
+    linscan 区间重叠时 alloc_temp_reg
     返回 ACC_REG / alloc_reg_for_value 兜底直接抢 R0 覆盖活值; 试过在分配器里加
     "先溢出占用者"兜底, 会打挂 -O1 的 130/133/63/0057-duff, 说明部分调用点对
     寄存器状态有更强约束, 需要专门的溢出入口才能安全启用);

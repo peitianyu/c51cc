@@ -1587,6 +1587,8 @@ static void expand_short_branch_if_out_of_range(Section *sec, int start_offset)
         {"JNZ", "JZ"},
         {"JC",  "JNC"},
         {"JNC", "JC"},
+        {"JB",  "JNB"},
+        {"JNB", "JB"},
         {NULL,  NULL}
     };
 
@@ -1651,12 +1653,17 @@ static void expand_short_branch_if_out_of_range(Section *sec, int start_offset)
                 }
             }
 
-            if (is_short && sz == 2 && ins->args && ins->args->len > 0) {
-                const char *target_lbl = (const char *)list_get(ins->args, 0);
+            /* JB/JNB/JBC bit,target: label 在 args[1] (位操作数在 args[0]) */
+            int lbl_arg = 0;
+            if (ins->op && (!strcmp(ins->op, "JB") || !strcmp(ins->op, "JNB") || !strcmp(ins->op, "JBC")))
+                lbl_arg = 1;
+            if (is_short && sz > 0 && ins->args && ins->args->len > lbl_arg) {
+                const char *target_lbl = (const char *)list_get(ins->args, lbl_arg);
                 if (target_lbl) {
                     int *ptarget = (int *)dict_get(label_pcs, target_lbl);
                     if (ptarget) {
-                        int next_pc = pc + 2;
+                        /* JB/JNB/JBC 是 3 字节 (op + bit + rel8), 位移从指令末尾算 */
+                        int next_pc = pc + sz;
                         int rel = *ptarget - next_pc;
                         if (rel < -128 || rel > 127) {
                             expand_ins = ins;
@@ -1676,7 +1683,11 @@ static void expand_short_branch_if_out_of_range(Section *sec, int start_offset)
         if (!expand_ins) break; /* 没有需要扩展的，完成 */
 
         /* 对 expand_ins 进行扩展 */
-        const char *target_lbl = (const char *)list_get(expand_ins->args, 0);
+        int exp_lbl_arg = 0;
+        if (expand_ins->op && (!strcmp(expand_ins->op, "JB") || !strcmp(expand_ins->op, "JNB")
+                               || !strcmp(expand_ins->op, "JBC")))
+            exp_lbl_arg = 1;
+        const char *target_lbl = (const char *)list_get(expand_ins->args, exp_lbl_arg);
         char *saved_target = strdup(target_lbl);
 
         if (expand_is_sjmp) {
@@ -1692,12 +1703,17 @@ static void expand_short_branch_if_out_of_range(Section *sec, int start_offset)
             char skip_lbl[64];
             snprintf(skip_lbl, sizeof(skip_lbl), "__bskip_%d", skip_counter++);
 
-            /* 更新当前指令为逆条件跳转到 skip_lbl */
+            /* 更新当前指令为逆条件跳转到 skip_lbl (位条件: 保留 args[0] 的位操作数) */
             free(expand_ins->op);
             expand_ins->op = strdup(expand_inv);
-            /* 更新 args[0] 为 skip_lbl */
-            free((char *)expand_ins->args->head->elem);
-            expand_ins->args->head->elem = strdup(skip_lbl);
+            {
+                ListNode *ln = expand_ins->args->head;
+                for (int q = 0; q < exp_lbl_arg && ln; q++) ln = ln->next;
+                if (ln) {
+                    free(ln->elem);
+                    ln->elem = strdup(skip_lbl);
+                }
+            }
 
             /* 在 expand_ins 后面插入：
              *   LJMP saved_target
