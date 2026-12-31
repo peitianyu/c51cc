@@ -2137,6 +2137,9 @@ static int peephole_copy_propagate(List* instrs, int start) {
                 }
                 break; /* Ra is used later */
             }
+            /* 任何读 Ra 的 MOV (如 MOV direct, Ra) 都必须终止扫描: 越过它删掉
+             * MOV Ra,src1 会让这条读拿到旧值 (0005-ifstmt: p = &x 的地址没进 R1) */
+            if (operands_equal(src_next, dst1)) break;
 
             /* Stop if dst_next == Ra (Ra overwritten) */
             if (operands_equal(dst_next, dst1)) break;

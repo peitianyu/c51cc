@@ -6633,7 +6633,9 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 /* 若 index 已在寄存器且本指令后即死 → 直接就地 SLL 复用 (免 spill+reload) */
                 {
                     int ir = isel_value_reg(ctx, idxv);
-                    if (ir >= 0 && ir != wr && !value_is_pinned(isel, idxv)
+                    /* 非 2 的幂元素大小要重新装载 idx 做移位累加, 不能就地复用 */
+                    bool size_pow2 = (size > 0) && ((size & (size - 1)) == 0);
+                    if (ir >= 0 && ir != wr && size_pow2 && !value_is_pinned(isel, idxv)
                         && !is_global_live(isel->global_live, idxv)
                         && !value_used_by_outgoing_phi(isel, idxv)
                         && !value_used_later_in_block(isel, idxv, isel->block_instr_pos + 1)) {
@@ -6650,7 +6652,26 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                     if (sz == 1) {
                         for (int i = 0; i < shift; i++) isel_emit(isel, "SLL", ibuf, NULL);
                     } else {
-                        c251_error("c251 isel: OFFSET 非2幂元素大小 %d (M2.5 简化)\n", size);
+                        /* 非 2 的幂元素大小 (如 struct 6 字节): idx*size = Σ(idx<<k),
+                         * k 取 size 的置位 (size=6 → (idx<<2)+(idx<<1))。 */
+                        int t = isel_temp_wr(isel, wr, idxr);
+                        if (t < 0) {
+                            c251_error("c251 isel: OFFSET 非2幂元素大小 %d 寄存器不足\n", size);
+                        } else {
+                            char tbuf[16]; wr_name(tbuf, sizeof(tbuf), t);
+                            bool first = true;
+                            for (int k = 0; k < 16; k++) {
+                                if (!((size >> k) & 1)) continue;
+                                if (first) {
+                                    for (int si = 0; si < k; si++) isel_emit(isel, "SLL", ibuf, NULL);
+                                    first = false;
+                                } else {
+                                    if (load_value_to_wr(isel, idxv, t) != 0) break;
+                                    for (int si = 0; si < k; si++) isel_emit(isel, "SLL", tbuf, NULL);
+                                    isel_emit(isel, "ADD", ibuf, tbuf);
+                                }
+                            }
+                        }
                     }
                     isel_emit(isel, "ADD", wbuf, ibuf);
                     if (idx_inplace) {

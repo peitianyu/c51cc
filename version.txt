@@ -1127,9 +1127,14 @@ version: 0.5.0
         (v65=v58+1 与 v66=offset(...,v58) 同块时不能共用寄存器)
       * resolve_dyn_offset_sym 对"索引落在溢出槽"的情况也校验索引区间覆盖每个
         LOAD/STORE 使用点 (溢出槽会按区间被后续值复用 → 读到别人的值)
-  - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106; c51 suite 135/135
-    (-O0/-O1/-O2)、execute 105/105; run.py sim 5/5; quickstart 双后端 0x5C;
-    -O0 两后端均 0 失败
+  - fix: execute 套件 -O0 的两个遗留失败
+      * c251 isel: OFFSET 非 2 的幂元素大小 (struct 6 字节) 实现 idx*size 的
+        移位累加分解 (9: (idx<<3)+idx), 不再报错 (0093-arrayinit -O0)
+      * c51 peephole_copy_propagate: 扫描中遇到读 Ra 的 MOV (MOV direct, Ra)
+        即停止, 此前越过它删掉 MOV Ra,src1 使读拿到旧值 (0005-ifstmt -O0)
+  - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106 (-O0/-O1/-O2);
+    c51 suite 135/135 (-O0/-O1/-O2)、execute 105/105 (-O0/-O1/-O2);
+    run.py sim 5/5; quickstart 双后端 0x5C; 两后端 -O0/-O1/-O2 全绿 0 失败
     返回 ACC_REG / alloc_reg_for_value 兜底直接抢 R0 覆盖活值; 试过在分配器里加
     "先溢出占用者"兜底, 会打挂 -O1 的 130/133/63/0057-duff, 说明部分调用点对
     寄存器状态有更强约束, 需要专门的溢出入口才能安全启用);
