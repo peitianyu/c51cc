@@ -841,3 +841,11 @@ version: 0.3.18 (c51 phi 合并/二次分配多轮迭代, 2026-12-30)
     （代码 17654 / 21012 = 84.0%）
   - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
     sim test-all 全绿
+
+version: 0.3.19 (c51 CJNE Rn,#imm 直接比较, 2026-12-30)
+  - emit_ne 的分支融合/select 折叠在常量比较时优先使用 CJNE Rn,#imm,label，
+    省去 MOV A,Rn；覆盖 8/16 位比较路径
+  - c51 suite 汇编指令总数 21544 → 21440；116_sfr_rmw_ops 97→90、
+    84_volatile_sfr_cmp 83→75、95_sfr_math 56→55、99_sbit_write_read_modify 65→64
+  - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
+    sim test-all 全绿
