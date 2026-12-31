@@ -360,8 +360,8 @@ void linscan_compute_intervals(LinearScanContext* lsc, Func* func, C51GenContext
                     block_start_idx_arr[blk2->id] = running;
                 /* count instructions */
                 for (int p = 0; p < 2; p++) {
-                    List* lst2 = (p == 0) ? blk2->phis : blk2->instrs;
-                    if (lst2) running += lst2->len;
+                    List* list2 = (p == 0) ? blk2->phis : blk2->instrs;
+                    if (list2) running += list2->len;
                 }
             }
         }

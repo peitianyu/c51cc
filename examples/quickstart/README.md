@@ -10,12 +10,40 @@ examples/quickstart/
   util.h        跨文件声明（extern 全局变量 + 函数原型）
   c251.list     c251cc 的 @list 构建参数（main.c + util.c）
   c51.list      c51cc  的 @list 构建参数（main.c + util.c）
+  run.sh        一键编译并运行 (Linux/macOS)
+  run.bat       一键编译并运行 (Windows)
   README.md     本文档
 ```
+
+发布包 (Release) 目录: `bin/` (可执行文件) + `examples/quickstart/` (本示例) +
+`README.md` + `version.txt`，解压后直接运行 `examples/quickstart/run.sh` 或 `run.bat`
+即可看到 c251/c51 两种后端的编译与仿真结果。
 
 ## 期望结果
 
 `main` 返回 `92` (`0x5C`)，同时 `P0 = 0x5C`、`P1.0 (LED) = 1`。
+
+## 一键运行
+
+使用发布包（`bin/` 内已有 `c251cc`、`c51cc`、`c51sim`）或已构建好的仓库时：
+
+```bash
+cd examples/quickstart
+./run.sh            # Linux/macOS
+run.bat             # Windows
+```
+
+脚本会自动定位 `../../bin`（发布包）或 `../../build`（仓库构建）下的可执行文件，
+编译 `main.c + util.c` 并用 `c51sim` 运行，输出：
+
+```
+== c251 ==
+RETVAL: 0x005C
+== c51 ==
+R6:R7=005c
+```
+
+下面的步骤是等价的显式命令。
 
 ## 1. 构建编译器
 

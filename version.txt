@@ -1045,3 +1045,8 @@ version: 0.4.4 (工程布局整理: compiler/ + sim/ 独立工程, @list 进工�
   - examples/quickstart 扩展为多文件示例: main.c + util.c + util.h
     (跨文件函数 sum_to + 跨文件全局 g_base), c251.list/c51.list 同时编译
     两个源文件; 说明文档补充多文件编译/链接用法
+  - fix: Windows 可移植性 (MinGW gcc 16 构建 win64 发布包) ——
+    c51_isel_regalloc.c 变量 lst2 与 MinGW dlgs.h 宏冲突改名为 list2;
+    ssa_pass.c ptr_off_chain 误把 long* 传给 get_const_value(int64_t*) 修正
+    (Win64 long=4 字节会写越界); examples/quickstart 增加 run.sh / run.bat
+    一键编译+仿真脚本; 发布包分 linux-x86_64 (tar.gz) 与 win64 (zip)

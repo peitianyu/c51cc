@@ -5066,7 +5066,13 @@ static bool ptr_off_chain(Func *f, ValueName v, ValueName *root, long *byteoff) 
         if (!d || d->op != IROP_OFFSET) break;
         long idx = 0;
         bool have = offset_imm_of(d, &idx);
-        if (!have && get_const_value(f, get_arg(d, 1), &idx)) have = true;
+        if (!have) {
+            int64_t idx64 = 0;
+            if (get_const_value(f, get_arg(d, 1), &idx64)) {
+                idx = (long)idx64;
+                have = true;
+            }
+        }
         if (!have) return false;
         long esz = d->imm.ival > 0 ? d->imm.ival : 1;
         total += idx * esz;
