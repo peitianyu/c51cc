@@ -2017,6 +2017,22 @@ static int peephole_eliminate_temp_reg(List* instrs, int start) {
             
             /* Found MOV A, Rx: apply optimization */
             if (operands_equal(dst_next, "A") && operands_equal(src_next, dst1)) {
+                /* 还要确认 dst1 (Rx) 在 MOV Rx,src1 与使用点之间没有被读过:
+                 * 若中间有读 (如溢出槽写入 MOV spill,Rx), 删掉这条 MOV 会让它读到旧值
+                 * (101_fold_offset: 两次同地址 load 与 spill 交错)。 */
+                bool dst1_read_between = false;
+                for (int k = start + 1; k < start + offset; k++) {
+                    AsmInstr* mid = (AsmInstr*)list_get(instrs, k);
+                    if (!mid || !mid->op || !mid->args) continue;
+                    int nargs = (int)list_len(mid->args);
+                    int first = is_mov(mid) ? 1 : 0;
+                    for (int a = first; a < nargs; a++) {
+                        const char* arg = (const char*)list_get(mid->args, a);
+                        if (arg && operand_reads_reg(arg, dst1)) { dst1_read_between = true; break; }
+                    }
+                    if (dst1_read_between) break;
+                }
+                if (dst1_read_between) break;
                 /* 还要确认 src1 (若为寄存器) 在 MOV Rx,src1 与使用点之间没被改写,
                  * 否则把 MOV A,Rx 改成 MOV A,src1 会读到被覆盖后的值
                  * (132_struct_value: R5 被 MOV R5,(sym+3) 覆盖后仍被当源) */
