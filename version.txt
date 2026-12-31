@@ -857,3 +857,17 @@ version: 0.3.20 (c51 符号扩展无分支化, 2026-12-30)
   - Keil 对比总指令 65909 / 65926 = 100.0%（代码 17545 / 21012 = 83.5%）
   - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
     sim test-all 全绿
+
+version: 0.3.21 (c51 优化汇总: 总体指令数低于 Keil, 2026-12-30)
+  - 汇总 0.3.12-0.20 优化：SSA phi 类型/无符号比较、循环归纳变量
+    比较 canonicalize（含旋转循环）、helper 精确 clobber 位图、UIDIV/SIDIV 保留
+    R2/R3、phi coalescing 安全修复与多轮合并/二次分配、long 转换/乘除/截断/
+    指针读取直通、2 的幂下标缩放、动态 DATA/IDATA 下标低字节寻址、SFR 读改写
+    融合、CJNE Rn,#imm 直接比较、条件跳转线程化、溢出位运算直写、符号扩展
+    无分支化、DPTR 重复加载删除
+  - 新增：phi coalescing/second-pass 三轮迭代；修正 inline 立即数零比较判定
+    (rhs_is_imm && rhs_imm_val == 0)，使 count_down 等 while(n>0) 使用紧凑零比较分支
+  - c51 suite 汇编指令总数 25649 → 21420；Keil 对比总指令 65891 / 65926 = 99.9%，
+    代码 17535 / 21012 = 83.5%
+  - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
+    sim test-all 全绿（251/8051/IR/RISC-V/外设）

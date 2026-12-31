@@ -1157,7 +1157,7 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
      *   conflict with dest's register after src_i's definition ends).
      *   If safe, rebind src_i to the same register as dest.
      * ============================================================ */
-    for (int round = 0; round < 2; round++) {
+    for (int round = 0; round < 3; round++) {
         coalesce_phi_registers(lsc, genctx);
         second_pass_allocate_spills(lsc, genctx);
     }

@@ -2172,7 +2172,8 @@ void emit_cmp_lt_gt(ISelContext* isel, Instr* ins, Instr* next, bool is_gt) {
             int64_t lhs_const = 0;
             int64_t rhs_const = 0;
             bool lhs_is_zero = try_get_value_const(isel, lhs, &lhs_const) && lhs_const == 0;
-            bool rhs_is_zero = try_get_value_const(isel, rhs, &rhs_const) && rhs_const == 0;
+            bool rhs_is_zero = (rhs_is_imm && rhs_imm_val == 0) ||
+                                (try_get_value_const(isel, rhs, &rhs_const) && rhs_const == 0);
             if (lhs_is_zero || rhs_is_zero) {
                 int id_t = parse_block_id((const char*)list_get(next->labels, 0));
                 int id_f = parse_block_id((const char*)list_get(next->labels, 1));
