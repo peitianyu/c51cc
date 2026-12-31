@@ -2291,8 +2291,12 @@ static bool resolve_dyn_offset_sym(ISelContext* isel, ValueName ptr,
     if (idx_reg == ACC_REG) return false;
     int64_t idx_const = 0;
     if (try_get_value_const(isel, idx, &idx_const)) return false;
-    if (idx_reg != SPILL_REG) {
-        if (idx_reg < 0) return false;
+    if (idx_reg != SPILL_REG && idx_reg < 0) return false;
+    {
+        /* 索引（寄存器或溢出槽）必须活到每个 LOAD/STORE 使用点:
+         * 溢出槽会按 linscan 区间被后续值复用, 若索引区间在 OFFSET 处就结束,
+         * 使用点读到的就是别人的值 (82_printf_chain t_vararg: __spill_6 被
+         * 比较常量复用)。 */
         C51GenContext* gctx = isel->ctx;
         if (!gctx->linscan_iv_val || gctx->linscan_iv_count <= 0) return false;
         int idx_iv = -1;

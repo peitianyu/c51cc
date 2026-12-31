@@ -1122,9 +1122,14 @@ version: 0.5.0
     (op + bit + rel8), 此前只处理 2 字节的 JZ/JNZ/JC/JNC/SJMP, 大函数里 JB/JNB
     超 rel8 范围直接报错留空代码 (86_sbit_expr -O0 死循环根因); 现在按
     "逆条件短跳 + LJMP + 局部标签" 展开 (rel 从指令末尾算) → c51 -O0 133→134/135
+  - fix(c51): 两处 linscan 相关的错码修复 (82_printf_chain -O0 根因)
+      * phi 回边合并要求 dst_val 在回边块里于 src_def 之后不再被使用
+        (v65=v58+1 与 v66=offset(...,v58) 同块时不能共用寄存器)
+      * resolve_dyn_offset_sym 对"索引落在溢出槽"的情况也校验索引区间覆盖每个
+        LOAD/STORE 使用点 (溢出槽会按区间被后续值复用 → 读到别人的值)
   - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106; c51 suite 135/135
-    (-O1/-O2)、execute 105/105; -O0 c51 134/135 (仅余 82_printf_chain:
-    linscan 区间重叠时 alloc_temp_reg
+    (-O0/-O1/-O2)、execute 105/105; run.py sim 5/5; quickstart 双后端 0x5C;
+    -O0 两后端均 0 失败
     返回 ACC_REG / alloc_reg_for_value 兜底直接抢 R0 覆盖活值; 试过在分配器里加
     "先溢出占用者"兜底, 会打挂 -O1 的 130/133/63/0057-duff, 说明部分调用点对
     寄存器状态有更强约束, 需要专门的溢出入口才能安全启用);

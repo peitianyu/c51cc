@@ -918,6 +918,34 @@ static void coalesce_phi_registers(LinearScanContext* lsc, C51GenContext* genctx
                                     src_is_backedge_update = true;
                                 }
                             }
+                            /* 回边合并还要求: phi 目的值 dst_val 在回边块里
+                             * 于 src_def 之后不再被使用 —— 否则 src 覆盖同一寄存器
+                             * 后 dst 的后续使用会读到新值 (82_printf_chain:
+                             * v65 = v58+1 与 v66 = offset(...,v58) 同块, 合并后
+                             * INC R3 把 v58 改掉)。 */
+                            if (src_is_backedge_update && src_def) {
+                                for (Iter bit3 = list_iter(coalesce_func->blocks); !iter_end(bit3);) {
+                                    Block* b3 = iter_next(&bit3);
+                                    if (!b3 || !b3->instrs) continue;
+                                    bool seen_def = false;
+                                    for (Iter i3 = list_iter(b3->instrs); !iter_end(i3);) {
+                                        Instr* t = iter_next(&i3);
+                                        if (!t) continue;
+                                        if (t == src_def) { seen_def = true; continue; }
+                                        if (!seen_def) continue;
+                                        if (t->args) {
+                                            for (int ak = 0; ak < t->args->len; ak++) {
+                                                if (*(ValueName*)list_get(t->args, ak) == dst_val) {
+                                                    src_is_backedge_update = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (!src_is_backedge_update) break;
+                                    }
+                                    if (!src_is_backedge_update) break;
+                                }
+                            }
                             if (!src_is_backedge_update) {
                                 conflict = true;
                             }
