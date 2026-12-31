@@ -572,6 +572,35 @@ ObjFile *c51_gen(SSAUnit *unit) {
                 "    CLR A\n"
                 "    JMP @A+DPTR\n";
             c51_emit_asm_text(ssec, swasm);
+            /* 共享的"软件返回栈弹回"例程: 各 return 点 LJMP 到这里,
+             * 免去每个返回点内联 16 条指令 (见 emit_sw_return) */
+            const char *swret =
+                "_swret:\n"
+                "    MOV A, __c51_swsp\n"
+                "    DEC A\n"
+                "    MOV __c51_swsp, A\n"
+                "    MOV B, A\n"
+                "    ADD A, B\n"
+                "    MOV DPL, A\n"
+                "    MOV A, #0FCH\n"
+                "    ADDC A, #0\n"
+                "    MOV DPH, A\n"
+                "    MOVX A, @DPTR\n"
+                "    MOV B, A\n"
+                "    INC DPTR\n"
+                "    MOVX A, @DPTR\n"
+                "    MOV DPH, A\n"
+                "    MOV A, B\n"
+                "    MOV DPL, A\n"
+                "    CLR A\n"
+                "    JMP @A+DPTR\n";
+            /* _swret 单独一段: 符号偏移为 0 (与 _swcall 同段会指到 swcall 入口) */
+            int rsec_idx = obj_add_section(ctx->obj, "?PR?SWRET?", SEC_CODE, 0, 1);
+            Section *rsec = obj_get_section(ctx->obj, rsec_idx);
+            if (rsec) {
+                obj_add_symbol(ctx->obj, "swret", SYM_FUNC, rsec_idx, 0, 0, SYM_FLAG_GLOBAL);
+                c51_emit_asm_text(rsec, swret);
+            }
         }
     }
 

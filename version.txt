@@ -1107,6 +1107,9 @@ version: 0.5.0
     MOV DPH,A, 16 字节): 同基本块内相同 (X,K) 且地址差 0..4 时改为 INC DPTR
     (0..4 字节)。递归 swcall 的软件栈帧访问反复算同一帧基址
     (c51 suite 19439 → 19228, Keil 占比 89.7% → 88.7%)
+  - perf(c51): 递归返回路径改为共享例程 _swret —— 每个 return 点的 16 条
+    "软件返回栈弹回"指令 (28B) 换成一条 LJMP _swret (3B), 例程在 needs_swcall 时
+    生成 (?PR?SWRET? 段)。c51 suite 19228 → 19078, Keil 占比 88.7% → 88.0%
   - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106; c51 suite 135/135
     (-O1/-O2)、execute 105/105; -O0 c51 131/135 (余 101_fold_offset /
     118_struct_union_bitfield / 82_printf_chain / 86_sbit_expr 为既有 isel

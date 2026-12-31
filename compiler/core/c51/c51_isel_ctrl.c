@@ -2297,27 +2297,13 @@ void emit_call_instr(ISelContext* isel, Instr* ins, Instr* next) {
     }
 }
 
+/* 递归函数的返回: 从软件返回栈弹回调用点。
+ * 这段 16 条指令在每个 return 点都内联展开 (fibonacci 有 4-5 处), 改为
+ * 共享例程 _swret (由 c51_gen 在 needs_swcall 时生成), 每个返回点一条
+ * LJMP _swret (3B) —— 行为完全等价 (只用 __c51_swsp/A/B/DPTR)。 */
 static void emit_sw_return(ISelContext* isel, Instr* ins) {
-    char* ssa = instr_to_ssa_str(ins);
-    isel_emit(isel, "MOV", "A", "__c51_swsp", ssa);
-    if (ssa) free(ssa);
-    isel_emit(isel, "DEC", "A", NULL, NULL);
-    isel_emit(isel, "MOV", "__c51_swsp", "A", NULL);
-    isel_emit(isel, "MOV", "B", "A", NULL);
-    isel_emit(isel, "ADD", "A", "B", NULL);
-    isel_emit(isel, "MOV", "DPL", "A", NULL);
-    isel_emit(isel, "MOV", "A", "#0FCH", NULL);
-    isel_emit(isel, "ADDC", "A", "#0", NULL);
-    isel_emit(isel, "MOV", "DPH", "A", NULL);
-    isel_emit(isel, "MOVX", "A", "@DPTR", NULL);
-    isel_emit(isel, "MOV", "B", "A", NULL);
-    isel_emit(isel, "INC", "DPTR", NULL, NULL);
-    isel_emit(isel, "MOVX", "A", "@DPTR", NULL);
-    isel_emit(isel, "MOV", "DPH", "A", NULL);
-    isel_emit(isel, "MOV", "A", "B", NULL);
-    isel_emit(isel, "MOV", "DPL", "A", NULL);
-    isel_emit(isel, "CLR", "A", NULL, NULL);
-    isel_emit(isel, "JMP", "@A+DPTR", NULL, NULL);
+    if (isel && isel->ctx) isel->ctx->needs_swcall = 1;
+    isel_emit(isel, "LJMP", "_swret", NULL, instr_to_ssa_str(ins));
 }
 
 static void c51_mark_last_ret_width(ISelContext* isel, int width) {
