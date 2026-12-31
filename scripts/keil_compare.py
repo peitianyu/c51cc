@@ -9,7 +9,7 @@
      Keil C51 : C51.EXE -> A51 STARTUP -> BL51 + C51S.LIB -> OH51 -> hex
      代码尺寸 = 链接输出 "code=N" (含启动代码)
   2. c51cc / c251cc: -O1 -hex (HEX 数据记录总字节)
-  3. sim/c51sim 分别执行两份 HEX, 比较返回值 (R6:R7 大端) 与执行指令数 (icount)
+  3. c51sim (build/c51sim) 分别执行两份 HEX, 比较返回值 (R6:R7 大端) 与执行指令数 (icount)
   --size 模式只比较代码尺寸 (c251cc/c51cc -O1/-O2 vs Keil code), 不跑仿真
 
 用法:
@@ -25,7 +25,7 @@
 
 Keil 自动探测 Windows C:\\Keil_v5 与 WSL /mnt/c/Keil_v5 (C251 / C51 子目录),
 可用 KEIL_C251 / KEIL_L251 / KEIL_OH251 / KEIL_C51 / KEIL_A51 / KEIL_BL51 /
-KEIL_OH51 覆盖; 不可用时跳过。c251 结果缓存在 .tmp/c251_keil_cache.json。
+KEIL_OH51 覆盖; 不可用时跳过。c251 结果缓存在 build/tmp/c251_keil_cache.json。
 """
 import glob
 import hashlib
@@ -42,11 +42,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SUITE = os.path.join(ROOT, 'test', 'suite')
 EXEC = os.path.join(ROOT, 'test', 'execute')
 LIBC = os.environ.get('CC_LIBC', os.path.join(ROOT, 'src', 'libc', 'libc.c'))
-SIM = os.environ.get(
-    'MCS251',
-    os.path.join(ROOT, 'sim', 'c51sim.exe' if os.name == 'nt' else 'c51sim'))
-# Keil (Windows exe) 无法访问 WSL /tmp 下的 \\wsl$ 路径 → 统一用仓库 .tmp 作工作目录
-WORKROOT = os.path.join(ROOT, '.tmp')
+def _find_sim():
+    v = os.environ.get('MCS251')
+    if v:
+        return v
+    exe = 'c51sim.exe' if os.name == 'nt' else 'c51sim'
+    return os.path.join(ROOT, 'build', exe)
+
+
+SIM = _find_sim()
+# Keil (Windows exe) 无法访问 WSL /tmp 下的 \\wsl$ 路径 → 统一用仓库 build/tmp 作工作目录
+WORKROOT = os.path.join(ROOT, 'build', 'tmp')
 CACHE_PATH = os.path.join(WORKROOT, 'c251_keil_cache.json')
 
 
@@ -55,11 +61,7 @@ def _find_tool(env_name, name):
     if v:
         return v
     exe = name + ('.exe' if os.name == 'nt' else '')
-    for cand in (os.path.join(ROOT, '.tmp', 'build', exe),
-                 os.path.join(ROOT, 'scripts', exe)):
-        if os.path.exists(cand):
-            return cand
-    return os.path.join(ROOT, '.tmp', 'build', exe)
+    return os.path.join(ROOT, 'build', exe)
 
 
 def _find_keil_bin(subdir, name, env_name=None):
@@ -138,7 +140,7 @@ def _run_cc(src, workdir, cc, opt='-O1'):
     return _parse_hex_bytes(hexf), hexf
 
 
-# ── 仿真 (sim/c51sim) ──────────────────────────────────────
+# ── 仿真 (c51sim) ──────────────────────────────────────────
 def _run_sim(arch, hexf, limit, extra):
     """跑 c51sim → (ret, icount, timeout)。ret 为 R6:R7 有符号; 失败返回 (None, 0, True)。"""
     with tempfile.TemporaryDirectory(prefix='ccsim_') as d:

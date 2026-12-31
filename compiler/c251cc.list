@@ -1,0 +1,15 @@
+-DCC_ARCH_C251
+-Icore
+main.c
+core/builtin_libc.c
+core/lexer.c
+core/obj.c
+core/parser.c
+core/pp.c
+core/ssa.c
+core/ssa_pass.c
+core/verbose.c
+core/c251/c251_encode.c
+core/c251/c251_gen.c
+core/c251/c251_isel.c
+core/c251/c251_output.c

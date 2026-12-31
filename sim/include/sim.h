@@ -1,7 +1,7 @@
 /*
  * sim.h — 统一仿真器公共接口（架构无关核心 + 可插拔架构后端）
  *
- * 分层（对齐编译器侧 src/core + src/core/<arch>）：
+ * 分层（对齐编译器侧 compiler/core + compiler/core/<arch>）：
  *   sim/core      公共底座：Sim 生命周期、总线 Region、设备、运行循环、
  *                 HEX/BIN 加载、停止原因、dump/trace、C API
  *   sim/arch/<isa> 独立架构后端：实现 SimArchOps（8051 / mcs251 / 未来 riscv）
@@ -195,7 +195,7 @@ typedef struct {
     SimStopReason stop;
 } SimRunState;
 
-/* 架构/机器发现（由 sim/src/arch/registry.c 提供注册表） */
+/* 架构/机器发现（由 sim/arch/registry.c 提供注册表） */
 const SimArchDesc *sim_find_arch(const char *name);
 const SimMachineDesc *sim_find_machine(const char *name, const char *arch_name);
 

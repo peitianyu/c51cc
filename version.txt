@@ -1011,3 +1011,20 @@ version: 0.4.3 (通用 libc + @list 响应文件 + src 通用化, 2026-12-31)
     c251/c251_simdis.py 提到 scripts/c251_simdis.py; sim/Makefile 同步
   - 回归: c251 suite 133/133、execute 106/106、c51 suite 133/133、
     diff_8051 133+104、IR oracle 240 用例 0 差异
+
+version: 0.4.4 (工程布局整理: compiler/ + sim/ 独立工程, @list 进工程目录, 产物统一 build/, test 清理, README 优化, 2026-12-31)
+  - 目录布局: src/ -> compiler/ (编译器工程); 仿真器独立为 sim/ (含 sim.list / simcli.list);
+    仿真器测试数据 sim/tests -> test/sim/; 删除 test/ssa 与 test/stc32g (及 build_all.bat / STARTUP.A51)
+  - 构建: 源文件列表放到各自工程目录 (compiler/c51cc.list, compiler/c251cc.list,
+    sim/sim.list, sim/simcli.list, 路径相对各自目录), 全部用 @list 编译;
+    scripts/build.sh 一次构建 c51cc / c251cc / c51sim / libc51sim 到 build/;
+    删除 sim/Makefile, 测试改由 scripts/run.py sim [组名] 驱动
+  - 产物统一到 build/ (编译器、仿真器、libc51sim.so、tmp/ 缓存与报告);
+    旧 .tmp/build、sim/obj、sim/c51sim、scripts/*.exe 等路径清理
+  - test 清理: 删除 test/execute/*.LST (107 个 Keil listing)、test/execute/Makefile、
+    test/suite/58_sizeof.hex、忽略目录 test/tcc、test/execute/include、test/stc32g/*/list
+  - scripts 精简: target.py 并入 irsim.py; sim8051_native.py 并入 sim8051.py;
+    删除 inline_check.py; 工具路径统一只查 build/
+  - 文档: README.md 重写优化; sim/README.md 与 test/sim/periph/README.md 同步新布局
+  - 回归: c251 suite 133/133、execute 106/106; c51 suite 133/133、execute 103 PASS;
+    run.py sim 5/5 (functional/diff8051/ir/riscv/periph); keil_compare 正常

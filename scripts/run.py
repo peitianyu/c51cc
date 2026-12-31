@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""run.py — 统一测试运行器 (suite / execute, c51 / c251 双后端)
+"""run.py — 统一测试运行器 (编译器 suite/execute + 仿真器 sim)
 
 suite:   test/suite/*.c   按源码注释断言返回值
          (/* EXPECT N */ 或 return EXPR; /* N */; 无注释的硬件风格用例期望 0)
 execute: test/execute/*.c main 返回 0 = 通过
+sim:     仿真器测试套件 (functional / diff8051 / ir / riscv / periph)
 
 用法:
   python scripts/run.py                          # c251 suite (默认)
@@ -12,6 +13,8 @@ execute: test/execute/*.c main 返回 0 = 通过
   python scripts/run.py execute                  # c251 execute 功能测试
   python scripts/run.py --arch c51 suite         # 8051 后端 suite
   python scripts/run.py --arch c51 execute       # 8051 后端 execute
+  python scripts/run.py sim                      # 仿真器全部测试
+  python scripts/run.py sim periph               # 只跑仿真器某组测试
   python scripts/run.py 112_long_stress          # 按名字过滤 (子串)
   python scripts/run.py --filter "1[0-2]"        # 正则过滤
   python scripts/run.py --limit 20 --O0
@@ -24,12 +27,12 @@ execute: test/execute/*.c main 返回 0 = 通过
   --O0/--O1/--O2    优化级别 (默认 -O1)
   --ret-reg A|WR6   suite 返回寄存器 (仅 c251; 默认 WR6, 文件 /* RETREG A */ 优先)
   --include-slow    包含慢基线用例 (c251: 0041-queen; c51: 0041-queen/0042-prime)
-  --max-cycles N    c251 sim/c51sim 周期上限 (suite 2e6 / execute 5e9)
-  --max-steps N     c51 sim/c51sim --arch 8051 步数上限 (默认 2e6)
-  --report          结果写入 .tmp/<arch>_<kind>_report.txt
+  --max-cycles N    c251 c51sim 周期上限 (suite 2e6 / execute 5e9)
+  --max-steps N     c51 c51sim --arch 8051 步数上限 (默认 2e6)
+  --report          结果写入 build/tmp/<arch>_<kind>_report.txt
 
-工具路径: C51CC / C251CC / MCS251 环境变量可覆盖, 否则自动探测
-  .tmp/build/<cc> → scripts/<cc>.exe / sim/c51sim
+工具路径: C51CC / C251CC / MCS251 环境变量可覆盖, 否则用 build/ 下产物
+  (scripts/build.sh 生成 build/c51cc、build/c251cc、build/c51sim)
 """
 import argparse
 import glob
@@ -44,14 +47,22 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SUITE_DIR = os.path.join(ROOT, 'test', 'suite')
 EXEC_DIR = os.path.join(ROOT, 'test', 'execute')
 LIBC = os.environ.get('CC_LIBC', os.path.join(ROOT, 'src', 'libc', 'libc.c'))
-SIM = os.environ.get(
-    'MCS251',
-    os.path.join(ROOT, 'sim', 'c51sim.exe' if os.name == 'nt' else 'c51sim'))
+def _find_sim():
+    v = os.environ.get('MCS251')
+    if v:
+        return v
+    exe = 'c51sim.exe' if os.name == 'nt' else 'c51sim'
+    return os.path.join(ROOT, 'build', exe)
+
+
+SIM = _find_sim()
 # 慢基线: 默认跳过, --include-slow 才跑
 SLOW = {
     'c251': {'0041-queen'},
     'c51': {'0041-queen', '0042-prime'},
 }
+# 仿真器测试套件组名 (python scripts/run.py sim [组名...])
+SIM_SUITES = ['functional', 'diff8051', 'ir', 'riscv', 'periph']
 
 
 def _find_tool(env_name, *candidates):
@@ -68,8 +79,7 @@ def compiler_for(arch):
     name = 'c51cc' if arch == 'c51' else 'c251cc'
     exe = name + ('.exe' if os.name == 'nt' else '')
     return _find_tool('C51CC' if arch == 'c51' else 'C251CC',
-                      os.path.join(ROOT, '.tmp', 'build', exe),
-                      os.path.join(ROOT, 'scripts', exe))
+                      os.path.join(ROOT, 'build', exe))
 
 
 # ── 期望值解析 ─────────────────────────────────────────────
@@ -117,7 +127,7 @@ def parse_retreg(src_text):
 # ── 编译 / 仿真 ────────────────────────────────────────────
 def compile_c(cc, opt, src, outdir):
     """编译单个 .c → hex 路径; 失败返回 (None, 错误文本)。
-    未定义标准库函数 (unknown symbol) 时附加通用系统库 src/libc/libc.c 重试。"""
+    未定义标准库函数 (unknown symbol) 时附加通用系统库 compiler/libc/libc.c 重试。"""
     hexf = os.path.join(outdir, os.path.splitext(os.path.basename(src))[0] + '.hex')
 
     def run(sources):
@@ -138,7 +148,7 @@ def compile_c(cc, opt, src, outdir):
 
 
 def sim_c251(hexf, max_cycles, ret_reg):
-    """sim/c51sim 跑 C251 HEX → (ret, 错误文本); ret 为 None 表示仿真失败/超时。"""
+    """c51sim 跑 C251 HEX → (ret, 错误文本); ret 为 None 表示仿真失败/超时。"""
     with tempfile.TemporaryDirectory(prefix='ccsim_') as d:
         dump = os.path.join(d, 'dump.txt')
         r = subprocess.run(
@@ -163,7 +173,7 @@ def sim_c251(hexf, max_cycles, ret_reg):
 
 
 def sim_c51(hexf, max_steps):
-    """sim/c51sim --arch 8051 跑 8051 HEX → (ret, 错误文本)。"""
+    """c51sim --arch 8051 跑 8051 HEX → (ret, 错误文本)。"""
     with tempfile.TemporaryDirectory(prefix='ccsim_') as d:
         dump = os.path.join(d, 'dump.txt')
         r = subprocess.run(
@@ -311,12 +321,55 @@ def run_execute(args):
     return rows, len(fl)
 
 
+def run_sim(args):
+    """依次运行仿真器测试套件 (scripts/sim/*.py), 返回 (rows, 失败数)。"""
+    py = sys.executable
+    env = dict(os.environ)
+    env.setdefault('MCS251', SIM)
+    env.setdefault('C251CC', compiler_for('c251'))
+    env.setdefault('C51CC', compiler_for('c51'))
+    names = args.tests or SIM_SUITES
+    cmds = {
+        'functional': [[py, 'scripts/sim/functional.py']],
+        'diff8051': [[py, 'scripts/sim/diff_8051.py'],
+                     [py, 'scripts/sim/diff_8051.py']
+                     + sorted(glob.glob('test/execute/*.c'))],
+        'ir': [[py, 'scripts/sim/irsim.py', '--target', 'mcs251', '--suite'],
+               [py, 'scripts/sim/irsim.py', '--target', 'mcs251', '--execute'],
+               [py, 'scripts/sim/diff_ir.py', '--target', 'mcs251']],
+        'riscv': [[py, 'scripts/sim/test_riscv.py']],
+        'periph': [[py, 'scripts/sim/run_periph.py']],
+    }
+    rows = []
+    failed = 0
+    for name in names:
+        if name not in cmds:
+            print('unknown sim test: %s (available: %s)' %
+                  (name, ', '.join(SIM_SUITES)))
+            failed += 1
+            continue
+        print('===== sim: %s =====' % name)
+        ok = True
+        for cmd in cmds[name]:
+            if subprocess.run(cmd, cwd=ROOT, env=env).returncode != 0:
+                ok = False
+        rows.append((name, 'PASS' if ok else 'FAIL', '', ''))
+        if not ok:
+            failed += 1
+    print('\n===== sim 总结 =====')
+    for r in rows:
+        print('  %-12s %s' % (r[0], r[1]))
+    print('PASS %d/%d, FAIL %d' % (
+        sum(1 for r in rows if r[1] == 'PASS'), len(rows), failed))
+    return rows, failed
+
+
 def main():
     ap = argparse.ArgumentParser(
-        description='统一测试运行器 (suite / execute, c51 / c251)')
+        description='统一测试运行器 (suite / execute / sim)')
     ap.add_argument('kind', nargs='?', default=None,
-                    help="suite (默认) 或 execute; 其他值视为测试名过滤")
-    ap.add_argument('tests', nargs='*', help='测试文件或名字子串')
+                    help="suite (默认) / execute / sim; 其他值视为测试名过滤")
+    ap.add_argument('tests', nargs='*', help='测试文件、名字子串或 sim 组名')
     ap.add_argument('--arch', choices=['c51', 'c251'], default='c251')
     ap.add_argument('--filter', default=None, help='用例名正则过滤')
     ap.add_argument('--limit', type=int, default=None)
@@ -331,7 +384,7 @@ def main():
     args = ap.parse_args()
     if args.kind is None:
         args.kind = 'suite'
-    elif args.kind not in ('suite', 'execute'):
+    elif args.kind not in ('suite', 'execute', 'sim'):
         args.tests = [args.kind] + args.tests
         args.kind = 'suite'
     if args.opt is None:
@@ -339,13 +392,15 @@ def main():
     if args.max_cycles is None:
         args.max_cycles = 2000000 if args.kind == 'suite' else 5000000000
 
-    if args.kind == 'suite':
+    if args.kind == 'sim':
+        rows, failed = run_sim(args)
+    elif args.kind == 'suite':
         rows, failed = run_suite(args)
     else:
         rows, failed = run_execute(args)
 
     if args.report:
-        path = os.path.join(ROOT, '.tmp', '%s_%s_report.txt' % (args.arch, args.kind))
+        path = os.path.join(ROOT, 'build', 'tmp', '%s_%s_report.txt' % (args.arch, args.kind))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'w', encoding='utf-8') as f:
             f.write('# %s %s report (arch=%s opt=%s)\n' %
