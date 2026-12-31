@@ -1113,9 +1113,13 @@ version: 0.5.0
   - perf(c51): 新增 peephole_zero_store_run —— 连续清零同一对象相邻字节
     (MOV sym,#0; MOV (sym+1),#0; ...) 合并为 CLR A + MOV dest,A (3n → 1+2n 字节);
     仅在前一条是"常量写直接地址"时应用 (A 空闲)。c51 suite 19078 → 19040
+  - fix: -O0 的 IR 规范化集合补入 pass_copy_prop 与 pass_remove_redundant_trunc
+    (降低寄存器压力; 118_struct_union_bitfield 的 trunc 别名被后续 2 字节分配
+    覆盖问题随之消失) → c51 -O0 131→132/135
   - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106; c51 suite 135/135
-    (-O1/-O2)、execute 105/105; -O0 c51 131/135 (余 101_fold_offset /
-    118_struct_union_bitfield / 82_printf_chain / 86_sbit_expr 为既有 isel
-    寄存器分配问题: alloc_temp_reg 耗尽时返回 ACC_REG 把结果留在 A、
-    trunc 别名寄存器被后续 2 字节分配覆盖等, 待后续统一做"耗尽先溢出"兜底);
+    (-O1/-O2)、execute 105/105; -O0 c51 132/135 (余 101_fold_offset /
+    82_printf_chain / 86_sbit_expr: 均为 c51 isel 寄存器耗尽时 alloc_temp_reg
+    返回 ACC_REG / alloc_reg_for_value 兜底直接抢 R0 覆盖活值; 试过在分配器里加
+    "先溢出占用者"兜底, 会打挂 -O1 的 130/133/63/0057-duff, 说明部分调用点对
+    寄存器状态有更强约束, 需要专门的溢出入口才能安全启用);
     run.py sim 5/5; quickstart 双后端 0x5C

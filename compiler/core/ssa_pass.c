@@ -6791,6 +6791,8 @@ void ssa_optimize_func(Func *f, int level) {
             if (pass_jmp_only_elim(f, &st0)) ch = true;
             if (pass_phi(f, &st0)) { ch = true; rebuild_preds(f); }
             if (pass_phi_cleanup(f, &st0)) ch = true;
+            if (pass_copy_prop(f, &st0)) ch = true;
+            if (pass_remove_redundant_trunc(f, &st0)) ch = true;
             if (pass_remove_unused_consts(f, &st0)) ch = true;
             if (pass_dce(f, &st0)) ch = true;
             if (!ch) break;
