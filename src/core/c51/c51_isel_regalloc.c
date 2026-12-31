@@ -666,6 +666,244 @@ static bool relocate_interval_for_coalesce(LinearScanContext* lsc, C51GenContext
     return false;
 }
 
+static void coalesce_phi_registers(LinearScanContext* lsc, C51GenContext* genctx) {
+    if (genctx && genctx->current_func && genctx->value_to_reg) {
+        Func* coalesce_func = genctx->current_func;
+
+        /* Build val -> interval index map for fast lookup */
+        const int kMaxVal = 1000000;
+        int* val_iv_map = malloc(sizeof(int) * kMaxVal);
+        for (int i = 0; i < kMaxVal; i++) val_iv_map[i] = -1;
+        for (int i = 0; i < lsc->interval_count; i++) {
+            LiveInterval* iv = &lsc->intervals[i];
+            if (iv->val > 0 && iv->val < kMaxVal) val_iv_map[iv->val] = i;
+        }
+
+        for (Iter bit = list_iter(coalesce_func->blocks); !iter_end(bit);) {
+            Block* blk = iter_next(&bit);
+            if (!blk || !blk->phis) continue;
+
+            for (Iter pit = list_iter(blk->phis); !iter_end(pit);) {
+                Instr* phi = iter_next(&pit);
+                if (!phi || phi->op != IROP_PHI || !phi->args) continue;
+
+                int dst_val = phi->dest;
+                if (dst_val <= 0 || dst_val >= kMaxVal) continue;
+
+                /* Get destination register */
+                int dst_iv = val_iv_map[dst_val];
+                if (dst_iv < 0) continue;
+                int dst_reg = lsc->intervals[dst_iv].reg;
+                int dst_size = lsc->intervals[dst_iv].size;
+                if (dst_reg < 0 || dst_reg == SPILL_REG) continue;
+
+                /* For each source of this phi */
+                for (int ai = 0; ai < phi->args->len; ai++) {
+                    ValueName* psrc = list_get(phi->args, ai);
+                    if (!psrc || *psrc <= 0 || *psrc >= kMaxVal) continue;
+                    int src_val = *psrc;
+
+                    Instr* src_def = find_def_instr_in_func(coalesce_func, src_val);
+                    if (src_def && src_def->op == IROP_PARAM) continue;
+
+                    int src_iv = val_iv_map[src_val];
+                    if (src_iv < 0) continue;
+                    int src_reg = lsc->intervals[src_iv].reg;
+                    if (src_reg == dst_reg) continue;              /* already same */
+                    if (src_reg < 0 && src_reg != SPILL_REG) continue; /* no interval (but allow SPILL_REG = -3) */
+                    /* Allow coalescing even if src is spilled (src_reg == SPILL_REG):
+                     * if the phi dst has a register and src is spilled, we can
+                     * rebind src to dst_reg to eliminate the spill. */
+                    if (lsc->intervals[src_iv].size != dst_size) continue; /* size mismatch */
+
+                    /* Check: does rebinding src to dst_reg cause any conflict?
+                     * A conflict exists if there is another value (≠ src_val)
+                     * whose live interval overlaps src's interval AND uses dst_reg.
+                     *
+                     * NOTE: we must also check dst_val itself: if phi-dst and
+                     * phi-src have overlapping live ranges (common in loops where
+                     * the source is the loop-carried update and the dest is the
+                     * loop variable), coalescing would make them alias the same
+                     * register while both are alive — a correctness bug. */
+                    int src_start = lsc->intervals[src_iv].start;
+                    int src_end   = lsc->intervals[src_iv].end;
+                    bool conflict = false;
+
+                    /* Check dst_val itself: if src and dst live ranges overlap,
+                     * we cannot place src in dst_reg (dst already occupies it).
+                     *
+                     * EXCEPTION (loop back-edge phi): if src is defined in a block
+                     * that comes AFTER the header in linear order (i.e. the loop
+                     * back-edge update, e.g. v11 = v3+1 in the loop body), the
+                     * overlap is an artifact of the conservative back-edge liveness
+                     * fix (we extended dst's interval to the end of the back-edge
+                     * block even though dst is never used there).  Physically the
+                     * update value only lives in the back-edge block, so dst and
+                     * src can safely share the register: src overwrites it in the
+                     * back-edge block, and dst reads it at the header entry.
+                     */
+                    {
+                        int dst_start = lsc->intervals[dst_iv].start;
+                        int dst_end   = lsc->intervals[dst_iv].end;
+                        if (dst_end >= src_start && dst_start <= src_end) {
+                            /* 判断 src 是否定义在 header(本 block)之后 —— 回边更新值 */
+                            bool src_is_backedge_update = false;
+                            if (src_def) {
+                                for (Iter bit2 = list_iter(coalesce_func->blocks); !iter_end(bit2);) {
+                                    Block* b2 = iter_next(&bit2);
+                                    if (!b2 || b2->id <= blk->id) continue; /* 只查 header 之后 */
+                                    if (b2->instrs) {
+                                        for (Iter i2 = list_iter(b2->instrs); !iter_end(i2);) {
+                                            Instr* t = iter_next(&i2);
+                                            if (t == src_def) { src_is_backedge_update = true; break; }
+                                        }
+                                    }
+                                    if (b2->phis) {
+                                        for (Iter i2 = list_iter(b2->phis); !iter_end(i2);) {
+                                            Instr* t = iter_next(&i2);
+                                            if (t == src_def) { src_is_backedge_update = true; break; }
+                                        }
+                                    }
+                                    if (src_is_backedge_update) break;
+                                }
+                            }
+                            if (!src_is_backedge_update && src_def) {
+                                /* 旋转后的单块自环: src_def 与 phi header 同块 */
+                                int same_pos = instr_pos_in_block(blk, src_def);
+                                if (same_pos >= 0 &&
+                                    same_block_phi_coalesce_safe(coalesce_func, blk, phi,
+                                                                 dst_val, src_def)) {
+                                    src_is_backedge_update = true;
+                                }
+                            }
+                            if (!src_is_backedge_update) {
+                                conflict = true;
+                            }
+                        }
+                    }
+
+                    /* 同一边上若有其它 phi 需要读取旧 phi 值 (如 a,b 交换),
+                     * 不能把回边更新值合并进旧 phi 的寄存器，否则旧值会被提前覆盖。 */
+                    if (!conflict && phi->labels && ai < phi->labels->len) {
+                        const char* edge_lbl = (const char*)list_get(phi->labels, ai);
+                        for (Iter qit = list_iter(blk->phis); !iter_end(qit) && !conflict;) {
+                            Instr* q = iter_next(&qit);
+                            if (!q || q == phi || q->op != IROP_PHI || !q->args || !q->labels) continue;
+                            int qn = q->labels->len < q->args->len ? q->labels->len : q->args->len;
+                            for (int qk = 0; qk < qn; qk++) {
+                                const char* ql = (const char*)list_get(q->labels, qk);
+                                if (!ql || !edge_lbl || strcmp(ql, edge_lbl) != 0) continue;
+                                ValueName qv = *(ValueName*)list_get(q->args, qk);
+                                if (qv == dst_val) { conflict = true; break; }
+                            }
+                        }
+                    }
+
+                    for (int ci = 0; ci < lsc->interval_count && !conflict; ci++) {
+                        if (ci == src_iv || ci == dst_iv) continue;
+                        LiveInterval* other = &lsc->intervals[ci];
+                        if (other->val <= 0) continue;
+                        /* Check if other occupies any of dst_reg..dst_reg+dst_size-1 */
+                        bool other_uses_dst_reg = false;
+                        if (other->reg >= 0 && other->reg != SPILL_REG) {
+                            for (int ri = 0; ri < other->size; ri++) {
+                                int r = other->reg + ri;
+                                for (int dr = 0; dr < dst_size; dr++) {
+                                    if (r == dst_reg + dr) { other_uses_dst_reg = true; break; }
+                                }
+                                if (other_uses_dst_reg) break;
+                            }
+                        }
+                        if (!other_uses_dst_reg) continue;
+                        /* Overlap check: [src_start, src_end] vs [other_start, other_end] */
+                        if (other->end >= src_start && other->start <= src_end) {
+                            if (!relocate_interval_for_coalesce(lsc, genctx, ci, src_iv, dst_iv,
+                                                               dst_reg, dst_size)) {
+                                conflict = true;
+                            }
+                        }
+                    }
+
+                    if (!conflict) {
+                        /* Safe to rebind: change src_val's register to dst_reg.
+                         * If src was spilled, also remove its spill slot mapping. */
+                        bool was_spilled = (lsc->intervals[src_iv].reg == SPILL_REG);
+                        lsc->intervals[src_iv].reg = dst_reg;
+                        lsc->intervals[src_iv].spill_slot = -1;
+                        /* Also update value_to_reg dict */
+                        char* k = int_to_key(src_val);
+                        int* rp = malloc(sizeof(int));
+                        *rp = dst_reg;
+                        dict_put(genctx->value_to_reg, k, rp);
+                        /* If it was spilled, also remove it from value_to_spill */
+                        if (was_spilled && genctx->value_to_spill) {
+                            char* ks = int_to_key(src_val);
+                            dict_put(genctx->value_to_spill, ks, NULL);
+                        }
+                    }
+                }
+            }
+        }
+        free(val_iv_map);
+    }
+
+}
+
+static void second_pass_allocate_spills(LinearScanContext* lsc, C51GenContext* genctx) {
+    for (int i = 0; i < lsc->interval_count; i++) {
+        LiveInterval* iv = &lsc->intervals[i];
+        if (iv->reg != SPILL_REG) continue;
+        if (iv->is_param) continue;
+        unsigned int clobber_mask = 0;
+        if (genctx && genctx->current_func)
+            clobber_mask = interval_call_clobber_mask(genctx->current_func, iv->start, iv->end);
+        if (iv->size <= 0 || iv->size > 8) continue;
+
+        /* Build a bitmask of registers that conflict with this interval */
+        bool reg_busy[8] = {false};
+        for (int j = 0; j < lsc->interval_count; j++) {
+            if (j == i) continue;
+            LiveInterval* other = &lsc->intervals[j];
+            if (other->reg < 0 || other->reg == SPILL_REG) continue;
+            /* Check interval overlap: use non-strict (<=) inequality so that
+             * an interval ending at X and one starting at X do NOT conflict
+             * (the first value is fully consumed before the second is produced
+             * in the same instruction position). */
+            if (other->end <= iv->start || other->start >= iv->end) continue;
+            /* Mark the registers occupied by 'other' as busy */
+            for (int ri = 0; ri < other->size && other->reg + ri < 8; ri++) {
+                reg_busy[other->reg + ri] = true;
+            }
+        }
+
+        /* Try to find a free register slot */
+        for (int r = k_temp_reg_min; r <= k_temp_reg_max; r++) {
+            if (r + iv->size - 1 > k_temp_reg_max) break;
+            if (interval_reg_range_clobbered(clobber_mask, r, iv->size)) continue;
+            bool ok = true;
+            for (int ri = 0; ri < iv->size; ri++) {
+                if (reg_busy[r + ri]) { ok = false; break; }
+            }
+            if (!ok) continue;
+            /* Assign this register */
+            iv->reg = r;
+            iv->spill_slot = -1;
+            /* Update value_to_reg */
+            char* k = int_to_key(iv->val);
+            int* rp = malloc(sizeof(int));
+            *rp = r;
+            dict_put(genctx->value_to_reg, k, rp);
+            /* Remove spill mapping */
+            if (genctx->value_to_spill) {
+                char* ks = int_to_key(iv->val);
+                dict_put(genctx->value_to_spill, ks, NULL);
+            }
+            break;
+        }
+    }
+
+}
+
 /* 执行线性扫描寄存器分配 */
 void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
     if (!lsc || !genctx) return;
@@ -919,242 +1157,9 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
      *   conflict with dest's register after src_i's definition ends).
      *   If safe, rebind src_i to the same register as dest.
      * ============================================================ */
-    if (genctx && genctx->current_func && genctx->value_to_reg) {
-        Func* coalesce_func = genctx->current_func;
-
-        /* Build val -> interval index map for fast lookup */
-        const int kMaxVal = 1000000;
-        int* val_iv_map = malloc(sizeof(int) * kMaxVal);
-        for (int i = 0; i < kMaxVal; i++) val_iv_map[i] = -1;
-        for (int i = 0; i < lsc->interval_count; i++) {
-            LiveInterval* iv = &lsc->intervals[i];
-            if (iv->val > 0 && iv->val < kMaxVal) val_iv_map[iv->val] = i;
-        }
-
-        for (Iter bit = list_iter(coalesce_func->blocks); !iter_end(bit);) {
-            Block* blk = iter_next(&bit);
-            if (!blk || !blk->phis) continue;
-
-            for (Iter pit = list_iter(blk->phis); !iter_end(pit);) {
-                Instr* phi = iter_next(&pit);
-                if (!phi || phi->op != IROP_PHI || !phi->args) continue;
-
-                int dst_val = phi->dest;
-                if (dst_val <= 0 || dst_val >= kMaxVal) continue;
-
-                /* Get destination register */
-                int dst_iv = val_iv_map[dst_val];
-                if (dst_iv < 0) continue;
-                int dst_reg = lsc->intervals[dst_iv].reg;
-                int dst_size = lsc->intervals[dst_iv].size;
-                if (dst_reg < 0 || dst_reg == SPILL_REG) continue;
-
-                /* For each source of this phi */
-                for (int ai = 0; ai < phi->args->len; ai++) {
-                    ValueName* psrc = list_get(phi->args, ai);
-                    if (!psrc || *psrc <= 0 || *psrc >= kMaxVal) continue;
-                    int src_val = *psrc;
-
-                    Instr* src_def = find_def_instr_in_func(coalesce_func, src_val);
-                    if (src_def && src_def->op == IROP_PARAM) continue;
-
-                    int src_iv = val_iv_map[src_val];
-                    if (src_iv < 0) continue;
-                    int src_reg = lsc->intervals[src_iv].reg;
-                    if (src_reg == dst_reg) continue;              /* already same */
-                    if (src_reg < 0 && src_reg != SPILL_REG) continue; /* no interval (but allow SPILL_REG = -3) */
-                    /* Allow coalescing even if src is spilled (src_reg == SPILL_REG):
-                     * if the phi dst has a register and src is spilled, we can
-                     * rebind src to dst_reg to eliminate the spill. */
-                    if (lsc->intervals[src_iv].size != dst_size) continue; /* size mismatch */
-
-                    /* Check: does rebinding src to dst_reg cause any conflict?
-                     * A conflict exists if there is another value (≠ src_val)
-                     * whose live interval overlaps src's interval AND uses dst_reg.
-                     *
-                     * NOTE: we must also check dst_val itself: if phi-dst and
-                     * phi-src have overlapping live ranges (common in loops where
-                     * the source is the loop-carried update and the dest is the
-                     * loop variable), coalescing would make them alias the same
-                     * register while both are alive — a correctness bug. */
-                    int src_start = lsc->intervals[src_iv].start;
-                    int src_end   = lsc->intervals[src_iv].end;
-                    bool conflict = false;
-
-                    /* Check dst_val itself: if src and dst live ranges overlap,
-                     * we cannot place src in dst_reg (dst already occupies it).
-                     *
-                     * EXCEPTION (loop back-edge phi): if src is defined in a block
-                     * that comes AFTER the header in linear order (i.e. the loop
-                     * back-edge update, e.g. v11 = v3+1 in the loop body), the
-                     * overlap is an artifact of the conservative back-edge liveness
-                     * fix (we extended dst's interval to the end of the back-edge
-                     * block even though dst is never used there).  Physically the
-                     * update value only lives in the back-edge block, so dst and
-                     * src can safely share the register: src overwrites it in the
-                     * back-edge block, and dst reads it at the header entry.
-                     */
-                    {
-                        int dst_start = lsc->intervals[dst_iv].start;
-                        int dst_end   = lsc->intervals[dst_iv].end;
-                        if (dst_end >= src_start && dst_start <= src_end) {
-                            /* 判断 src 是否定义在 header(本 block)之后 —— 回边更新值 */
-                            bool src_is_backedge_update = false;
-                            if (src_def) {
-                                for (Iter bit2 = list_iter(coalesce_func->blocks); !iter_end(bit2);) {
-                                    Block* b2 = iter_next(&bit2);
-                                    if (!b2 || b2->id <= blk->id) continue; /* 只查 header 之后 */
-                                    if (b2->instrs) {
-                                        for (Iter i2 = list_iter(b2->instrs); !iter_end(i2);) {
-                                            Instr* t = iter_next(&i2);
-                                            if (t == src_def) { src_is_backedge_update = true; break; }
-                                        }
-                                    }
-                                    if (b2->phis) {
-                                        for (Iter i2 = list_iter(b2->phis); !iter_end(i2);) {
-                                            Instr* t = iter_next(&i2);
-                                            if (t == src_def) { src_is_backedge_update = true; break; }
-                                        }
-                                    }
-                                    if (src_is_backedge_update) break;
-                                }
-                            }
-                            if (!src_is_backedge_update && src_def) {
-                                /* 旋转后的单块自环: src_def 与 phi header 同块 */
-                                int same_pos = instr_pos_in_block(blk, src_def);
-                                if (same_pos >= 0 &&
-                                    same_block_phi_coalesce_safe(coalesce_func, blk, phi,
-                                                                 dst_val, src_def)) {
-                                    src_is_backedge_update = true;
-                                }
-                            }
-                            if (!src_is_backedge_update) {
-                                conflict = true;
-                            }
-                        }
-                    }
-
-                    /* 同一边上若有其它 phi 需要读取旧 phi 值 (如 a,b 交换),
-                     * 不能把回边更新值合并进旧 phi 的寄存器，否则旧值会被提前覆盖。 */
-                    if (!conflict && phi->labels && ai < phi->labels->len) {
-                        const char* edge_lbl = (const char*)list_get(phi->labels, ai);
-                        for (Iter qit = list_iter(blk->phis); !iter_end(qit) && !conflict;) {
-                            Instr* q = iter_next(&qit);
-                            if (!q || q == phi || q->op != IROP_PHI || !q->args || !q->labels) continue;
-                            int qn = q->labels->len < q->args->len ? q->labels->len : q->args->len;
-                            for (int qk = 0; qk < qn; qk++) {
-                                const char* ql = (const char*)list_get(q->labels, qk);
-                                if (!ql || !edge_lbl || strcmp(ql, edge_lbl) != 0) continue;
-                                ValueName qv = *(ValueName*)list_get(q->args, qk);
-                                if (qv == dst_val) { conflict = true; break; }
-                            }
-                        }
-                    }
-
-                    for (int ci = 0; ci < lsc->interval_count && !conflict; ci++) {
-                        if (ci == src_iv || ci == dst_iv) continue;
-                        LiveInterval* other = &lsc->intervals[ci];
-                        if (other->val <= 0) continue;
-                        /* Check if other occupies any of dst_reg..dst_reg+dst_size-1 */
-                        bool other_uses_dst_reg = false;
-                        if (other->reg >= 0 && other->reg != SPILL_REG) {
-                            for (int ri = 0; ri < other->size; ri++) {
-                                int r = other->reg + ri;
-                                for (int dr = 0; dr < dst_size; dr++) {
-                                    if (r == dst_reg + dr) { other_uses_dst_reg = true; break; }
-                                }
-                                if (other_uses_dst_reg) break;
-                            }
-                        }
-                        if (!other_uses_dst_reg) continue;
-                        /* Overlap check: [src_start, src_end] vs [other_start, other_end] */
-                        if (other->end >= src_start && other->start <= src_end) {
-                            if (!relocate_interval_for_coalesce(lsc, genctx, ci, src_iv, dst_iv,
-                                                               dst_reg, dst_size)) {
-                                conflict = true;
-                            }
-                        }
-                    }
-
-                    if (!conflict) {
-                        /* Safe to rebind: change src_val's register to dst_reg.
-                         * If src was spilled, also remove its spill slot mapping. */
-                        bool was_spilled = (lsc->intervals[src_iv].reg == SPILL_REG);
-                        lsc->intervals[src_iv].reg = dst_reg;
-                        lsc->intervals[src_iv].spill_slot = -1;
-                        /* Also update value_to_reg dict */
-                        char* k = int_to_key(src_val);
-                        int* rp = malloc(sizeof(int));
-                        *rp = dst_reg;
-                        dict_put(genctx->value_to_reg, k, rp);
-                        /* If it was spilled, also remove it from value_to_spill */
-                        if (was_spilled && genctx->value_to_spill) {
-                            char* ks = int_to_key(src_val);
-                            dict_put(genctx->value_to_spill, ks, NULL);
-                        }
-                    }
-                }
-            }
-        }
-        free(val_iv_map);
-    }
-
-    /* ============================================================
-     * Second-pass allocation: after phi coalescing some intervals
-     * may have been merged, freeing up registers.  Try to allocate
-     * any remaining SPILL intervals using a conflict-graph check
-     * (check all other non-SPILL intervals for overlap).
-     * ============================================================ */
-    for (int i = 0; i < lsc->interval_count; i++) {
-        LiveInterval* iv = &lsc->intervals[i];
-        if (iv->reg != SPILL_REG) continue;
-        if (iv->is_param) continue;
-        unsigned int clobber_mask = 0;
-        if (genctx && genctx->current_func)
-            clobber_mask = interval_call_clobber_mask(genctx->current_func, iv->start, iv->end);
-        if (iv->size <= 0 || iv->size > 8) continue;
-
-        /* Build a bitmask of registers that conflict with this interval */
-        bool reg_busy[8] = {false};
-        for (int j = 0; j < lsc->interval_count; j++) {
-            if (j == i) continue;
-            LiveInterval* other = &lsc->intervals[j];
-            if (other->reg < 0 || other->reg == SPILL_REG) continue;
-            /* Check interval overlap: use non-strict (<=) inequality so that
-             * an interval ending at X and one starting at X do NOT conflict
-             * (the first value is fully consumed before the second is produced
-             * in the same instruction position). */
-            if (other->end <= iv->start || other->start >= iv->end) continue;
-            /* Mark the registers occupied by 'other' as busy */
-            for (int ri = 0; ri < other->size && other->reg + ri < 8; ri++) {
-                reg_busy[other->reg + ri] = true;
-            }
-        }
-
-        /* Try to find a free register slot */
-        for (int r = k_temp_reg_min; r <= k_temp_reg_max; r++) {
-            if (r + iv->size - 1 > k_temp_reg_max) break;
-            if (interval_reg_range_clobbered(clobber_mask, r, iv->size)) continue;
-            bool ok = true;
-            for (int ri = 0; ri < iv->size; ri++) {
-                if (reg_busy[r + ri]) { ok = false; break; }
-            }
-            if (!ok) continue;
-            /* Assign this register */
-            iv->reg = r;
-            iv->spill_slot = -1;
-            /* Update value_to_reg */
-            char* k = int_to_key(iv->val);
-            int* rp = malloc(sizeof(int));
-            *rp = r;
-            dict_put(genctx->value_to_reg, k, rp);
-            /* Remove spill mapping */
-            if (genctx->value_to_spill) {
-                char* ks = int_to_key(iv->val);
-                dict_put(genctx->value_to_spill, ks, NULL);
-            }
-            break;
-        }
+    for (int round = 0; round < 2; round++) {
+        coalesce_phi_registers(lsc, genctx);
+        second_pass_allocate_spills(lsc, genctx);
     }
 
     /* DEBUG: print interval allocations */

@@ -832,3 +832,12 @@ version: 0.3.17 (c51 条件跳转线程化与死标签清理, 2026-12-30)
   - Keil 对比总指令 66216 / 65926 = 100.4%（代码 84.5%）
   - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
     sim test-all 全绿
+
+version: 0.3.18 (c51 phi 合并/二次分配多轮迭代, 2026-12-30)
+  - 将 phi coalescing 与 second-pass spill allocation 抽为函数并循环 2 轮，
+    先合并 phi 释放寄存器后再分配 spill，再合并/再分配
+  - 18_nested_loop 内层循环消除 spill（40 行汇编），17_do_while/110_long_array 受益
+  - c51 suite 汇编指令总数 21582 → 21544；Keil 对比总指令 66004 / 65926 = 100.1%
+    （代码 17654 / 21012 = 84.0%）
+  - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
+    sim test-all 全绿
