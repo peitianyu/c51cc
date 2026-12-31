@@ -1802,8 +1802,7 @@ static bool emit_long_cast_direct4(ISelContext* isel, Instr* ins, ValueName src,
             }
             emit_mov(isel, "A", top, NULL);
             isel_emit(isel, "MOV", "C", "ACC.7", NULL);
-            isel_emit(isel, "CLR", "A", NULL, NULL);
-            isel_emit(isel, "SUBB", "A", "#0", NULL);
+            isel_emit(isel, "SUBB", "A", "ACC", NULL);
             for (int i = src_size; i < 4; i++) {
                 if (dreg == SPILL_REG)
                     emit_store_symbol_byte(isel, dsym, i, "A", NULL);
@@ -1993,8 +1992,7 @@ void emit_simple_cast(ISelContext* isel, Instr* ins, bool sign_extend) {
                 emit_mov(isel, "A", src_lo, ins);
                 emit_store_symbol_byte(isel, spill_sym, 0, "A", NULL);
                 isel_emit(isel, "MOV", "C", "ACC.7", NULL);
-                isel_emit(isel, "CLR", "A", NULL, NULL);
-                isel_emit(isel, "SUBB", "A", "#0", NULL);
+                isel_emit(isel, "SUBB", "A", "ACC", NULL);
                 emit_store_symbol_byte(isel, spill_sym, 1, "A", NULL);
             } else {
                 emit_store_symbol_byte(isel, spill_sym, 0, src_lo, ins);
@@ -2018,8 +2016,7 @@ void emit_simple_cast(ISelContext* isel, Instr* ins, bool sign_extend) {
             } else if (sign_extend) {
                 emit_mov(isel, "A", dst_lo, NULL);
                 isel_emit(isel, "MOV", "C", "ACC.7", NULL);
-                isel_emit(isel, "CLR", "A", NULL, NULL);
-                isel_emit(isel, "SUBB", "A", "#0", NULL);
+                isel_emit(isel, "SUBB", "A", "ACC", NULL);
                 emit_mov(isel, dst_hi, "A", NULL);
             } else {
                 emit_mov(isel, dst_hi, "#0", NULL);
@@ -2068,8 +2065,7 @@ void emit_simple_cast(ISelContext* isel, Instr* ins, bool sign_extend) {
              * even when dst_hi == src_lo (original src value not clobbered). */
             emit_mov(isel, "A", dst_lo, NULL);
             isel_emit(isel, "MOV", "C", "ACC.7", NULL);
-            isel_emit(isel, "CLR", "A", NULL, NULL);
-            isel_emit(isel, "SUBB", "A", "#0", NULL);
+            isel_emit(isel, "SUBB", "A", "ACC", NULL);
             emit_mov(isel, dst_hi, "A", NULL);
         } else {
             emit_mov(isel, dst_hi, "#0", NULL);

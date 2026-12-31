@@ -938,6 +938,27 @@ void precompute_sbit_br(ISelContext* isel, Instr** instrs, int n) {
                         continue;
                     }
                 }
+                int64_t ncst = 0;
+                bool nhasc = false;
+                ValueName nother = 0;
+                if (is_imm_operand(ne, &ncst)) { nhasc = true; nother = get_src1_value(ne); }
+                else {
+                    ValueName a = get_src1_value(ne);
+                    ValueName b = get_src2_value(ne);
+                    if (find_const_in_block(instrs, n, b, &ncst)) { nhasc = true; nother = a; }
+                    else if (find_const_in_block(instrs, n, a, &ncst)) { nhasc = true; nother = b; }
+                }
+                if (nhasc && ncst == 1 && nother == v0) {
+                    ValueName v1 = ne->dest;
+                    if (instr_uses_value(br, v1)) {
+                        int uses0 = count_value_uses(instrs, n, v0);
+                        int uses1 = count_value_uses(instrs, n, v1);
+                        br_bitinfo_put(isel, br, bit, true);  /* NE(bit,1): true when bit==0 */
+                        if (uses0 == 1) ld->op = IROP_NOP;
+                        if (uses1 == 1) ne->op = IROP_NOP;
+                        continue;
+                    }
+                }
             }
             /* LOAD(sbit) -> EQ(sbit, 0) -> BR: eq(sbit,0) is true when bit==0, use JNB (invert=true) */
             if (ne && br && ne->op == IROP_EQ && br->op == IROP_BR) {

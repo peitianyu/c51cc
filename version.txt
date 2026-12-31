@@ -899,3 +899,12 @@ version: 0.3.24 (c51 sbit 直接位拷贝/取反优化, 2026-12-30)
   - Keil 对比总指令 65525 / 65926 = 99.4%（代码 17287 / 21012 = 82.3%）
   - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
     sim test-all 全绿
+
+version: 0.3.25 (c51 符号扩展 SUBB A,ACC 缩短 + sbit NE const1 分支, 2026-12-30)
+  - 符号扩展序列由 CLR A; SUBB A,#0 改为 SUBB A,ACC（A-A-C = -C），每处省 1 条指令
+  - precompute_sbit_br 增加 LOAD(sbit)->NE(bit,1)->BR 识别（等价 !bit），
+    直接生成 JNB/JB 分支
+  - c51 suite 汇编指令总数 21204 → 21190；Keil 对比总指令 65502 / 65926 = 99.4%，
+    代码 17280 / 21012 = 82.2%
+  - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
+    sim test-all 全绿
