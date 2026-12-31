@@ -2190,6 +2190,14 @@ void emit_store(ISelContext* isel, Instr* ins) {
          * and recorded the bit name.  Emit a single CPL instruction. */
         const char* cpl_bit = sbit_cpl_store_get(isel, ins);
         if (cpl_bit) {
+            if (strncmp(cpl_bit, "C:", 2) == 0 || strncmp(cpl_bit, "I:", 2) == 0) {
+                bool inv = (cpl_bit[0] == 'I');
+                const char* src_bit = cpl_bit + 2;
+                isel_emit(isel, "MOV", "C", src_bit, instr_to_ssa_str(ins));
+                if (inv) isel_emit(isel, "CPL", "C", NULL, NULL);
+                isel_emit(isel, "MOV", var_name, "C", NULL);
+                return;
+            }
             isel_emit(isel, "CPL", cpl_bit, NULL, instr_to_ssa_str(ins));
             return;
         }

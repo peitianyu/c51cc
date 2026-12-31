@@ -1152,38 +1152,47 @@ void precompute_sbit_cpl(ISelContext* isel, Instr** instrs, int n) {
                     chain_instrs[chain_len++] = def;
                     chain = other;
                 } else break;
+            } else if (def->op == IROP_XOR) {
+                ValueName xa = get_src1_value(def);
+                ValueName xb = get_src2_value(def);
+                int64_t cv = 0;
+                bool has = false;
+                ValueName other = 0;
+                if (is_imm_operand(def, &cv)) { other = xa; has = true; }
+                else if (xb > 0 && try_get_value_const(isel, xb, &cv)) { other = xa; has = true; }
+                else if (xa > 0 && try_get_value_const(isel, xa, &cv)) { other = xb; has = true; }
+                if (has && (cv & 0xFF) == 1) {
+                    found_not = !found_not;
+                    chain_instrs[chain_len++] = def;
+                    chain = other;
+                } else break;
             } else {
                 break;
             }
         }
 
-        if (!found_not) continue;
-
-        /* chain must now point to a LOAD sbit from the same sbit variable */
+        /* chain must now point to a LOAD sbit */
         Instr* src_load = find_def_instr_in_func(func, chain);
         if (!src_load || src_load->op != IROP_LOAD || !is_sbit_type(src_load->mem_type)) continue;
         if (!src_load->args || src_load->args->len < 1) continue;
 
-        /* Verify same sbit */
+        /* Resolve source sbit name */
         ValueName src_ptr = *(ValueName*)list_get(src_load->args, 0);
-        bool same_sbit = (src_ptr == ptr);
-        if (!same_sbit) {
-            /* Resolve src sbit name from block/function (value_to_addr not yet available) */
-            const char* src_name = resolve_addr_symbol_in_block(instrs, n, src_ptr);
-            if (!src_name) {
-                Instr* src_addr_def = find_def_instr_in_func(func, src_ptr);
-                if (src_addr_def && src_addr_def->op == IROP_ADDR &&
-                    src_addr_def->labels && src_addr_def->labels->len > 0) {
-                    const char* lbl = (const char*)list_get(src_addr_def->labels, 0);
-                    if (lbl && lbl[0] == '@') lbl++;
-                    src_name = lbl;
-                }
+        const char* src_name = resolve_addr_symbol_in_block(instrs, n, src_ptr);
+        if (!src_name) {
+            Instr* src_addr_def = find_def_instr_in_func(func, src_ptr);
+            if (src_addr_def && src_addr_def->op == IROP_ADDR &&
+                src_addr_def->labels && src_addr_def->labels->len > 0) {
+                const char* lbl = (const char*)list_get(src_addr_def->labels, 0);
+                if (lbl && lbl[0] == '@') lbl++;
+                src_name = lbl;
             }
-            if (src_name && src_name[0] == '@') src_name++;
-            if (src_name && store_name && strcmp(src_name, store_name) == 0)
-                same_sbit = true;
         }
-        if (!same_sbit) continue;
+        if (src_name && src_name[0] == '@') src_name++;
+        if (!src_name) continue;
+        bool same_sbit = (src_ptr == ptr) ||
+                         (src_name && store_name && strcmp(src_name, store_name) == 0);
+        if (same_sbit && !found_not) continue;
 
         /* All intermediate values and the src_load must be single-use in this
          * block so it is safe to NOP them. */
@@ -1201,8 +1210,14 @@ void precompute_sbit_cpl(ISelContext* isel, Instr** instrs, int n) {
 
         if (!all_single_use) continue;
 
-        /* Record this STORE in the dict so emit_store can emit CPL */
-        sbit_cpl_store_put(isel, store, store_name);
+        /* Record this STORE in the dict so emit_store can emit CPL/bit copy */
+        if (same_sbit) {
+            sbit_cpl_store_put(isel, store, store_name);
+        } else {
+            char rec[160];
+            snprintf(rec, sizeof(rec), "%c:%s", found_not ? 'I' : 'C', src_name);
+            sbit_cpl_store_put(isel, store, rec);
+        }
 
         /* NOP all intermediate chain instructions (they produce no useful code
          * after CPL optimisation – the sbit is read and written atomically). */
