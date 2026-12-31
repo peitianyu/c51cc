@@ -3150,6 +3150,260 @@ static void peephole_ret_const_store(Section *sec) {
     free(arr); free(keep);
 }
 
+/* 32 位 spill 槽往返折叠 (幂等):
+ *   ① MOV sp,WRh; MOV (sp+2),WRl; MOV DRk,sp  (DRk 就是刚存入的 (WRh,WRl) 对)
+ *        → 删 reload: 寄存器对内容与槽一致, 重载无意义
+ *   ② MOV DRk,sp; MOV sp,WRk; MOV (sp+2),WRk+2
+ *        → 删后两条 store: 刚载入的值立刻原样写回同一槽
+ * 只在三条指令紧邻时生效 (中间不允许标签/跳转目标)。 */
+/* 取溢出槽参数里的符号名 (去掉 "(... + 2)" 包装), 无则返回 false */
+static bool spill_slot_name(const char *s, char *out, size_t n) {
+    if (!s || !out || n == 0) return false;
+    const char *p = s;
+    if (*p == '(') p++;
+    const char *q = p;
+    while (*q && *q != ' ' && *q != ')' && *q != '+') q++;
+    if (q == p) return false;
+    size_t len = (size_t)(q - p);
+    if (len >= n) return false;
+    memcpy(out, p, len);
+    out[len] = 0;
+    return true;
+}
+
+/* 两个溢出槽参数是否指向同一槽 (忽略 "(... + 2)" 低字偏移) */
+static bool same_spill_slot(const char *a, const char *b) {
+    char na[64], nb[64];
+    if (!spill_slot_name(a, na, sizeof(na))) return false;
+    if (!spill_slot_name(b, nb, sizeof(nb))) return false;
+    return strcmp(na, nb) == 0;
+}
+
+static void peephole_dr_spill_roundtrip(Section *sec) {
+    if (!sec || !sec->asminstrs) return;
+    int m = (int)list_len(sec->asminstrs);
+    if (m < 3) return;
+    AsmInstr **arr = malloc(sizeof(AsmInstr*) * m);
+    int cnt = 0;
+    for (Iter it = list_iter(sec->asminstrs); !iter_end(it);) {
+        AsmInstr *ai = iter_next(&it);
+        if (ai) arr[cnt++] = ai;
+    }
+    int *keep = calloc(cnt > 0 ? cnt : 1, sizeof(int));
+    for (int i = 0; i < cnt; i++) keep[i] = 1;
+    int changed = 0;
+    for (int i = 0; i + 2 < cnt; i++) {
+        AsmInstr *a = arr[i], *b = arr[i + 1], *c = arr[i + 2];
+        if (!a || !b || !c || !a->op || !b->op || !c->op) continue;
+        if (is_label_instr(a) || is_label_instr(b) || is_label_instr(c)) continue;
+        if (strcmp(a->op, "MOV") || strcmp(b->op, "MOV") || strcmp(c->op, "MOV")) continue;
+        const char *a1 = arg(a, 0), *a2 = arg(a, 1);
+        const char *b1 = arg(b, 0), *b2 = arg(b, 1);
+        const char *c1 = arg(c, 0), *c2 = arg(c, 1);
+        if (!a1 || !a2 || !b1 || !b2 || !c1 || !c2) continue;
+        /* ① store hi, store lo, reload DR */
+        if (is_spill_slot_arg(a1) && is_spill_slot_arg(b1) && is_spill_slot_arg(c2)
+            && !is_spill_slot_arg(a2) && !is_spill_slot_arg(b2) && !is_spill_slot_arg(c1)) {
+            int wh = 0, wl = 0;
+            int rh = parse_reg(a2, &wh), rl = parse_reg(b2, &wl);
+            int dr = parse_dr(c1);
+            if (rh >= 0 && rl >= 0 && wh && wl && dr >= 0 && rh == dr && rl == dr + 2
+                && same_spill_slot(a1, b1) && same_spill_slot(a1, c2)) {
+                keep[i + 2] = 0;   /* reload 冗余 */
+                changed = 1;
+                i += 2;
+                continue;
+            }
+        }
+        /* ② reload DR, store hi, store lo (同一槽) */
+        if (!is_spill_slot_arg(c1) && is_spill_slot_arg(c2) && is_spill_slot_arg(a2)
+            && !is_spill_slot_arg(a1) && is_spill_slot_arg(b1)) {
+            int dr = parse_dr(a1);
+            int wh = 0, wl = 0;
+            int rh = parse_reg(b2, &wh), rl = parse_reg(c2, &wl);
+            if (dr >= 0 && rh >= 0 && rl >= 0 && wh && wl && rh == dr && rl == dr + 2
+                && same_spill_slot(a2, b1)) {
+                keep[i + 1] = 0;   /* 原样写回, 冗余 */
+                keep[i + 2] = 0;
+                changed = 1;
+                i += 2;
+                continue;
+            }
+        }
+    }
+    if (changed) {
+        List *nl = make_list();
+        for (int i = 0; i < cnt; i++) {
+            if (keep[i]) list_push(nl, arr[i]);
+            else free_asminstr_simple(arr[i]);
+        }
+        struct __ListNode *node = ((List*)sec->asminstrs)->head;
+        while (node) { struct __ListNode *nxt = node->next; free(node); node = nxt; }
+        free(sec->asminstrs);
+        sec->asminstrs = nl;
+    }
+    free(arr);
+    free(keep);
+}
+
+/* RET 前重复扩展折叠 (幂等):
+ *   MOVS/MOVZ WRx,Rm; MOVS/MOVZ WR6,Rm; RET  (x != 6)
+ *   → 删第一条: 返回值已由第二条扩展进 WR6, RET 后 WRx 不再被读。 */
+static void peephole_ret_dup_ext(Section *sec) {
+    if (!sec || !sec->asminstrs) return;
+    int m = (int)list_len(sec->asminstrs);
+    if (m < 3) return;
+    AsmInstr **arr = malloc(sizeof(AsmInstr*) * m);
+    int cnt = 0;
+    for (Iter it = list_iter(sec->asminstrs); !iter_end(it);) {
+        AsmInstr *ai = iter_next(&it);
+        if (ai) arr[cnt++] = ai;
+    }
+    int *drop = calloc(cnt > 0 ? cnt : 1, sizeof(int));
+    int ndrop = 0;
+    for (int i = 0; i + 2 < cnt; i++) {
+        AsmInstr *a = arr[i], *b = arr[i + 1], *c = arr[i + 2];
+        if (!a || !b || !c || !a->op || !b->op || !c->op) continue;
+        if (strcmp(a->op, "MOVS") && strcmp(a->op, "MOVZ")) continue;
+        if (strcmp(b->op, "MOVS") && strcmp(b->op, "MOVZ")) continue;
+        if (strcmp(c->op, "RET") != 0) continue;
+        const char *a0 = arg(a, 0), *a1 = arg(a, 1);
+        const char *b0 = arg(b, 0), *b1 = arg(b, 1);
+        if (!a0 || !a1 || !b0 || !b1) continue;
+        if (strcmp(b0, "WR6") != 0) continue;
+        if (strcmp(a0, "WR6") == 0) continue;
+        if (strcmp(a1, b1) != 0) continue;      /* 同一字节源 */
+        drop[i] = 1;
+        ndrop++;
+        i += 1;
+    }
+    if (ndrop > 0) {
+        List *nl = make_list();
+        for (int i = 0; i < cnt; i++) {
+            if (drop[i]) { free_asminstr_simple(arr[i]); continue; }
+            list_push(nl, arr[i]);
+        }
+        struct __ListNode *node = ((List*)sec->asminstrs)->head;
+        while (node) { struct __ListNode *nxt = node->next; free(node); node = nxt; }
+        free(sec->asminstrs);
+        sec->asminstrs = nl;
+    }
+    free(drop);
+    free(arr);
+}
+
+static void peephole_dr_pair_merge(Section *sec);
+
+/* 一段代码的窥孔链 (各条均幂等): 迭代多轮, 让后置规则 (dead_spill /
+ * spill_dup / ret_reg) 有机会折叠前一轮刚暴露出来的新机会。 */
+static void c251_peephole_section(Section *sec) {
+    peephole_dead_spill(sec);   /* 未读溢出槽的存储删除 (幂等) */
+    peephole_jumps(sec);   /* 贯穿 SJMP / Jcc+SJMP 反转 (幂等) */
+    peephole_arith_short(sec);   /* ADD/SUB #1|2|4 → INC/DEC; CMP #0 → ORL (幂等) */
+    peephole_sfr_rmw(sec);       /* SFR 字节 RMW 16 位序列合并 (幂等) */
+    peephole_sfr_direct(sec);    /* MOV A,#imm;MOV dir,A / RMW → SFR 直接寻址 (幂等) */
+    peephole_far_reload(sec);    /* far 常量地址重复装载消除 (幂等) */
+    peephole_clr_a(sec);         /* MOV A,#0 → CLR A; 重复清零删除 (幂等) */
+    peephole_spill_dup(sec);     /* spill 槽紧邻存-取往返折叠 (幂等) */
+    if (!getenv("C251_NO_DRSPILL")) peephole_dr_spill_roundtrip(sec); /* 32 位 spill 槽往返折叠 (幂等) */
+    if (!getenv("C251_NO_DUPEXT")) peephole_ret_dup_ext(sec);   /* RET 前 MOVS/MOVZ 重复扩展折叠 (幂等) */
+    peephole_dead_spill(sec);    /* 折叠后可能新死槽: 再删一次 (幂等) */
+    peephole_mov_roundtrip(sec); /* MOV Rn,A; MOV A,Rn → MOV Rn,A */
+    peephole_zero_mov(sec);      /* MOV WR,#0 → XRL (标志死时, 4B→2B) */
+    peephole_cmp_reg_a(sec);     /* MOV Rn,A; CMP Rn,#imm → CMP A,#imm */
+    peephole_cjne(sec);          /* CMP A,#imm; JNE L → CJNE A,#imm,L (5B→3B) */
+    peephole_call_saves(sec);    /* call 保存集按本地 callee clobber 裁剪 */
+    peephole_ret_reg(sec);       /* RET 前 <op> WRx; MOV WR6,WRx → 直接写 WR6 */
+    peephole_tail_merge(sec);    /* 分支尾 store+RET 共享 (幂等) */
+    peephole_ret_const_store(sec); /* RET 常量复用已在 WR6 的同值 store (幂等) */
+    peephole_dr_pair_merge(sec);   /* WR 对 → 单条 DR 拷贝/常量装载 (幂等) */
+}
+
+/* DR 对合并 (幂等): 把两条 16 位指令合成一条 32 位 DR 指令
+ *   ① MOV WRd,WRs; MOV WR(d+2),WR(s+2)  → MOV DRd,DRs      (4B→2B)
+ *   ② MOV WRd,#0;   MOV WR(d+2),#imm16  → MOV DRd,#imm16    (8B→4B, 高字由指令清零)
+ * 要求 d、s 都是 DR 基址 (4 的倍数) 且两条紧邻、无标签。 */
+static void peephole_dr_pair_merge(Section *sec) {
+    if (!sec || !sec->asminstrs) return;
+    int m = (int)list_len(sec->asminstrs);
+    if (m < 2) return;
+    AsmInstr **arr = malloc(sizeof(AsmInstr*) * m);
+    int cnt = 0;
+    for (Iter it = list_iter(sec->asminstrs); !iter_end(it);) {
+        AsmInstr *ai = iter_next(&it);
+        if (ai) arr[cnt++] = ai;
+    }
+    int *keep = calloc(cnt > 0 ? cnt : 1, sizeof(int));
+    for (int i = 0; i < cnt; i++) keep[i] = 1;
+    int changed = 0;
+    for (int i = 0; i + 1 < cnt; i++) {
+        AsmInstr *a = arr[i], *b = arr[i + 1];
+        if (!keep[i] || !keep[i + 1]) continue;
+        if (!a || !b || !a->op || !b->op) continue;
+        if (is_label_instr(a) || is_label_instr(b)) continue;
+        if (strcmp(a->op, "MOV") || strcmp(b->op, "MOV")) continue;
+        const char *a1 = arg(a, 0), *a2 = arg(a, 1);
+        const char *b1 = arg(b, 0), *b2 = arg(b, 1);
+        if (!a1 || !a2 || !b1 || !b2) continue;
+        int wd = 0, ws = 0, wd2 = 0, ws2 = 0;
+        int rd = parse_reg(a1, &wd), rs = parse_reg(a2, &ws);
+        int rd2 = parse_reg(b1, &wd2);
+        if (rd < 0 || !wd || rd % 4 != 0 || rd2 != rd + 2 || !wd2) continue;
+        /* ① 寄存器对拷贝 */
+        int rs2 = parse_reg(b2, &ws2);
+        if (rs >= 0 && ws && rs % 4 == 0 && rs2 == rs + 2 && ws2 && rs != rd) {
+            char dname[16], sname[16];
+            snprintf(dname, sizeof(dname), "DR%d", rd);
+            snprintf(sname, sizeof(sname), "DR%d", rs);
+            if (a->args && list_len(a->args) >= 2) {
+                char *o0 = (char*)list_get(a->args, 0);
+                char *o1 = (char*)list_get(a->args, 1);
+                list_set(a->args, 0, strdup(dname));
+                list_set(a->args, 1, strdup(sname));
+                free(o0); free(o1);
+            }
+            keep[i + 1] = 0;
+            changed = 1;
+            i++;
+            continue;
+        }
+        /* ② 高字 0 的 32 位常量 */
+        if (a2[0] == '#' && b2[0] == '#') {
+            int ok1 = 0, ok2 = 0;
+            long v1 = parse_imm(a2, &ok1), v2 = parse_imm(b2, &ok2);
+            if (ok1 && ok2 && (v1 & 0xFFFF) == 0 && v2 >= 0 && v2 <= 0xFFFF) {
+                char dname[16], imm[32];
+                snprintf(dname, sizeof(dname), "DR%d", rd);
+                snprintf(imm, sizeof(imm), "#%ld", v2);
+                if (a->args && list_len(a->args) >= 2) {
+                    char *o0 = (char*)list_get(a->args, 0);
+                    char *o1 = (char*)list_get(a->args, 1);
+                    list_set(a->args, 0, strdup(dname));
+                    list_set(a->args, 1, strdup(imm));
+                    free(o0); free(o1);
+                }
+                keep[i + 1] = 0;
+                changed = 1;
+                i++;
+                continue;
+            }
+        }
+    }
+    if (changed) {
+        List *nl = make_list();
+        for (int i = 0; i < cnt; i++) {
+            if (keep[i]) list_push(nl, arr[i]);
+            else free_asminstr_simple(arr[i]);
+        }
+        struct __ListNode *node = ((List*)sec->asminstrs)->head;
+        while (node) { struct __ListNode *nxt = node->next; free(node); node = nxt; }
+        free(sec->asminstrs);
+        sec->asminstrs = nl;
+    }
+    free(arr);
+    free(keep);
+}
+
 void c251_encode(C251GenContext* ctx, ObjFile* obj) {
     if (!obj) return;
     (void)ctx;
@@ -3163,23 +3417,8 @@ void c251_encode(C251GenContext* ctx, ObjFile* obj) {
     for (Iter sit = list_iter(obj->sections); !iter_end(sit);) {
         Section *sec = iter_next(&sit);
         if (!sec || sec->kind != SEC_CODE || !sec->asminstrs) continue;
-        peephole_dead_spill(sec);   /* 未读溢出槽的存储删除 (幂等) */
-        peephole_jumps(sec);   /* 贯穿 SJMP / Jcc+SJMP 反转 (幂等) */
-        peephole_arith_short(sec);   /* ADD/SUB #1|2|4 → INC/DEC; CMP #0 → ORL (幂等) */
-        peephole_sfr_rmw(sec);       /* SFR 字节 RMW 16 位序列合并 (幂等) */
-        peephole_sfr_direct(sec);    /* MOV A,#imm;MOV dir,A / RMW → SFR 直接寻址 (幂等) */
-        peephole_far_reload(sec);    /* far 常量地址重复装载消除 (幂等) */
-        peephole_clr_a(sec);         /* MOV A,#0 → CLR A; 重复清零删除 (幂等) */
-        peephole_spill_dup(sec);     /* spill 槽紧邻存-取往返折叠 (幂等) */
-        peephole_dead_spill(sec);    /* 折叠后可能新死槽: 再删一次 (幂等) */
-        peephole_mov_roundtrip(sec); /* MOV Rn,A; MOV A,Rn → MOV Rn,A */
-        peephole_zero_mov(sec);      /* MOV WR,#0 → XRL (标志死时, 4B→2B) */
-        peephole_cmp_reg_a(sec);     /* MOV Rn,A; CMP Rn,#imm → CMP A,#imm */
-        peephole_cjne(sec);          /* CMP A,#imm; JNE L → CJNE A,#imm,L (5B→3B) */
-        peephole_call_saves(sec);    /* call 保存集按本地 callee clobber 裁剪 */
-        peephole_ret_reg(sec);       /* RET 前 <op> WRx; MOV WR6,WRx → 直接写 WR6 */
-        peephole_tail_merge(sec);    /* 分支尾 store+RET 共享 (幂等) */
-        peephole_ret_const_store(sec); /* RET 常量复用已在 WR6 的同值 store (幂等) */
+        /* 迭代 3 轮: 后置规则 (dead_spill/spill_dup/ret_reg) 折叠前一轮刚暴露的机会 */
+        for (int pz = 0; pz < 3; pz++) c251_peephole_section(sec);
         /* rel8 越界降级决策（跨轮次保留）：List<int*> 跳转序号 */
         List *degraded_seqs = make_list();
         for (int round = 0; round < 20; round++) {

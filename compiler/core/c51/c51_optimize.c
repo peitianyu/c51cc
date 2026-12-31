@@ -145,6 +145,93 @@ static void remove_instr(List* instrs, int index) {
     free(node);
 }
 
+/* 解析 `MOV DPTR, #sym` / `MOV DPTR, #(sym + k)` 的 (符号名, 偏移):
+ * 成功返回 true。仅接受 "#name" 或 "#(name + digits)" 两种形态。 */
+static bool parse_dptr_imm_sym(const char* op, char* name, size_t n, int* off) {
+    if (!op || op[0] != '#') return false;
+    const char* p = op + 1;
+    bool paren = false;
+    if (*p == '(') { paren = true; p++; }
+    const char* q = p;
+    while (*q && ((*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z')
+                  || (*q >= '0' && *q <= '9') || *q == '_' || *q == '?')) q++;
+    if (q == p) return false;
+    size_t len = (size_t)(q - p);
+    if (len >= n) return false;
+    memcpy(name, p, len);
+    name[len] = 0;
+    *off = 0;
+    if (!paren) return *q == '\0';
+    /* 期望 " + digits)" 或 ")" */
+    while (*q == ' ') q++;
+    if (*q == ')') return q[1] == '\0';
+    if (*q != '+') return false;
+    q++;
+    while (*q == ' ') q++;
+    if (!(*q >= '0' && *q <= '9')) return false;
+    int v = 0;
+    while (*q >= '0' && *q <= '9') { v = v * 10 + (*q - '0'); q++; }
+    while (*q == ' ') q++;
+    if (*q != ')' || q[1] != '\0') return false;
+    *off = v;
+    return true;
+}
+
+/* 窥孔优化：连续 XDATA 访问的 DPTR 重载 → INC DPTR
+ *   MOV DPTR,#(sym + k) ... MOV DPTR,#(sym + k + 1)
+ * 中间不含标签/跳转/调用, 且没有别的写 DPTR 指令时, 第二条重载可用 INC DPTR
+ * (1 字节, 不改标志) 代替 3 字节的 MOV DPTR,#imm16。 */
+static int peephole_dptr_inc(List* instrs, int start) {
+    if (!instrs || start < 0 || start >= instrs->len) return 0;
+    AsmInstr* ins = (AsmInstr*)list_get(instrs, start);
+    if (!ins || !is_mov(ins)) return 0;
+    const char* dst = get_operand(ins, 0);
+    const char* src = get_operand(ins, 1);
+    if (!dst || !src || strcmp(dst, "DPTR") != 0) return 0;
+    char sym[64]; int off = 0;
+    if (!parse_dptr_imm_sym(src, sym, sizeof(sym), &off) || off <= 0) return 0;
+    /* 向前回溯 DPTR 的取值: 途中的 INC DPTR 记入偏移, 遇到写 DPTR 的指令即判定。
+     * 若回溯得到的基址 + 已有 INC 数 = sym + off - 1, 则本条重载可用 INC DPTR 代替。 */
+    int cur = off;
+    for (int j = start - 1; j >= 0 && j >= start - 32; j--) {
+        AsmInstr* prev = (AsmInstr*)list_get(instrs, j);
+        if (!prev || !prev->op) break;
+        if (is_label_instr(prev) || is_control_transfer_instr(prev)) break;
+        if (strcmp(prev->op, "INC") == 0 && get_operand(prev, 0)
+            && strcmp(get_operand(prev, 0), "DPTR") == 0) {
+            cur--;
+            if (cur < 0) break;
+            continue;
+        }
+        const char* pd = get_operand(prev, 0);
+        bool writes_dptr = pd && (strcmp(pd, "DPTR") == 0 || strcmp(pd, "DPH") == 0
+                                  || strcmp(pd, "DPL") == 0);
+        if (!writes_dptr) continue;
+        if (!is_mov(prev) || strcmp(pd, "DPTR") != 0) break;
+        const char* psrc = get_operand(prev, 1);
+        char psym[64]; int poff = 0;
+        if (!parse_dptr_imm_sym(psrc, psym, sizeof(psym), &poff)) break;
+        if (strcmp(psym, sym) != 0 || poff != cur - 1) break;
+        /* 命中: 重写为 INC DPTR (单操作数) */
+        free(ins->op);
+        ins->op = strdup("INC");
+        if (ins->args) {
+            ListNode* node = ins->args->head;
+            while (node) {
+                ListNode* nxt = node->next;
+                free(node->elem);
+                free(node);
+                node = nxt;
+            }
+            free(ins->args);
+        }
+        ins->args = make_list();
+        list_push(ins->args, strdup("DPTR"));
+        return 1;
+    }
+    return 0;
+}
+
 /* 窥孔优化：MOV A, x; MOV y, A -> MOV y, x (如果之后不立即使用A) */
 static int peephole_mov_chain(List* instrs, int start) {
     if (start + 1 >= instrs->len) return 0;
@@ -4026,6 +4113,8 @@ static void optimize_section(Section* sec) {
             RUN_PEEP(peephole_mov_reg_to_any);
 
             RUN_PEEP(peephole_propagate_reg_imm);
+
+            RUN_PEEP(peephole_dptr_inc);
 
             RUN_PEEP(peephole_mov_chain);
 

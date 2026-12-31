@@ -1067,7 +1067,17 @@ version: 0.5.0
     与 201_multi_static_fptr (static 函数指针 + 跨 TU 同名 static + libc);
     scripts/sim/irsim.py + diff_ir.py + diff_8051.py 同步支持 EXTRA (多 TU 汇聚后
     的 IR 也由独立 IR 仿真器验证)
+  - perf(c51): 连续 XDATA 访问的 DPTR 重载折叠 —— MOV DPTR,#(sym+k+1) 紧跟同符号
+    基址的 DPTR 装载 (中间只有 MOVX/MOV A, 无标签/跳转) 时改写为 INC DPTR
+    (3B → 1B, 不改标志); 回溯时把途中已有的 INC DPTR 计入偏移, 长链可全部折叠
+    (整 suite HEX 字节 36417 → 34893, -4.2%)
+  - perf(c251): 窥孔链迭代 3 轮 + 3 条新规则
+      * 32 位 spill 槽往返折叠 (store hi/lo + reload DR → 删 reload; 及反向删 store)
+      * RET 前 MOVS/MOVZ 重复扩展折叠 (MOVS WRx,Rm; MOVS WR6,Rm; RET → 删第一条)
+      * WR 对合并: MOV WRd,WRs + MOV WRd+2,WRs+2 → MOV DRd,DRs (4B→2B);
+        MOV WRd,#0 + MOV WRd+2,#imm16 → MOV DRd,#imm16 (8B→4B)
+    (c251 suite 代码尺寸 15113 → 15039, Keil 占比 86.0% → 85.6%)
   - 回归: c251 suite 135/135、execute 106/106; c51 suite 135/135、execute 105/105;
     run.py sim 5/5 (functional/diff8051/ir/riscv/periph);
-    examples/quickstart (多文件) 双后端均返回 0x5C; -O0 失败集与 0.4.4 相同
-    (旧版 201_multi_static_fptr 报 linking objects failed, 新版通过)
+    examples/quickstart (多文件) 双后端均返回 0x5C;
+    -O0 失败 c251 13→11 / c51 11→9 (剩余为既有后端 bug 待后续处理)
