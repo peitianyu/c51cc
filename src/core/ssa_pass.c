@@ -301,9 +301,9 @@ static void replace_label_in_terms(Func *f, int old_id, int new_id) {
     }
 }
 
-/* SSA 不变量自检 (C51CC_SSA_CHECK=1): 所有使用值有定义 / phi arm label 是真实前驱 */
+/* SSA 不变量自检 (CC_SSA_CHECK=1, 兼容 C51CC_SSA_CHECK): 所有使用值有定义 / phi arm label 是真实前驱 */
 static void ssa_check_func(Func *f, const char *where) {
-    if (!getenv("C51CC_SSA_CHECK") || !f || !f->blocks) return;
+    if (!cc_getenv("SSA_CHECK") || !f || !f->blocks) return;
     int maxv = max_value_in_func(f) + 2;
     unsigned char *def = calloc((size_t)maxv, 1);
     if (!def) return;
@@ -1205,7 +1205,7 @@ static bool pass_remove_unused_consts(Func *f, Stats *s) {
         for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
             Instr *i = iter_next(&jt);
             if (!i) continue;
-            if (i->op == IROP_CONST && i->dest && (getenv("C51CC_OLD_RUC") ? count_uses(f, i->dest) == 0 : !value_used_effectively(f, i->dest))) {
+            if (i->op == IROP_CONST && i->dest && (cc_getenv("OLD_RUC") ? count_uses(f, i->dest) == 0 : !value_used_effectively(f, i->dest))) {
                 ++s->rm; changed = true; continue; /* drop */
             }
             list_push(keep, i);
@@ -4894,7 +4894,7 @@ static bool pass_block_merge(Func *f, Stats *s) {
     bool changed = false;
     if (!f || !f->blocks) return false;
     rebuild_preds(f);
-    if (getenv("C51CC_MERGE_DEBUG")) {
+    if (cc_getenv("MERGE_DEBUG")) {
         fprintf(stderr, "[merge] start func=%s\n", f->name ? f->name : "?");
         for (Iter _pit = list_iter(f->blocks); !iter_end(_pit);) {
             Block *_pb = iter_next(&_pit);
@@ -4931,7 +4931,7 @@ static bool pass_block_merge(Func *f, Stats *s) {
             }
             b->instrs = nb;
         }
-        if (getenv("C51CC_MERGE_DEBUG"))
+        if (cc_getenv("MERGE_DEBUG"))
             fprintf(stderr, "[merge] func=%s b%ld + t%ld (t->preds=%d t->phis=%d t->instrs=%d)\n",
                     f->name ? f->name : "?", (long)b->id, (long)t->id,
                     t->preds ? t->preds->len : -1, t->phis ? t->phis->len : -1,
@@ -5282,7 +5282,7 @@ static bool pass_const_branch(Func *f, Stats *s) {
         ValueName cond = get_arg(term, 0);
         int64_t val;
         if (!get_const_value(f, cond, &val)) {
-            if (getenv("C51CC_DBG_BR")) {
+            if (cc_getenv("DBG_BR")) {
                 Instr *cd = find_def_instr(f, cond);
             }
             continue;
@@ -6636,12 +6636,12 @@ static bool pass_phi_ret_fold(Func *f, Stats *s) {
 }
 
 static bool pass_skipped(const char *name) {
-    const char *skip = getenv("C51CC_SKIP_PASS");
+    const char *skip = cc_getenv("SKIP_PASS");
     return skip && *skip && strstr(name, skip) != NULL;
 }
 
 static void dump_pass_ssa(Func *f, const char *name) {
-    const char *want = getenv("C51CC_SSA_TRACE");
+    const char *want = cc_getenv("SSA_TRACE");
     if (!want || !*want) return;
     if (strcmp(want, "*") != 0 && strstr(name, want) == NULL) return;
     fprintf(stderr, "\n===== after %s (func %s) =====\n", name, f->name ? f->name : "?");

@@ -1,0 +1,15 @@
+-DCC_ARCH_C251
+-Isrc/core
+src/main.c
+src/core/builtin_libc.c
+src/core/lexer.c
+src/core/obj.c
+src/core/parser.c
+src/core/pp.c
+src/core/ssa.c
+src/core/ssa_pass.c
+src/core/verbose.c
+src/core/c251/c251_encode.c
+src/core/c251/c251_gen.c
+src/core/c251/c251_isel.c
+src/core/c251/c251_output.c

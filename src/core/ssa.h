@@ -104,7 +104,7 @@ typedef struct Func {
     ValueName   sret_ptr;
 } Func;
 
-// 全局变量信息（用于C51代码生成）
+// 全局变量信息（用于后端代码生成）
 typedef struct GlobalVar {
     char        *name;
     Ctype       *type;
@@ -117,7 +117,7 @@ typedef struct GlobalVar {
 
 typedef struct SSAUnit {
     List    *funcs;         // Func* 列表
-    List    *globals;       // GlobalVar* 列表（C51全局变量）
+    List    *globals;       // GlobalVar* 列表（后端全局变量）
 
     /* 顶层 asm 块（来自文件作用域的 __asm__("...");） */
     List    *asm_blocks;    // char* 列表（raw asm text）

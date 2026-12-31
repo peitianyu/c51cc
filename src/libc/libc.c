@@ -1,10 +1,50 @@
-/* builtin libc template (auto-linked on demand by c51cc/c251cc)
- * 由 scripts/gen_builtin_libc.py 生成 src/core/builtin_libc.c 内嵌字符串。
- * 仅编译 #define NEED_<name> 选中的函数, 避免未使用函数引入额外依赖 (putchar 等)。
- * 注意: 后端 ABI 形参寄存器有限 (c251 u16 最多 4 个, c51 每类 3 个), 内部辅助
- * 函数一律使用 <=2 个形参, 多状态走文件级静态变量。 */
-/* c51 2 字节指针无法区分 DATA/CODE/XDATA: 使用无限定 char *, 由同 TU 指针
- * 空间推断根据调用点确定 (内置 libc 与用户源码合并编译)。 */
+/* libc.c — 通用 C 系统库源码 (c51cc / c251cc 共用, 后续 arm / riscv 后端同样复用)
+ *
+ * 两种用法 (同一份源码, 两种链接方式):
+ *   1) 独立编译: 测试 / 仿真 / 用户工程直接把它作为普通源文件与程序一起编译链接;
+ *      未定义任何 NEED_* 宏时自动启用常用函数 (见下方 LIBC_NEED_ALL;
+ *      printf/sprintf 依赖用户的 putchar, 需显式定义 NEED_printf/NEED_sprintf)。
+ *      注意: c51 后端 2 字节指针无法在运行时区分 DATA/CODE/XDATA, 独立编译时
+ *      缺少同 TU 调用点做指针空间推断 (字符串字面量实参可能被当作 DATA 读取),
+ *      因此 c51 优先走第 2 种方式 (按需内嵌同 TU 编译); c251 两种方式均可。
+ *   2) 编译器按需内嵌: scripts/gen_builtin_libc.py 把本文件嵌入
+ *      src/core/builtin_libc.c; main.c 检测到程序引用了某个未定义的标准函数时,
+ *      只生成对应的 "#define NEED_<name> 1", 再与用户源码合并编译, 避免未使用
+ *      函数引入额外依赖 (如 putchar)。
+ *
+ * 约束 (前端/后端通用限制):
+ *  - 后端 ABI 形参寄存器有限 (c251 u16 最多 4 个, c51 每类 3 个), 内部辅助函数
+ *    一律使用 <=2 个形参, 多状态走文件级静态变量。
+ *  - c51 2 字节指针无法区分 DATA/CODE/XDATA: 使用无限定 char *, 由同 TU 指针
+ *    空间推断根据调用点确定 (内置 libc 与用户源码合并编译)。
+ *  - 数组衰减后不能在表达式中直接做指针算术 ("_heap + n" 会崩溃),
+ *    必须先写 "char *b = _heap;" 再写 "b = b + n;"
+ *  - 无变参/无 long long/无 float
+ *  - 堆是裸机 bump 分配器, 无 free (仿真场景足够)
+ *  - 返回类型必须与调用方的声明一致 (如 int *calloc(int, int))
+ */
+#include <stdarg.h>
+
+/* 独立编译 (未指定任何 NEED_*) → 启用除 printf/sprintf 外的全部函数
+ * (printf/sprintf 依赖用户提供的 putchar, 仅在 NEED_printf/NEED_sprintf 显式开启时编译,
+ *  与编译器按需内嵌时的行为一致) */
+#if !defined(NEED_strlen) && !defined(NEED_strcmp) && !defined(NEED_strcpy) && !defined(NEED_strcat)
+#if !defined(NEED_memcpy) && !defined(NEED_memset) && !defined(NEED_memcmp) && !defined(NEED_calloc)
+#if !defined(NEED_malloc) && !defined(NEED_printf) && !defined(NEED_sprintf)
+#define LIBC_NEED_ALL 1
+#define NEED_strlen 1
+#define NEED_strcmp 1
+#define NEED_strcpy 1
+#define NEED_strcat 1
+#define NEED_memcpy 1
+#define NEED_memset 1
+#define NEED_memcmp 1
+#define NEED_calloc 1
+#define NEED_malloc 1
+#endif
+#endif
+#endif
+
 #define LIBC_FMT char *
 #define LIBC_STRPTR char *
 

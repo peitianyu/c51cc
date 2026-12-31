@@ -104,12 +104,12 @@ $(LIB): $(LIB_OBJS)
 debug: $(SRCS) include/sim.h
 	$(CC) -O0 -g -Wall -Wextra -std=c99 $(INCLUDES) $(SRCS) -o $(BIN_DBG)
 
-# 用新二进制跑现有 251 回归（functional + c251_sim + execute）
+# 用新二进制跑现有 251 回归（functional + scripts/run.py suite/execute）
 # 注意: 测试脚本按仓库根目录相对路径工作, 因此先 cd .. 再运行。
 test-251: $(BIN)
 	cd .. && MCS251=$(abspath $(BIN)) $(PYTHON) sim/tests/functional.py
-	cd .. && MCS251=$(abspath $(BIN)) C251CC=$(C251CC) $(PYTHON) scripts/c251/c251_sim.py
-	cd .. && MCS251=$(abspath $(BIN)) C251CC=$(C251CC) $(PYTHON) scripts/c251/execute_runner.py
+	cd .. && MCS251=$(abspath $(BIN)) C251CC=$(C251CC) $(PYTHON) scripts/run.py suite
+	cd .. && MCS251=$(abspath $(BIN)) C251CC=$(C251CC) $(PYTHON) scripts/run.py execute
 
 # 8051 差分测试：C 内核 vs 旧 scripts/sim8051.py（suite + execute）
 test-8051: $(BIN)

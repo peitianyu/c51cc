@@ -178,7 +178,7 @@ const char* isel_get_hi_reg(ISelContext* isel, ValueName val) {
         if (isel->ctx && isel->ctx->value_to_spill) {
             char* k = int_to_key(val);
             sym = (const char*)dict_get(isel->ctx->value_to_spill, k);
-            if (getenv("C51CC_REGDEBUG"))
+            if (cc_getenv("REGDEBUG"))
                 fprintf(stderr, "[isel_get_hi_reg] val=%d sym_from_spill=%s\n", (int)val, sym ? sym : "NULL");
             free(k);
         }
@@ -399,13 +399,13 @@ void c51_emit_asm_text(Section* sec, const char* asm_text) {
 
 void isel_emit(ISelContext* isel, const char* op, const char* arg1, const char* arg2, const char* ssa) {
     if (!isel || !isel->sec) return;
-    if (getenv("C51CC_REGDEBUG") && (
+    if (cc_getenv("REGDEBUG") && (
         (arg1 && strstr(arg1, "spill_5")) ||
         (arg2 && strstr(arg2, "spill_5"))))
         fprintf(stderr, "[isel_emit] sec=%p kind=%d op=%s arg1=%s arg2=%s\n",
                 (void*)isel->sec, (int)isel->sec->kind, op,
                 arg1 ? arg1 : "(null)", arg2 ? arg2 : "(null)");
-    if (getenv("C51CC_REGDEBUG")) {
+    if (cc_getenv("REGDEBUG")) {
         /* Track L12 / LJMP L12 / Lbr_skip_true_6 */
         int track = 0;
         if (op && (strstr(op, "L12") || strstr(op, "Lbr_skip_true_6"))) track = 1;
@@ -974,7 +974,7 @@ void isel_block(ISelContext* isel, Block* block) {
     if (!isel || !block || !block->instrs) return;
     isel->current_block_id = (int)block->id;
 
-    if (getenv("C51CC_REGDEBUG"))
+    if (cc_getenv("REGDEBUG"))
         fprintf(stderr, "[isel_block] entering block %d (instrs=%d)\n",
                 (int)block->id, block->instrs ? block->instrs->len : 0);
 
@@ -1121,20 +1121,20 @@ static unsigned int c51_asm_clobber_mask(C51GenContext* ctx, List* instrs, int s
             mask |= cm;
             continue;
         }
-        if (strcmp(op, "POP") == 0 && a0 && a0[0] >= '0' && a0[0] <= '7' && a0[1] == ' ') {
+        if (strcmp(op, "POP") == 0 && a0 && a0[0] >= '0' && a0[0] <= '7' && a0[1] == '\0') {
             mask |= 1u << (a0[0] - '0');
             continue;
         }
         if (strcmp(op, "MOV") == 0 || strcmp(op, "INC") == 0 || strcmp(op, "DEC") == 0 ||
             strcmp(op, "DJNZ") == 0) {
-            if (a0 && a0[0] == 'R' && a0[1] >= '0' && a0[1] <= '7' && a0[2] == ' ')
+            if (a0 && a0[0] == 'R' && a0[1] >= '0' && a0[1] <= '7' && a0[2] == '\0')
                 mask |= 1u << (a0[1] - '0');
             continue;
         }
         if (strcmp(op, "ADD") == 0 || strcmp(op, "ADDC") == 0 || strcmp(op, "SUBB") == 0 ||
             strcmp(op, "ANL") == 0 || strcmp(op, "ORL") == 0 || strcmp(op, "XRL") == 0 ||
             strcmp(op, "CLR") == 0 || strcmp(op, "SETB") == 0 || strcmp(op, "CPL") == 0) {
-            if (a0 && a0[0] == 'R' && a0[1] >= '0' && a0[1] <= '7' && a0[2] == ' ')
+            if (a0 && a0[0] == 'R' && a0[1] >= '0' && a0[1] <= '7' && a0[2] == '\0')
                 mask |= 1u << (a0[1] - '0');
             continue;
         }

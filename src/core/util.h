@@ -1,5 +1,5 @@
-#ifndef C51CC_UTIL_H
-#define C51CC_UTIL_H
+#ifndef CC_UTIL_H
+#define CC_UTIL_H
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -11,6 +11,22 @@
 #include <wctype.h>
 #endif
 #include "list.h"
+
+/* 通用环境变量读取: 依次查 <name> / CC_<name> / 旧名 C51CC_<name>。
+ * 例: cc_getenv("REGDEBUG") 接受 REGDEBUG / CC_REGDEBUG / C51CC_REGDEBUG。 */
+static inline const char *cc_getenv(const char *name)
+{
+    char buf[64];
+    const char *v;
+    if (!name) return NULL;
+    v = getenv(name);
+    if (v) return v;
+    snprintf(buf, sizeof(buf), "CC_%s", name);
+    v = getenv(buf);
+    if (v) return v;
+    snprintf(buf, sizeof(buf), "C51CC_%s", name);
+    return getenv(buf);
+}
 
 typedef struct {
     char *body;
@@ -87,7 +103,7 @@ static inline char *quote_cstring(char *p)
 }
 
 #ifdef _WIN32
-static inline wchar_t *c51cc_wcsdup_local(const wchar_t *src)
+static inline wchar_t *cc_wcsdup_local(const wchar_t *src)
 {
     size_t len;
     wchar_t *dst;
@@ -101,7 +117,7 @@ static inline wchar_t *c51cc_wcsdup_local(const wchar_t *src)
     return dst;
 }
 
-static inline wchar_t *c51cc_win32_to_wide(const char *text)
+static inline wchar_t *cc_win32_to_wide(const char *text)
 {
     wchar_t *buf;
     int len;
@@ -125,7 +141,7 @@ static inline wchar_t *c51cc_win32_to_wide(const char *text)
     return NULL;
 }
 
-static inline int c51cc_has_wildcard_segment(const wchar_t *segment)
+static inline int cc_has_wildcard_segment(const wchar_t *segment)
 {
     if (!segment) return 0;
     while (*segment) {
@@ -135,7 +151,7 @@ static inline int c51cc_has_wildcard_segment(const wchar_t *segment)
     return 0;
 }
 
-static inline wchar_t *c51cc_normalize_segment_pattern(const wchar_t *segment)
+static inline wchar_t *cc_normalize_segment_pattern(const wchar_t *segment)
 {
     size_t len;
     wchar_t *out;
@@ -161,7 +177,7 @@ static inline wchar_t *c51cc_normalize_segment_pattern(const wchar_t *segment)
     return out;
 }
 
-static inline int c51cc_append_wide_path(wchar_t **path, size_t *cap, const wchar_t *segment, int force_sep)
+static inline int cc_append_wide_path(wchar_t **path, size_t *cap, const wchar_t *segment, int force_sep)
 {
     size_t cur_len;
     size_t seg_len;
@@ -191,7 +207,7 @@ static inline int c51cc_append_wide_path(wchar_t **path, size_t *cap, const wcha
     return 1;
 }
 
-static inline wchar_t *c51cc_resolve_win32_fuzzy_path(const wchar_t *input)
+static inline wchar_t *cc_resolve_win32_fuzzy_path(const wchar_t *input)
 {
     const wchar_t *cursor;
     wchar_t *result;
@@ -225,8 +241,8 @@ static inline wchar_t *c51cc_resolve_win32_fuzzy_path(const wchar_t *input)
         segment[seg_len] = L'\0';
         if (!seg_len) continue;
 
-        if (c51cc_has_wildcard_segment(segment)) {
-            wchar_t *pattern = c51cc_normalize_segment_pattern(segment);
+        if (cc_has_wildcard_segment(segment)) {
+            wchar_t *pattern = cc_normalize_segment_pattern(segment);
             wchar_t search[MAX_PATH * 2];
             WIN32_FIND_DATAW data;
             HANDLE handle;
@@ -251,7 +267,7 @@ static inline wchar_t *c51cc_resolve_win32_fuzzy_path(const wchar_t *input)
 
             do {
                 if (wcscmp(data.cFileName, L".") != 0 && wcscmp(data.cFileName, L"..") != 0) {
-                    actual = c51cc_wcsdup_local(data.cFileName);
+                    actual = cc_wcsdup_local(data.cFileName);
                     break;
                 }
             } while (FindNextFileW(handle, &data));
@@ -262,10 +278,10 @@ static inline wchar_t *c51cc_resolve_win32_fuzzy_path(const wchar_t *input)
                 return NULL;
             }
         } else {
-            actual = c51cc_wcsdup_local(segment);
+            actual = cc_wcsdup_local(segment);
         }
 
-        if (!actual || !c51cc_append_wide_path(&result, &cap, actual, result[0] != L'\0')) {
+        if (!actual || !cc_append_wide_path(&result, &cap, actual, result[0] != L'\0')) {
             free(actual);
             free(result);
             return NULL;
@@ -276,7 +292,7 @@ static inline wchar_t *c51cc_resolve_win32_fuzzy_path(const wchar_t *input)
     return result;
 }
 
-static inline FILE *c51cc_fopen(const char *path, const char *mode)
+static inline FILE *cc_fopen(const char *path, const char *mode)
 {
     FILE *fp;
     wchar_t *wpath;
@@ -286,7 +302,7 @@ static inline FILE *c51cc_fopen(const char *path, const char *mode)
 
     if (!path || !mode) return NULL;
 
-    wpath = c51cc_win32_to_wide(path);
+    wpath = cc_win32_to_wide(path);
     if (!wpath) return fopen(path, mode);
 
     mode_len = strlen(mode);
@@ -297,7 +313,7 @@ static inline FILE *c51cc_fopen(const char *path, const char *mode)
     fp = _wfopen(wpath, wmode);
     resolved = NULL;
     if (!fp && wcschr(wpath, L'?')) {
-        resolved = c51cc_resolve_win32_fuzzy_path(wpath);
+        resolved = cc_resolve_win32_fuzzy_path(wpath);
         if (resolved) fp = _wfopen(resolved, wmode);
     }
     free(resolved);
@@ -306,7 +322,7 @@ static inline FILE *c51cc_fopen(const char *path, const char *mode)
     return fp;
 }
 
-static inline char *c51cc_resolve_path(const char *path)
+static inline char *cc_resolve_path(const char *path)
 {
     wchar_t *wpath;
     wchar_t *resolved = NULL;
@@ -316,17 +332,17 @@ static inline char *c51cc_resolve_path(const char *path)
 
     if (!path) return NULL;
 
-    wpath = c51cc_win32_to_wide(path);
+    wpath = cc_win32_to_wide(path);
     if (!wpath) return strdup(path);
 
     if (wcschr(wpath, L'?')) {
-        resolved = c51cc_resolve_win32_fuzzy_path(wpath);
+        resolved = cc_resolve_win32_fuzzy_path(wpath);
     }
     if (!resolved) {
         if (_wfullpath(fullbuf, wpath, MAX_PATH)) {
-            resolved = c51cc_wcsdup_local(fullbuf);
+            resolved = cc_wcsdup_local(fullbuf);
         } else {
-            resolved = c51cc_wcsdup_local(wpath);
+            resolved = cc_wcsdup_local(wpath);
         }
     }
 
@@ -342,15 +358,15 @@ static inline char *c51cc_resolve_path(const char *path)
     return out;
 }
 #else
-static inline FILE *c51cc_fopen(const char *path, const char *mode)
+static inline FILE *cc_fopen(const char *path, const char *mode)
 {
     return fopen(path, mode);
 }
 
-static inline char *c51cc_resolve_path(const char *path)
+static inline char *cc_resolve_path(const char *path)
 {
     return path ? strdup(path) : NULL;
 }
 #endif
 
-#endif /* C51CC_UTIL_H */
+#endif /* CC_UTIL_H */

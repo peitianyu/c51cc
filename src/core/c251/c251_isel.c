@@ -8010,16 +8010,16 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
     for (int k = 0; k < 7; k++) wr_end[k] = -1;
     int pin_end_global = -1;
     (void)has_backedge;
-    const char *plim = getenv("C51CC_PIN_MAX");
+    const char *plim = cc_getenv("PIN_MAX");
     int pin_max = plim ? atoi(plim) : 24;
     if (has_wide_or_call) pin_max = 1;
     /* 同时活跃的 pinned WR 上限: 至少留 3 个暂存 WR 供块内表达式求值,
      * 否则 7 个 WR 全被跨块值钉死, 每个临时都要 PUSH/POP (0041-queen chk)。 */
-    const char *pres = getenv("C51CC_PIN_RESERVE");
+    const char *pres = cc_getenv("PIN_RESERVE");
     int pin_reserve = pres ? atoi(pres) : 3;
     int pin_active_cap = (pin_reserve < 0) ? npool : npool - pin_reserve;
     if (pin_active_cap < 1) pin_active_cap = 1;
-    const char *plim32 = getenv("C51CC_PIN_DR_MAX");
+    const char *plim32 = cc_getenv("PIN_DR_MAX");
     int pin_max32 = plim32 ? atoi(plim32)
                            : (dr8_pin_ok ? 4 : (dr_pin2_ok ? 2 : 1));
     if (!dr_pin_ok) pin_max32 = 0;

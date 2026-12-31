@@ -81,7 +81,7 @@ def configure_target(name):
             cc = cand if os.path.exists(cand) else os.path.join(ROOT, "scripts", "c251cc.exe")
     ACTIVE_CC = cc
     ACTIVE_LIBC = os.environ.get(
-        "SIM_IR_LIBC", os.path.join(ROOT, "src", "core", "c251", "c251_libc.c"))
+        "SIM_IR_LIBC", os.path.join(ROOT, "src", "libc", "libc.c"))
     MEM_SIZE = TARGET.mem_size
     DATA_BASE = TARGET.data_base
     MMIO_HOLE = TARGET.mmio_hole
@@ -1187,7 +1187,7 @@ def simulate(files, opt="-O1", use_before=False, trace=False, strict=False):
         return None, "PARSE-ERR", str(e)
     missing = find_undefined_calls(funcs)
     if missing:
-        # 系统库: 与 c251_libc.c 多编译单元合并, 库函数获得真实 SSA 定义
+        # 系统库: 与 src/libc/libc.c 多编译单元合并, 库函数获得真实 SSA 定义
         text2, err2 = compile_ssa(files + [ACTIVE_LIBC], opt)
         if text2 is None:
             return None, "RUN-ERR", f"libc 编译失败: {err2.splitlines()[-1] if err2 else ''}"

@@ -1,5 +1,5 @@
-#ifndef C51CC_OBJ_H
-#define C51CC_OBJ_H
+#ifndef CC_OBJ_H
+#define CC_OBJ_H
 
 #include <stdint.h>
 #include <stdio.h>
@@ -78,4 +78,4 @@ int obj_add_reloc(ObjFile *obj, int section, int offset, RelocKind kind, const c
 ObjFile *obj_link(List *objs);
 void print_link_summary(const ObjFile *out);
 
-#endif /* C51CC_OBJ_H */
+#endif /* CC_OBJ_H */

@@ -301,10 +301,12 @@ static bool is_predefined_macro(const char *name)
            strcmp(name, "__STDC__") == 0 ||
            strcmp(name, "__STDC_VERSION__") == 0 ||
            strcmp(name, "__STDC_HOSTED__") == 0 ||
-#ifdef C251CC_BUILD
+#if defined(CC_ARCH_C251)
            strcmp(name, "__C251__") == 0;
-#else
+#elif defined(CC_ARCH_C51)
            strcmp(name, "__C51__") == 0;
+#else
+           false;
 #endif
 }
 
@@ -396,12 +398,11 @@ static char *pp_predefined_macro_expansion(PPContext *ctx, const char *name)
     if (strcmp(name, "__STDC_HOSTED__") == 0) {
         return strdup("0");
     }
-#ifdef C251CC_BUILD
+#if defined(CC_ARCH_C251)
     if (strcmp(name, "__C251__") == 0) {
         return strdup("1");
     }
-#endif
-#ifndef C251CC_BUILD
+#elif defined(CC_ARCH_C51)
     if (strcmp(name, "__C51__") == 0) {
         return strdup("1");
     }
@@ -1057,9 +1058,9 @@ static FILE *open_include_file(PPContext *ctx, const char *filename, char **full
     FILE *fp = NULL;
     char *resolved = NULL;
     
-    fp = c51cc_fopen(filename, "r");
+    fp = cc_fopen(filename, "r");
     if (fp) {
-        resolved = c51cc_resolve_path(filename);
+        resolved = cc_resolve_path(filename);
         *fullpath = resolved ? resolved : strdup(filename);
         return fp;
     }
@@ -1075,9 +1076,9 @@ static FILE *open_include_file(PPContext *ctx, const char *filename, char **full
         char *path = iter_next(&i);
         char buf[1024];
         snprintf(buf, sizeof(buf), "%s/%s", path, filename);
-        fp = c51cc_fopen(buf, "r");
+        fp = cc_fopen(buf, "r");
         if (fp) {
-            resolved = c51cc_resolve_path(buf);
+            resolved = cc_resolve_path(buf);
             *fullpath = resolved ? resolved : strdup(buf);
             return fp;
         }

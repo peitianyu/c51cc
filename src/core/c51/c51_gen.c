@@ -575,9 +575,9 @@ ObjFile *c51_gen(SSAUnit *unit) {
         }
     }
 
-    if (getenv("C51CC_REGDEBUG"))
-        fprintf(stderr, "[c51_gen] C51CC_NO_OPT=%s\n", getenv("C51CC_NO_OPT") ? getenv("C51CC_NO_OPT") : "NULL");
-    if (!getenv("C51CC_NO_OPT")) c51_optimize(ctx, ctx->obj);
+    if (cc_getenv("REGDEBUG"))
+        fprintf(stderr, "[c51_gen] C51CC_NO_OPT=%s\n", cc_getenv("NO_OPT") ? cc_getenv("NO_OPT") : "NULL");
+    if (!cc_getenv("NO_OPT")) c51_optimize(ctx, ctx->obj);
     c51_encode(ctx, ctx->obj);
 
     ObjFile* obj = ctx->obj;
@@ -635,7 +635,7 @@ static int file_exists(const char *path)
     FILE *fp;
 
     if (!path) return 0;
-    fp = c51cc_fopen(path, "rb");
+    fp = cc_fopen(path, "rb");
     if (!fp) return 0;
     fclose(fp);
     return 1;
@@ -648,7 +648,7 @@ static char *read_text_file(const char *path)
     char *buf;
 
     if (!path) return NULL;
-    fp = c51cc_fopen(path, "rb");
+    fp = cc_fopen(path, "rb");
     if (!fp) return NULL;
     if (fseek(fp, 0, SEEK_END) != 0) {
         fclose(fp);

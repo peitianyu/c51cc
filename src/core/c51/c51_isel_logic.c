@@ -1210,7 +1210,7 @@ void emit_ne(ISelContext* isel, Instr* ins, Instr* next) {
 
         /* Compare src1_lo with src2_lo: 寄存器+立即数直接用 CJNE Rn,#imm */
         bool lo_direct = false;
-        if (src1_lo && src1_lo[0]=='R' && src1_lo[1]>='0' && src1_lo[1]<='7' && src1_lo[2]==' ') {
+        if (src1_lo && src1_lo[0]=='R' && src1_lo[1]>='0' && src1_lo[1]<='7' && src1_lo[2]=='\0') {
             if (src2_is_imm) {
                 char imm_str[32];
                 snprintf(imm_str, sizeof(imm_str), "#%d, %s", (int)(imm_val & 0xFF), l_true);
@@ -1242,7 +1242,7 @@ void emit_ne(ISelContext* isel, Instr* ins, Instr* next) {
 
         /* Compare src1_hi with src2_hi */
         bool hi_direct = false;
-        if (src1_hi && src1_hi[0]=='R' && src1_hi[1]>='0' && src1_hi[1]<='7' && src1_hi[2]==' ') {
+        if (src1_hi && src1_hi[0]=='R' && src1_hi[1]>='0' && src1_hi[1]<='7' && src1_hi[2]=='\0') {
             if (src2_is_imm) {
                 char imm_str[32];
                 snprintf(imm_str, sizeof(imm_str), "#%d, %s", (int)((imm_val >> 8) & 0xFF), l_true);
@@ -1273,7 +1273,7 @@ void emit_ne(ISelContext* isel, Instr* ins, Instr* next) {
         int src1_lo_tmp = -1;
         const char* src1_lo = save_acc_operand_for_cmp(isel, isel_get_lo_reg(isel, src1), &src1_lo_tmp);
         bool lo_direct8 = false;
-        if (src2_is_imm && src1_lo && src1_lo[0]=='R' && src1_lo[1]>='0' && src1_lo[1]<='7' && src1_lo[2]==' ') {
+        if (src2_is_imm && src1_lo && src1_lo[0]=='R' && src1_lo[1]>='0' && src1_lo[1]<='7' && src1_lo[2]=='\0') {
             char imm_str[32];
             snprintf(imm_str, sizeof(imm_str), "#%d, %s", (int)(imm_val & 0xFF), l_true);
             isel_emit(isel, "CJNE", src1_lo, imm_str, NULL);

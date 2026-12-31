@@ -1,5 +1,5 @@
-#ifndef C51CC_LIST_H
-#define C51CC_LIST_H
+#ifndef CC_LIST_H
+#define CC_LIST_H
 
 #include <stdbool.h>
 #include <stdlib.h>
@@ -211,4 +211,4 @@ static inline void list_clear(List *list)
 }
 
 
-#endif /* C51CC_LIST_H */
+#endif /* CC_LIST_H */

@@ -3016,7 +3016,7 @@ static int peephole_thread_cond_jump(List* instrs, int start) {
         snprintf(cjne_target_buf, sizeof(cjne_target_buf), "%s", t);
         size_t tl = strlen(cjne_target_buf);
         while (tl > 0 && (cjne_target_buf[tl-1] == ' ' || cjne_target_buf[tl-1] == '	'))
-            cjne_target_buf[--tl] = ' ';
+            cjne_target_buf[--tl] = '\0';
         target = cjne_target_buf;
     } else {
         target = (const char*)list_get(ins->args, ins->args->len - 1);
@@ -3836,8 +3836,8 @@ static int eliminate_redundant_mov_const(List* instrs) {
  *   -> 把旧 b 存入 spill -> 把结果余数搬回 R2/R3 -> SJMP
  * 改为直接用 R4/R5 作为 b phi (mod 余数天然在 R4/R5), 每次迭代只需
  * 读 a, 存旧 b, 调用, 跳回; 并在序言省略 b 的寄存器搬运。 */
-static int gf3(int l){ if(getenv("C51CC_G3DBG")) fprintf(stderr,"GF%d ",l); return 0; }
-static int go3(int l){ if(getenv("C51CC_G3DBG")) fprintf(stderr,"GO%d ",l); return 1; }
+static int gf3(int l){ if(cc_getenv("G3DBG")) fprintf(stderr,"GF%d ",l); return 0; }
+static int go3(int l){ if(cc_getenv("G3DBG")) fprintf(stderr,"GO%d ",l); return 1; }
 static int peephole_gcd_mod_loop(List* instrs, int start) {
     if (!instrs || start < 2 || start + 18 > instrs->len) return gf3(__LINE__);
     AsmInstr* l0 = (AsmInstr*)list_get(instrs, start);
@@ -3959,7 +3959,7 @@ static void optimize_section(Section* sec) {
         for (int i = 0; i < sec->asminstrs->len; i++) {
             int removed = 0;
             /* 调试用: C51CC_SKIP_PEEP=peephole_xxx 跳过指定窥孔优化 */
-#define RUN_PEEP(_fn) do { const char *_skip = getenv("C51CC_SKIP_PEEP"); \
+#define RUN_PEEP(_fn) do { const char *_skip = cc_getenv("SKIP_PEEP"); \
              if (!(_skip && *_skip && strstr(#_fn, _skip))) { \
                  removed = _fn(sec->asminstrs, i); \
                  if (removed) { changed = 1; continue; } \
@@ -4074,8 +4074,8 @@ void c51_optimize(C51GenContext* ctx, ObjFile* obj)
     (void)obj;
     g_c51_opt_ctx = ctx;
     if (!obj || !obj->sections) return;
-    if (getenv("C51CC_REGDEBUG"))
-        fprintf(stderr, "[c51_optimize] called (C51CC_NO_OPT=%s)\n", getenv("C51CC_NO_OPT") ? getenv("C51CC_NO_OPT") : "NULL");
+    if (cc_getenv("REGDEBUG"))
+        fprintf(stderr, "[c51_optimize] called (C51CC_NO_OPT=%s)\n", cc_getenv("NO_OPT") ? cc_getenv("NO_OPT") : "NULL");
 
     // 对每个节执行窥孔优化（仅对含有 asminstrs 的节）
     for (int i = 0; i < obj->sections->len; i++) {

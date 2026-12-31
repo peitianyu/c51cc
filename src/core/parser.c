@@ -574,7 +574,7 @@ static Ctype *make_ptr_type(Ctype *ctype)
     Ctype *r = malloc(sizeof(Ctype));
     r->type = CTYPE_PTR;
     r->ptr = ctype;
-#ifdef C251CC_BUILD
+#if defined(CC_ARCH_C251)
     /* C251 far 指针 (ctype_data==7): 内部用 4 字节 (24 位地址 + 高字节 0)
      * 保存/传递; 指向 far 指针对象的指针本身仍是普通 2 字节 EDATA 指针。 */
     CtypeAttr ca = get_attr(ctype ? ctype->attr : 0);
@@ -2418,7 +2418,7 @@ static Ast *read_decl_multi(Ctype *ctype, Token first_name)
         base_ctype = base_ctype->ptr;
         first_ptr_depth++;
     }
-    /* c51cc 把 const/volatile 限定符放在指针节点上; 剥指针时传回基类型,
+    /* 前端把 const/volatile 限定符放在指针节点上; 剥指针时传回基类型,
      * 使 `const char *x, *y` 的 y 也带 const */
     if (first_ptr_depth > 0 && base_ctype) {
         union { CtypeAttr c_attr; int i_attr; } ba_u = {0}, ca_u = {0}, nb_u = {0};
@@ -2938,7 +2938,7 @@ static Ast *read_func_def(Ctype *rettype, char *fname)
     List *params = read_params();
     int fn_variadic = last_params_variadic;
 
-    /* C51 标准中断语法: void f(void) interrupt N [using M] { } — 参数后后缀 */
+    /* 8051/MCS-251 中断语法: void f(void) interrupt N [using M] { } — 参数后后缀 */
     int isr_id = -1;
     int bank_id = -1;
     Token nxt = peek_token();

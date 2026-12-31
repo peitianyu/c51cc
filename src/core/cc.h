@@ -1,12 +1,21 @@
 #ifndef CC_H
 #define CC_H
 
+/* 调试开关: CC_DEBUG 为主, 兼容旧宏 C51CC_DEBUG */
+#if defined(C51CC_DEBUG) && !defined(CC_DEBUG)
+#define CC_DEBUG C51CC_DEBUG
+#endif
+#ifndef CC_DEBUG
+#define CC_DEBUG 0
+#endif
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <assert.h>
 #include "dict.h"
 #include "list.h"
 #include "util.h"
+#include "arch.h"
 
 enum TokenType {
     TTYPE_NULL,
@@ -110,7 +119,7 @@ typedef struct __CtypeAttr {
     int ctype_static        : 1;
     int ctype_extern        : 1;
     int ctype_unsigned      : 1;
-    int ctype_register      : 1; /* NOTE: c51中使用这个关键词申明sfr, sfr16, sbit */ 
+    int ctype_register      : 1; /* 8051/MCS-251: 用 register 关键字声明 sfr/sfr16/sbit */ 
     unsigned int ctype_data : 3; /* NONE, DATA, IDATA, PDATA, XDATA, EDATA, CODE */
     int ctype_typedef       : 1; 
 
@@ -335,7 +344,7 @@ extern void pp_global_free(void);
 #define error(...) errorf(__FILE__, __LINE__, __VA_ARGS__)
 static inline void errorf(char *file, int line, char *fmt, ...)
 {
-    #if C51CC_DEBUG
+    #if CC_DEBUG
     fprintf(stderr, "%s:%d: ", file, line);
     #else 
     TokenInfo info = get_current_token_info();

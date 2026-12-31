@@ -1,5 +1,5 @@
-#ifndef C51CC_DICT_H
-#define C51CC_DICT_H
+#ifndef CC_DICT_H
+#define CC_DICT_H
 
 #include <stdlib.h>
 #include <string.h>
@@ -144,4 +144,4 @@ static inline void *dict_parent(Dict *dict)
     return r;
 }
 
-#endif /* C51CC_DICT_H */
+#endif /* CC_DICT_H */

@@ -256,7 +256,7 @@ static Symbol *find_symbol_by_name(ObjFile *obj, const char *name)
         Symbol *sym = iter_next(&it);
         if (sym && sym->name && name && !strcmp(sym->name, name)) return sym;
     }
-    /* C51 约定：asm 中的 _func 对应符号表中的 func (SYM_FUNC)
+    /* 后端约定：asm 中的 _func 对应符号表中的 func (SYM_FUNC)
      * 如果带 _ 前缀未找到，则尝试去掉前缀匹配函数符号 */
     if (name && name[0] == '_') {
         for (Iter it = list_iter(obj->symbols); !iter_end(it);) {

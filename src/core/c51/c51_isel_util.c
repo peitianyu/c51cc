@@ -378,7 +378,7 @@ void emit_load_symbol_byte(ISelContext* isel, const char* sym, int offset, const
     char* ssa = instr_to_ssa_str(ins);
     format_symbol_byte_ref(ref, sizeof(ref), sym, offset);
 
-    if (getenv("C51CC_REGDEBUG") && strstr(sym, "spill"))
+    if (cc_getenv("REGDEBUG") && strstr(sym, "spill"))
         fprintf(stderr, "[emit_load_sym] sym=%s off=%d dst=%s sec=%d ref=%s\n",
                 sym, offset, dst, (int)sym_sec, ref);
 

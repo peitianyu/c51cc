@@ -6,9 +6,9 @@
 
 ## 特性
 
-- **双后端共用一套前端与 SSA 优化流水线**
-  - `c51cc`：8051 后端（`-DC251CC_BUILD` 未定义）
-  - `c251cc`：MCS-251 Source Mode 后端（`-DC251CC_BUILD`），语法兼容 Keil C251（`sfr`/`sbit`、`interrupt N`、存储类型限定符、`far` 指针等）
+- **双后端共用一套前端与 SSA 优化流水线**（`src/core/arch.h` 用 `CC_ARCH_C51` / `CC_ARCH_C251` 选择后端，后续可扩展 arm / riscv）
+  - `c51cc`：8051 后端（默认 `CC_ARCH_C51`）
+  - `c251cc`：MCS-251 Source Mode 后端（`-DCC_ARCH_C251`，兼容旧宏 `-DC251CC_BUILD`），语法兼容 Keil C251（`sfr`/`sbit`、`interrupt N`、存储类型限定符、`far` 指针等）
 - **完整编译流水线**：预处理器 → 词法/语法分析 → AST → SSA 构造 → SSA 优化 → 指令选择与寄存器分配 → 窥孔优化 → 汇编/目标文件/链接 → Intel HEX
 - **SSA 优化**：常量折叠/传播、全局值编号 (GVN/CSE)、phi 折叠与 phi-store 下沉、循环旋转、地址计算下沉、跨块 load CSE、DFS 块布局、死代码/死溢出槽删除等
 - **C251 后端**
@@ -43,15 +43,17 @@
 
 ```
 src/
-  main.c                 CLI 入口：预处理、解析、SSA、优化、后端、链接、输出
-  core/
+  main.c                 CLI 入口：参数（含 @list.txt 响应文件）、预处理、解析、SSA、优化、后端、链接、输出
+  core/                  多后端共用的前端 / SSA / 目标文件模块（arch.h 选择后端架构）
     pp.c                 C 预处理器 (#include/#define/条件编译等)
     lexer.c parser.c     词法与语法分析、类型系统、AST
     ssa.c ssa.h          AST → SSA 构造
     ssa_pass.c           SSA 优化 pass 流水线
     obj.c obj.h          段/符号/重定位/对象链接（含 vector gap 记录）
+    builtin_libc.c       由 src/libc/libc.c 生成的内嵌字符串（按需自动补链）
     c51/                 8051 后端（isel / 编码 / 窥孔 / 全局变量 / 目标输出）
     c251/                MCS-251 后端（isel / 编码 / 窥孔 / 库例程 / 启动与 HEX）
+  libc/libc.c            通用系统库源码（c51cc / c251cc 共用；独立编译或按需内嵌）
   minitest_end.c, core/minitest.h   内置单元测试框架
 sim/                     统一指令级仿真器（8051 / MCS-251 / RISC-V，C99）
 test/
@@ -60,18 +62,23 @@ test/
   ssa/                   多文件/SSA 专项测试
   stc32g/                STC32G 硬件相关测试
 scripts/
-  build_compiler.bat     Windows 构建脚本（TCC）
-  build.sh               Linux 构建脚本（TCC）
-  c251/                  C251 测试运行器与 Keil 尺寸对比
-  c51/                   C51 Keil 尺寸对比
-  run_suite.py suite_check.py sim8051.py   C51 回归脚本与仿真
+  c51cc.list c251cc.list 编译器源文件列表（@list 响应文件）
+  build_compiler.bat     Windows 构建脚本（TCC，使用 scripts\*.list）
+  build.sh               Linux 构建脚本（gcc/tcc，使用 scripts/*.list）
+  run.py                 统一测试运行器（suite/execute × c51/c251）
+  keil_compare.py        统一 Keil 对比（--arch c51|c251，尺寸/指令数，--size）
+  c251_simdis.py         C251 source-mode 反汇编器（调试辅助）
+  gen_builtin_libc.py    由 src/libc/libc.c 生成 src/core/builtin_libc.c
+  sim8051.py sim8051_native.py   旧 8051 Python 解释器（差分 oracle / 回退）
 docs/                    设计文档、Keil golden 记录、寄存器分配参考
 version.txt              版本与各轮优化记录
 ```
 
 ## 构建
 
-编译器本体只依赖标准 C99 库，没有第三方依赖。
+编译器本体只依赖标准 C99 库，没有第三方依赖。源文件列表在
+`scripts/c51cc.list` / `scripts/c251cc.list`（`@list` 响应文件，gcc / clang / tcc
+以及本编译器自身都支持），新增源文件只需改列表。
 
 ### Windows（TCC）
 
@@ -80,21 +87,27 @@ scripts\build_compiler.bat c251cc.exe
 scripts\build_compiler.bat c51cc.exe
 ```
 
-> 后端分支按输出文件名判定：含 `c251cc.exe` 时链接 C251 后端，其他（如 `c51cc.exe`）链接 8051 后端。
+> 后端分支按输出文件名判定：含 `c251cc.exe` 时用 `scripts\c251cc.list`（`-DCC_ARCH_C251`），
+> 其他（如 `c51cc.exe`）用 `scripts\c51cc.list`。旧宏 `-DC251CC_BUILD` 仍被兼容。
 
 ### Linux（gcc）
 
 ```bash
-# C251 编译器
-gcc -O1 -DC251CC_BUILD -Isrc/core -o c251cc \
-    src/main.c src/core/*.c $(ls src/core/c251/*.c | grep -v c251_libc.c)
+scripts/build.sh                       # 构建 .tmp/build/c51cc 与 .tmp/build/c251cc
+CC=tcc scripts/build.sh                # 用 tcc 构建
+scripts/build.sh c251cc                # 只构建 C251 编译器
 
-# 8051 编译器
-gcc -O1 -Isrc/core -o c51cc \
-    src/main.c src/core/*.c src/core/c51/*.c
+# 等价的手工命令（仓库根目录）
+gcc -O1 @scripts/c51cc.list  -o c51cc
+gcc -O1 @scripts/c251cc.list -o c251cc
 ```
 
-> `src/core/c251/c251_libc.c` 是供编译器编译消费的 C251 系统库源码，不链接进编译器二进制。
+> `src/libc/libc.c` 是 c51cc / c251cc 共用的系统库源码（未定义 `NEED_*` 时启用常用函数，
+> 既可独立编译链接，也被 `scripts/gen_builtin_libc.py` 内嵌进编译器按需补链），
+> 不链接进编译器二进制。修改后需重新运行 `python scripts/gen_builtin_libc.py`。
+> 编译多个源文件时，若某个文件引用了标准函数而另一个输入文件（如 `src/libc/libc.c`）
+> 已定义它，编译器不会再重复内嵌内置 libc。c51 因 2 字节指针无法区分 DATA/CODE/XDATA，
+> 推荐依赖自动补链（同 TU 合并编译）而不是独立传入 `libc.c`。
 
 ### 仿真器
 
@@ -132,6 +145,26 @@ c251cc -ssa main.c                         # 优化前后 SSA
 c251cc -ast main.c                         # AST
 c251cc -O0 -O1 -O2 ...                     # 优化级别（默认 O1）
 c251cc -Iinclude -O1 -hex -o app.hex main.c util.c   # 多文件编译与链接
+c251cc @project.list                                  # 从响应文件读参数（见下）
+```
+
+### 响应文件 `@list.txt`
+
+参数以 `@<file>` 开头时，编译器把该文件内容按空白分隔展开成命令行参数（类似 tcc/gcc 的
+`@file`），文件内路径相对当前工作目录：
+
+```
+# project.list — '#' 到行尾为注释，支持 "带空格 路径" 引号，@ 可嵌套
+-O1
+-Isrc/core
+-o out/app.hex
+src/main.c
+src/util.c
+```
+
+```bash
+c251cc @project.list
+c251cc @scripts/c251cc.list -o c251cc     # 自举: 用本编译器构建自身源文件列表
 ```
 
 运行 HEX 并查看 CPU 状态：
@@ -148,51 +181,42 @@ sim/c51sim -bios app.hex -d cpu -D dump.log --cycles 5000000
 
 ## 测试
 
-### C251 回归套件
+统一测试运行器 `scripts/run.py`（suite / execute × c51 / c251 双后端）：
 
-`test/suite` 的期望值约定：源码注释 `/* EXPECT N */` 或 `return EXPR; /* N */`，返回寄存器默认为 WR6 (`R6:R7` 大端)，硬件测试风格默认期望返回 0。
+- `test/suite`：源码注释 `/* EXPECT N */` 或 `return EXPR; /* N */` 断言返回值，
+  返回寄存器默认 WR6 (`R6:R7` 大端)，硬件测试风格默认期望返回 0
+- `test/execute`：`main` 返回 0 表示通过
+- c251 用 `sim/c51sim` (MCS-251) 仿真，c51 用 `sim/c51sim --arch 8051` 仿真
+- 工具自动探测 `.tmp/build/{c51cc,c251cc}` 与 `sim/c51sim`，
+  可用 `C51CC` / `C251CC` / `MCS251` 环境变量覆盖
 
 ```bash
-# 全量 suite（需要先构建 c251cc 和 sim/c51sim；可用 C251CC / MCS251 环境变量指定路径）
-python scripts/c251/c251_sim.py
-python scripts/c251/c251_sim.py test/suite/112_long_stress.c
-python scripts/c251/c251_sim.py --filter "1[0-2]"
-python scripts/c251/c251_sim.py --ret-reg A     # 断言 8 位返回值 (A)
+python scripts/run.py                          # c251 suite（默认）
+python scripts/run.py execute                  # c251 execute 功能测试
+python scripts/run.py --arch c51 suite         # 8051 后端 suite
+python scripts/run.py --arch c51 execute       # 8051 后端 execute
+python scripts/run.py 112_long_stress          # 按名字过滤（子串）
+python scripts/run.py --filter "1[0-2]"        # 正则过滤
+python scripts/run.py --ret-reg A              # 断言 8 位返回值 (A 寄存器, c251)
+python scripts/run.py execute 0001 --O0 --limit 20 --report
+python scripts/run.py --include-slow           # 包含慢基线 (0041-queen 等)
 ```
 
-### C251 功能测试
+### Keil 对比
 
-`test/execute` 中每个测试 `main` 返回 0 表示通过：
-
-```bash
-python scripts/c251/execute_runner.py            # 全量
-python scripts/c251/execute_runner.py 0001       # 前缀过滤
-python scripts/c251/execute_runner.py --O0       # 指定优化级别
-python scripts/c251/execute_runner.py --limit 20
-```
-
-> `scripts/c251/*.py` 默认自动优先当前仓库的 `sim/c51sim` 与 `.tmp/build/c251cc`，找不到时回退到 `scripts/c251cc(.exe)`；也可用 `MCS251` / `C251CC` 环境变量覆盖。
-
-### Keil 尺寸对比
-
-需要本机安装 Keil C251（`C251.EXE`、`L251.EXE`）；脚本自动探测 Windows `C:\Keil_v5\C251\BIN` 与 WSL `/mnt/c/Keil_v5/C251/BIN`（可用 `KEIL_C251` / `KEIL_L251` 覆盖路径）；Keil 不可用时脚本会优雅跳过：
+需要本机安装 Keil C251 / C51；脚本自动探测 Windows `C:\Keil_v5\{C251,C51}\BIN`
+与 WSL `/mnt/c/Keil_v5/...`（可用 `KEIL_C251` / `KEIL_L251` / `KEIL_OH251` /
+`KEIL_C51` / `KEIL_A51` / `KEIL_BL51` / `KEIL_OH51` 覆盖路径）；
+Keil 不可用时优雅跳过：
 
 ```bash
-python scripts/c251/keil_size_compare.py          # C251 suite + execute 尺寸
-python scripts/c251/keil_size_compare.py suite
-python scripts/c251/keil_size_compare.py --limit 20
-
-# 8051 后端 vs Keil C51：代码尺寸 + sim8051 执行指令数对比
-python scripts/c51/keil_compare.py                # suite + execute
-python scripts/c51/keil_compare.py suite --limit 20
-```
-
-### 8051 后端 / 其它测试
-
-```bash
-python scripts/suite_check.py .tmp/build/c51cc     # suite 返回值快速检查
-python scripts/run_suite.py --suite-only            # 8051 完整回归（含 Keil/sim8051 对比）
-python scripts/regress8051.py                       # 8051 回归辅助
+python scripts/keil_compare.py                     # c251 suite + execute (尺寸 + 指令数 + 返回值)
+python scripts/keil_compare.py suite --limit 20
+python scripts/keil_compare.py --arch c51          # 8051 后端 vs Keil C51
+python scripts/keil_compare.py --arch c51 suite --limit 20
+python scripts/keil_compare.py --size              # 只比代码尺寸 (cc -O1/-O2 vs Keil code)
+python scripts/keil_compare.py 127 0042            # 按名字过滤
+python scripts/keil_compare.py --no-cache          # 忽略 .tmp/c251_keil_cache.json
 ```
 
 仿真器测试见 [sim/README.md](sim/README.md)（`make -C sim test-all`）。

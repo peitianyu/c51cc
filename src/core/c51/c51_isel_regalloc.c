@@ -1,4 +1,4 @@
-﻿#include "c51_isel_regalloc.h"
+#include "c51_isel_regalloc.h"
 #include "c51_isel_internal.h"
 #include <stdlib.h>
 #include <string.h>
@@ -170,7 +170,7 @@ static int get_value_interval_size(C51GenContext* genctx, Func* func, ValueName 
 void linscan_compute_intervals(LinearScanContext* lsc, Func* func, C51GenContext* genctx) {
     if (!lsc || !func) return;
     (void)genctx;
-    int dbg = getenv("C51CC_REGDEBUG") != NULL;
+    int dbg = cc_getenv("REGDEBUG") != NULL;
 
     const int kMaxValue = 1000000;
     lsc->interval_count = 0;
@@ -1045,7 +1045,7 @@ static void second_pass_allocate_spills(LinearScanContext* lsc, C51GenContext* g
 /* 执行线性扫描寄存器分配 */
 void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
     if (!lsc || !genctx) return;
-    int dbg = getenv("C51CC_REGDEBUG") != NULL;
+    int dbg = cc_getenv("REGDEBUG") != NULL;
     
     /* 创建排序数组 */
     lsc->sorted_intervals = malloc(sizeof(int) * lsc->interval_count);
@@ -1380,7 +1380,7 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
     }
 
     /* DEBUG: print interval allocations */
-    if (genctx && genctx->current_func && getenv("C51CC_REGDEBUG")) {
+    if (genctx && genctx->current_func && cc_getenv("REGDEBUG")) {
         fprintf(stderr, "[regalloc] func=%s intervals=%d\n",
             genctx->current_func->name ? genctx->current_func->name : "?",
             lsc->interval_count);

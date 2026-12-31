@@ -987,3 +987,27 @@ version: 0.4.2 (c251 常量折叠正确性 + 全局常量转发/死存储消除 
     23_func_recursive/126_signed_divmod/132_struct_value/18_nested_loop/
     82_printf_chain/112_long_stress/124_xdata_dyn_index;
     execute 0042-prime/0057-duff (0041-queen 需更大周期预算未测)
+
+version: 0.4.3 (通用 libc + @list 响应文件 + src 通用化, 2026-12-31)
+  - 通用 libc: 新增 src/libc/libc.c 作为 c51cc / c251cc 共用系统库源码
+    (未定义 NEED_* 时启用常用函数; printf/sprintf 依赖 putchar, 需显式 NEED_*),
+    删除 src/core/c251/c251_libc.c 与 docs/builtin_libc.template.c;
+    scripts/gen_builtin_libc.py 直接内嵌 libc.c -> src/core/builtin_libc.c;
+    多输入单元先收集所有单元定义再决定内置 libc 补链 (显式传入 libc.c 不再重复定义);
+    sim/ir/irsim.py 与各 runner 的 libc 路径统一为 src/libc/libc.c
+  - @list.txt 响应文件: CLI 支持 @<file> 展开 (空白分隔、引号、# 注释、嵌套 @);
+    新增 scripts/c51cc.list / scripts/c251cc.list 编译器源文件列表;
+    scripts/build.sh 与 build_compiler.bat 改用 @list (gcc/tcc 均支持)
+  - src/ 通用化: 新增 src/core/arch.h (CC_ARCH_C51 / CC_ARCH_C251, 兼容 C251CC_BUILD);
+    c51cc_* 辅助函数更名 cc_* (fopen/resolve_path 等), 头文件保护宏 CC_*_H;
+    c51_builtin_libc_src -> cc_builtin_libc_src; 环境变量统一走 cc_getenv
+    (CC_* 优先, 兼容旧 C51CC_*); 清理 c51 专属注释与源码内裸 NUL / UTF-8 BOM
+  - scripts 精简: 删除 scripts/build.bat / regress8051.py 与 aarch64 旧二进制
+    (c51cc / c51cc_clang / c51cc_gcc); 旧 run_suite.py / suite_check.py /
+    c251/{c251_sim,execute_runner,keil_compare,keil_size_compare}.py /
+    c51/keil_compare.py 合并为两个统一脚本:
+      scripts/run.py          suite/execute x c51/c251 (sim/c51sim 仿真)
+      scripts/keil_compare.py --arch c51|c251, --size (O1/O2 尺寸)
+    c251/c251_simdis.py 提到 scripts/c251_simdis.py; sim/Makefile 同步
+  - 回归: c251 suite 133/133、execute 106/106、c51 suite 133/133、
+    diff_8051 133+104、IR oracle 240 用例 0 差异
