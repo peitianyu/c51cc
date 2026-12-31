@@ -68,10 +68,24 @@ def py_run(hexf):
     return ret, to, cpu
 
 
+def extra_sources(src):
+    """多文件用例: 源码注释 /* EXTRA: b.c */ 声明同用例的其它翻译单元"""
+    try:
+        text = open(src, encoding='utf-8', errors='replace').read()
+    except OSError:
+        return []
+    base = os.path.dirname(src)
+    out = []
+    for m in re.finditer(r"/\*\s*EXTRA:\s*([^*]*?)\s*\*/", text):
+        for nm in m.group(1).split():
+            out.append(os.path.join(base, nm))
+    return out
+
+
 def check_file(src):
     name = os.path.basename(src)[:-2]
     hexf = os.path.join(TMP, name + '.hex')
-    r = subprocess.run([CC, '-O1', '-hex', '-o', hexf, src],
+    r = subprocess.run([CC, '-O1', '-hex', '-o', hexf, src] + extra_sources(src),
                        capture_output=True, text=True, errors='replace', timeout=120)
     if r.returncode != 0:
         return 'COMPILE-ERR', ''

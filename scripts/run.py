@@ -4,6 +4,8 @@
 
 suite:   test/suite/*.c   按源码注释断言返回值
          (/* EXPECT N */ 或 return EXPR; /* N */; 无注释的硬件风格用例期望 0)
+         多文件用例用注释 /* EXTRA: b.c */ 声明同用例的其它翻译单元
+         (路径相对用例所在目录), 编译器将其汇聚到单一 IR 一起编译
 execute: test/execute/*.c main 返回 0 = 通过
 sim:     仿真器测试套件 (functional / diff8051 / ir / riscv / periph)
 
@@ -124,22 +126,33 @@ def parse_retreg(src_text):
     return m.group(1) if m else None
 
 
+def parse_extra(src_text, base_dir):
+    """多文件用例: 注释  声明同一用例的其它翻译单元
+    (路径相对用例所在目录)。汇聚到单一 IR (whole-program) 后一起编译。"""
+    out = []
+    for m in re.finditer(r"/\*\s*EXTRA:\s*([^*]*?)\s*\*/", src_text):
+        for name in m.group(1).split():
+            out.append(os.path.join(base_dir, name))
+    return out
+
+
 # ── 编译 / 仿真 ────────────────────────────────────────────
-def compile_c(cc, opt, src, outdir):
-    """编译单个 .c → hex 路径; 失败返回 (None, 错误文本)。
+def compile_c(cc, opt, src, outdir, extra=None):
+    """编译 .c (及 extra 声明的其它翻译单元) → hex 路径; 失败返回 (None, 错误文本)。
     未定义标准库函数 (unknown symbol) 时附加通用系统库 compiler/libc/libc.c 重试。"""
     hexf = os.path.join(outdir, os.path.splitext(os.path.basename(src))[0] + '.hex')
+    sources = [src] + list(extra or [])
 
-    def run(sources):
-        return subprocess.run([cc, opt, '-hex', '-o', hexf] + sources,
+    def run(srcs):
+        return subprocess.run([cc, opt, '-hex', '-o', hexf] + srcs,
                               capture_output=True, text=True, encoding='utf-8',
                               errors='replace', timeout=180)
 
-    r = run([src])
+    r = run(sources)
     if r.returncode != 0 and os.path.exists(LIBC):
         err = (r.stderr or '') + (r.stdout or '')
         if 'unknown abs target' in err or 'unknown symbol' in err:
-            r2 = run([src, LIBC])
+            r2 = run(sources + [LIBC])
             if r2.returncode == 0:
                 r = r2
     if r.returncode != 0:
@@ -247,7 +260,8 @@ def run_suite(args):
                     rows.append((bn, 'SKIP', '', ''))
                     skip += 1
                     continue
-            hexf, cerr = compile_c(cc, args.opt, src, workdir)
+            hexf, cerr = compile_c(cc, args.opt, src, workdir,
+                                   parse_extra(txt, os.path.dirname(src)))
             if hexf is None:
                 print('FAIL %-40s 编译错误: %s' % (bn, last_line(cerr)))
                 rows.append((bn, 'FAIL', 'compile', last_line(cerr)))
@@ -282,7 +296,9 @@ def run_execute(args):
     with tempfile.TemporaryDirectory(prefix='ccexec_') as workdir:
         for src in files:
             t = os.path.basename(src)[:-2]
-            hexf, cerr = compile_c(cc, args.opt, src, workdir)
+            extra = parse_extra(open(src, encoding='utf-8', errors='replace').read(),
+                                os.path.dirname(src))
+            hexf, cerr = compile_c(cc, args.opt, src, workdir, extra)
             if hexf is None:
                 err = cerr or ''
                 cat = 'ERR'

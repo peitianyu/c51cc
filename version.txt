@@ -1050,3 +1050,24 @@ version: 0.4.4 (工程布局整理: compiler/ + sim/ 独立工程, @list 进工�
     ssa_pass.c ptr_off_chain 误把 long* 传给 get_const_value(int64_t*) 修正
     (Win64 long=4 字节会写越界); examples/quickstart 增加 run.sh / run.bat
     一键编译+仿真脚本; 发布包分 linux-x86_64 (tar.gz) 与 win64 (zip)
+
+version: 0.5.0
+  - 架构: 全程序 (whole-program) IR 汇聚 —— 多文件不再逐 TU 建 IR + 汇编层链接,
+    所有输入单元构建到同一个 SSAUnit, 单次 ssa_optimize + 单次后端代码生成
+    (main.c: 移除 UnitJob/逐 TU ObjFile/obj_link 跨 TU 路径/删重复 _main 汇编段
+    的 hack; 内置 libc 不再挑"宿主 TU", 直接并入共享 unit)
+  - 特性: file-scope static 符号按 TU 序号重命名 (__tuN_xxx) —— parser 解析期
+    改写 AST 中的符号名 (globalenv/functionenv 仍按源码名索引, 引用复用同一
+    Ast 节点, 重命名自动跟随); labelseq 不再在 parser_reset 中重置, 使 .L%d
+    标签与 __sloc_%d 静态局部变量跨文件唯一
+  - 特性: 跨文件重复定义显式诊断 (同名函数定义 / 两条带初值的同名全局定义);
+    ssa_define_global 合并跨 TU 的同名 tentative 定义, 定义覆盖 extern 声明
+  - 测试: scripts/run.py 支持多文件用例 (注释 /* EXTRA: b.c */), 新增
+    200_multi_tu (跨 TU 函数/全局 + 同名 static 全局/函数 + 静态局部 + libc)
+    与 201_multi_static_fptr (static 函数指针 + 跨 TU 同名 static + libc);
+    scripts/sim/irsim.py + diff_ir.py + diff_8051.py 同步支持 EXTRA (多 TU 汇聚后
+    的 IR 也由独立 IR 仿真器验证)
+  - 回归: c251 suite 135/135、execute 106/106; c51 suite 135/135、execute 105/105;
+    run.py sim 5/5 (functional/diff8051/ir/riscv/periph);
+    examples/quickstart (多文件) 双后端均返回 0x5C; -O0 失败集与 0.4.4 相同
+    (旧版 201_multi_static_fptr 报 linking objects failed, 新版通过)

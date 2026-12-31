@@ -702,22 +702,30 @@ static GlobalVar* ssa_find_global(SSAUnit *unit, const char *name) {
 
 /* 添加全局定义/声明, 同名去重:
  *  - 已有 extern 声明时, 定义就地升级 (不产生重复条目)
- *  - 已有定义时, 重复 extern 声明忽略 */
+ *  - 已有定义时, 重复 extern 声明忽略
+ *  - 多文件汇聚 (whole-program) 后不同 TU 的同名 tentative 定义合并为一条;
+ *    两条都带显式初值的重复定义保留两条, 由上层诊断报错 */
 static void ssa_define_global(SSABuild *b, const char *name, Ctype *type,
                               long init_value, bool has_init, Instr *init_instr,
                               bool is_static, bool is_extern) {
     if (!b || !b->unit) return;
     GlobalVar *prev = ssa_find_global(b->unit, name);
-    if (prev && prev->is_extern && !is_extern) {
-        prev->type = type;
-        prev->init_value = init_value;
-        prev->has_init = has_init;
-        prev->init_instr = init_instr;
-        prev->is_static = is_static;
-        prev->is_extern = false;
-        return;
+    if (prev) {
+        bool upgrade = (!is_extern && prev->is_extern) ||
+                       (!is_extern && !prev->has_init && has_init);
+        if (upgrade) {
+            prev->type = type;
+            prev->init_value = init_value;
+            prev->has_init = has_init;
+            prev->init_instr = init_instr;
+            prev->is_static = is_static;
+            prev->is_extern = false;
+            return;
+        }
+        /* 重复 extern 声明, 或新的 tentative 定义 (无初值) 而已有定义 → 忽略 */
+        if (is_extern || !has_init) return;
+        /* 两条都是带初值的定义 → 落到 add, 由重复定义诊断报错 */
     }
-    if (prev && is_extern) return;
     ssa_add_global(b, name, type, init_value, has_init, init_instr, is_static, is_extern);
 }
 

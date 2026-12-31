@@ -227,12 +227,34 @@ static bool value_is_pinned(ISelContext* isel, ValueName v) {
     return pv != NULL;
 }
 
-/* DR 对 k 的两个 WR 槽是否含 pinned 活值 */
+/* DR 对 k 的两个 WR 槽是否含 pinned 活值:
+ * 除 reg_val 当前登记的值外, 还要看"固定区间覆盖当前块但此刻尚未在 reg_val 登记"
+ * 的 pinned 值 —— 它们的固定寄存器同样不可被当作临时挪用, 否则跨块 (phi 边拷贝 /
+ * 回边) 读取会拿到被覆盖的旧值 (long 循环累加 -O0 错值根因)。 */
 static bool dr_pair_has_pinned(ISelContext* isel, int k) {
     if (!isel || !isel->pinned_wr) return false;
     ValueName a = isel->reg_val[k / 2];
     ValueName b = isel->reg_val[(k + 2) / 2];
-    return (a >= 0 && value_is_pinned(isel, a)) || (b >= 0 && value_is_pinned(isel, b));
+    if ((a >= 0 && value_is_pinned(isel, a)) || (b >= 0 && value_is_pinned(isel, b))) return true;
+    int cur = isel->cur_block_index;
+    List *vals = dict_values(isel->pinned_wr);
+    bool hit = false;
+    for (Iter it = list_iter(vals); !iter_end(it);) {
+        Pinned *pn = (Pinned*)iter_next(&it);
+        if (!pn) continue;
+        if (pn->start <= cur && cur <= pn->end && (pn->wr == k || pn->wr == k + 2)) {
+            hit = true;
+            break;
+        }
+    }
+    /* 只释放遍历用的节点容器: 元素是 pinned_wr 拥有的 Pinned* */
+    for (ListNode *n = vals->head; n;) {
+        ListNode *nx = n->next;
+        free(n);
+        n = nx;
+    }
+    free(vals);
+    return hit;
 }
 
 static void force_spill_wr(ISelContext* isel, int w) {
@@ -881,6 +903,8 @@ static bool wr_take(ISelContext* isel, int w) {
 /* DR k 对可用? 两槽空闲, 或占用值已死 (回收: 清两槽 + 删绑定) */
 static bool dr_pair_take(ISelContext* isel, int k) {
     int i1 = k/2, i2 = (k+2)/2;
+    /* 固定区间覆盖当前块的 pinned 值即使此刻不在 reg_val 登记, 也不可挪用 */
+    if (dr_pair_has_pinned(isel, k)) return false;
     for (int c = 0; c < 2; c++) {
         int i = (c == 0) ? i1 : i2;
         ValueName rv = isel->reg_val[i];
@@ -973,9 +997,10 @@ static int isel_alloc_dr(ISelContext* isel, ValueName val) {
         }
     }
     int pos = isel->block_instr_pos;
-    /* 空闲对 */
+    /* 空闲对 (跳过固定区间内 pinned 值占用的 DR 对) */
     for (int di = 0; di < C251_N_DR; di++) {
         int k = c251_dr_bases[di];
+        if (dr_pair_has_pinned(isel, k)) continue;
         if (isel->reg_val[k/2] < 0 && isel->reg_val[(k+2)/2] < 0) {
             isel->reg_val[k/2] = val; isel->reg_val[(k+2)/2] = val;
             int *slot = malloc(sizeof(int)); *slot = k;
@@ -3941,15 +3966,17 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             if (!mine) avoid[navoid++] = b;
         }
         if (sz <= 1) {
-            /* u8 参数在字节寄存器 → MOVZ WRj,Rr（零扩展物化；目标避开其他 ABI 槽） */
+            /* 8 位参数在字节寄存器 → 物化到字槽并扩展 (目标避开其他 ABI 槽):
+             * 有符号 char 用 MOVS 符号扩展, 无符号用 MOVZ 零扩展 */
+            const char *ext = value_decl_unsigned(ctx, ins->dest) ? "MOVZ" : "MOVS";
             int wr = isel_alloc_wr_avoid(isel, ins->dest, avoid, navoid);
             if (wr >= 0) {
                 char wbuf[16]; wr_name(wbuf, sizeof(wbuf), wr);
-                isel_emit(isel, "MOVZ", wbuf, reg_name(reg));
+                isel_emit(isel, ext, wbuf, reg_name(reg));
             } else {
                 int tmp = isel_temp_wr_avoid_bytes(isel, -1, -1, avoid, navoid);
                 char tbuf[16]; wr_name(tbuf, sizeof(tbuf), tmp);
-                isel_emit(isel, "MOVZ", tbuf, reg_name(reg));
+                isel_emit(isel, ext, tbuf, reg_name(reg));
                 char *sp = alloc_spill_w(isel, ins->dest);
                 isel_emit(isel, "MOV", sp, tbuf);
             }
@@ -4110,9 +4137,12 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 isel_emit(isel, "MOV", wbuf, pbuf);
             }
         } else {
-            /* dest 溢出：计算到临时 → 存槽 */
+            /* dest 溢出：计算到临时 → 存槽。
+             * 临时寄存器必须避开两个源操作数所在寄存器: 借用的 PUSH/POP 只在
+             * 本指令结束后恢复, 若借到 s2 的寄存器, load_value_to_wr(s1) 会
+             * 先覆盖 s2 的值 → MUL wr,wr 读到自己 (55_register_pressure 根因)。 */
             if (ins->op == IROP_MUL) { isel->partner_free = 1; isel->want_odd_word = 1; }
-            int tmp = isel_temp_wr(isel, -1, -1);
+            int tmp = isel_temp_wr(isel, isel_value_reg(ctx, s1), isel_value_reg(ctx, s2));
             isel->partner_free = 0;
             isel->want_odd_word = 0;
             char tbuf[16]; wr_name(tbuf, sizeof(tbuf), tmp);
@@ -4149,7 +4179,8 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             load_value_to_wr(isel, s1, wr);
             emit_binop_src2(isel, opm, ins->op, wbuf, wr, s1, s2, il, ins->imm.ival);
         } else {
-            int tmp = isel_temp_wr(isel, -1, -1);
+            /* 临时寄存器避开两个源操作数寄存器 (借用 PUSH/POP 在本指令末尾才恢复) */
+            int tmp = isel_temp_wr(isel, isel_value_reg(ctx, s1), isel_value_reg(ctx, s2));
             char tbuf[16]; wr_name(tbuf, sizeof(tbuf), tmp);
             load_value_to_wr(isel, s1, tmp);
             emit_binop_src2(isel, opm, ins->op, tbuf, tmp, s1, s2, il, ins->imm.ival);
@@ -6674,7 +6705,19 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
         int wr = isel_alloc_wr(isel, ins->dest);
         if (wr >= 0) {
             char wbuf[16]; wr_name(wbuf, sizeof(wbuf), wr);
-            load_value_to_wr(isel, s, wr);
+            /* 8 位源 → 16 位: 源槽的高字节未定义 (8 位 LOAD 可省 MOVZ/MOVS 扩展),
+             * 必须显式扩展 (MOVS 符号 / MOVZ 零扩展), 不能只做拷贝。 */
+            int r = (ssz == 1 && (ins->op == IROP_SEXT || ins->op == IROP_ZEXT))
+                        ? isel_value_reg(ctx, s) : -1;
+            if (r >= 0) {
+                bool sign = (ins->op == IROP_SEXT) && !value_decl_unsigned(ctx, s);
+                char rbuf[8];
+                if (r == 11) snprintf(rbuf, sizeof(rbuf), "A");
+                else snprintf(rbuf, sizeof(rbuf), "R%d", r + 1);  /* 8 位值在字槽低字节 */
+                isel_emit(isel, sign ? "MOVS" : "MOVZ", wbuf, rbuf);
+            } else {
+                load_value_to_wr(isel, s, wr);
+            }
         } else {
             int tmp = isel_temp_wr(isel, -1, -1);
             char tbuf[16]; wr_name(tbuf, sizeof(tbuf), tmp);
@@ -8065,7 +8108,6 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
                 if (pn->wr == 8) isel->dr8_pinned = 1;
                 dr_end[k] = cands[i].e;
                 pin_count32++;
-                if (getenv("C251_DBG_PIN")) fprintf(stderr, "[pin] v%d -> DR%d [%d,%d] phi=%d%c", cands[i].v, pn->wr, pn->start, pn->end, pn->is_phi, 10);
                 break;
             }
             continue;
@@ -8098,7 +8140,6 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
                 dict_put(isel->pinned_wr, c251_key(cands[i].v), pn);
                 wr_end[k] = cands[i].e;
                 pin_count++;
-                if (getenv("C251_DBG_PIN")) fprintf(stderr, "[pin] v%d -> WR%d [%d,%d] phi=%d%c", cands[i].v, pn->wr, pn->start, pn->end, pn->is_phi, 10);
                 break;
             }
         }

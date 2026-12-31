@@ -10,6 +10,7 @@
   - `c51cc`：8051 后端（默认 `CC_ARCH_C51`）
   - `c251cc`：MCS-251 Source Mode 后端（`-DCC_ARCH_C251`，兼容旧宏 `-DC251CC_BUILD`），语法兼容 Keil C251（`sfr`/`sbit`、`interrupt N`、存储类型限定符、`far` 指针等）
 - **完整编译流水线**：预处理器 → 词法/语法分析 → AST → SSA 构造 → SSA 优化 → 指令选择与寄存器分配 → 窥孔优化 → 汇编/目标文件/链接 → Intel HEX
+- **全程序（whole-program）IR 汇聚**：一次编译的多个源文件全部汇聚到**同一个 SSAUnit**，单次优化 + 单次代码生成，不再经过跨目标文件的汇编层链接；跨 TU 的函数/全局直接可见，各 TU 的 file-scope `static` 符号按 TU 序号重命名（`__tuN_xxx`）避免撞名，同名函数/带初值全局的重复定义在汇聚后显式报错
 - **SSA 优化**：常量折叠/传播、全局值编号 (GVN/CSE)、phi 折叠与 phi-store 下沉、循环旋转、地址计算下沉、跨块 load CSE、DFS 块布局、死代码/死溢出槽删除等
 - **C251 后端**
   - long (32 位) 全链路：`DR0/DR4/DR8/DR12` 寄存器对、`?C?LMUL`/`?C?SLDIV`/`?C?ULDIV` 库例程、long ABI 对齐 Keil C251
@@ -22,7 +23,7 @@
   - long (32 位) 全链路（含 `?C?LMUL`/`?C?SLDIV`/`?C?ULDIV` 运行时 helper）与 16/32 位 select、比较、移位、乘除取模
   - 递归/互递归：共享 `_swcall` 软件返回地址栈 + 按函数隔离的 XRAM 局部栈帧
   - IRAM 溢出自动降级 XDATA（溢出槽/局部数组/参数/phi 临时）与 XDATA 全局初值复制
-- **输出格式**：AST、SSA IR、汇编、Intel HEX；支持多文件编译与链接；支持 `@list.txt` 响应文件
+- **输出格式**：AST、SSA IR、汇编、Intel HEX；支持多文件编译（统一 IR）；支持 `@list.txt` 响应文件
 - **统一仿真器 `c51sim`**：公共内核 `sim/core` + 独立架构后端（`mcs251` / `8051` / `riscv`）+ 设备/机器层（`sim/devices`、`sim/soc`）；STC32G 外设拆分为独立设备（Timer/UART/WDT/ADC/SPI/I2C/RTC/PWM/DMA/CMP/IAP/EXTI+LVD），RISC-V 支持 RV32I+RV32C/CSR/trap/Sv32 MMIO/ELF（详见 [sim/README.md](sim/README.md)）
 
 ## 当前状态
@@ -145,7 +146,7 @@ build/c251cc -O1 -asm main.c                     # 汇编打印到 stdout
 build/c251cc -ssa main.c                         # 优化前后 SSA
 build/c251cc -ast main.c                         # AST
 build/c251cc -O0 -O1 -O2 ...                     # 优化级别（默认 O1）
-build/c251cc -Iinclude -O1 -hex -o app.hex main.c util.c   # 多文件编译与链接
+build/c251cc -Iinclude -O1 -hex -o app.hex main.c util.c   # 多文件编译（汇聚为单一 IR）
 build/c251cc @project.list                       # 从响应文件读参数（见下）
 ```
 

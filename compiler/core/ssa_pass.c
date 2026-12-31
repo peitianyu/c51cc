@@ -6778,7 +6778,29 @@ static bool pass_block_layout(Func *f) {
 void ssa_optimize_func(Func *f, int level) {
     if (!f) return;
     ssa_infer_phi_types(f);
-    if (level == OPT_O0) return;
+    if (level == OPT_O0) {
+        /* -O0 关闭优化 pass, 但保留后端代码生成依赖的 IR 规范化/降低:
+         * 常量内联到指令、phi 化简、死块/死指令清理、单块重编号与块布局。
+         * 这些不是"优化", 而是后端假定成立的 IR 形态 (否则会生成错码)。 */
+        Stats st0 = {0};
+        for (int k = 0; k < 3; k++) {
+            bool ch = false;
+            if (pass_inline_consts_into_instrs(f, &st0)) ch = true;
+            if (pass_const_branch(f, &st0)) { ch = true; rebuild_preds(f); }
+            if (pass_unreachable_block_elim(f, &st0)) { ch = true; rebuild_preds(f); }
+            if (pass_jmp_only_elim(f, &st0)) ch = true;
+            if (pass_phi(f, &st0)) { ch = true; rebuild_preds(f); }
+            if (pass_phi_cleanup(f, &st0)) ch = true;
+            if (pass_remove_unused_consts(f, &st0)) ch = true;
+            if (pass_dce(f, &st0)) ch = true;
+            if (!ch) break;
+        }
+        ensure_block_targets_exist(f);
+        rebuild_preds(f);
+        pass_single_block_normalize(f);
+        pass_block_layout(f);
+        return;
+    }
     Stats st = {0};
     bool changed;
     int it = 0;

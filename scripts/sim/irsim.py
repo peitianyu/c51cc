@@ -1176,6 +1176,21 @@ def find_undefined_calls(funcs):
     return missing
 
 
+def extra_sources(src):
+    """多文件用例: 源码注释 `/* EXTRA: b.c */` 声明同用例的其它翻译单元
+    (路径相对用例所在目录)。与 scripts/run.py 的约定一致。"""
+    try:
+        text = open(src, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return []
+    base = os.path.dirname(src)
+    out = []
+    for m in re.finditer(r"/\*\s*EXTRA:\s*([^*]*?)\s*\*/", text):
+        for name in m.group(1).split():
+            out.append(os.path.join(base, name))
+    return out
+
+
 def compile_ssa(files, opt, timeout=TIMEOUT):
     cmd = [ACTIVE_CC, opt, "-ssa"] + files
     r = subprocess.run(cmd, capture_output=True, timeout=timeout)
@@ -1356,7 +1371,7 @@ def main():
             exp = parse_expected(src_text)
             if exp is None:
                 exp = 0
-        ret, verdict, detail = simulate([src], opt=args.opt,
+        ret, verdict, detail = simulate([src] + extra_sources(src), opt=args.opt,
                                         use_before=args.before,
                                         trace=args.trace,
                                         strict=args.strict)

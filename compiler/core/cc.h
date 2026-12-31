@@ -329,6 +329,7 @@ extern List *strings;
 extern List *flonums;
 extern List *ctypes;
 extern void parser_reset(void);
+extern void parser_set_tu_static_prefix(const char *prefix);
 extern char *make_label(void);
 extern List *read_toplevels(void);
 extern bool is_inttype(Ctype *ctype);

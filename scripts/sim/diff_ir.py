@@ -49,7 +49,8 @@ def expected(name, src_text):
 
 def ir_result(src, target):
     irsim.configure_target(target)
-    text, err = irsim.compile_ssa([src], '-O1')
+    extra = irsim.extra_sources(src)      # 多文件用例 (/* EXTRA: */)
+    text, err = irsim.compile_ssa([src] + extra, '-O1')
     if text is None:
         return None, 'COMPILE-ERR:' + (err.splitlines()[-1] if err else '')
     try:
@@ -58,7 +59,7 @@ def ir_result(src, target):
         return None, 'PARSE-ERR:' + str(e)
     missing = irsim.find_undefined_calls(funcs)
     if missing:
-        text2, err2 = irsim.compile_ssa([src, irsim.ACTIVE_LIBC], '-O1')
+        text2, err2 = irsim.compile_ssa([src] + extra + [irsim.ACTIVE_LIBC], '-O1')
         if text2 is None:
             return None, 'LIBC-ERR'
         try:
@@ -74,7 +75,7 @@ def ir_result(src, target):
 
 def machine_result(src, target, hexf):
     cc = irsim.ACTIVE_CC
-    r = subprocess.run([cc, '-O1', '-hex', '-o', hexf, src],
+    r = subprocess.run([cc, '-O1', '-hex', '-o', hexf, src] + irsim.extra_sources(src),
                        capture_output=True, text=True, errors='replace', timeout=120)
     if r.returncode != 0:
         return None, 'COMPILE-ERR'

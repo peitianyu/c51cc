@@ -46,6 +46,29 @@ static Ctype *ctype_double = &(Ctype){0, CTYPE_DOUBLE, 8, NULL};
 
 static int labelseq = 0;
 
+/* 多文件汇聚为单一 IR (whole-program) 时, 各翻译单元的文件作用域 static
+ * 符号必须彼此区分: 解析期按 TU 序号重命名 (如 __tu1_foo)。
+ * globalenv/functionenv 仍以源码名索引, 引用侧复用同一 Ast 节点, 因此重命名
+ * 自动跟随该 TU 内的所有引用, 其它 TU 看不到这个名字。NULL = 不重命名。 */
+static const char *tu_static_prefix = NULL;
+
+void parser_set_tu_static_prefix(const char *prefix)
+{
+    tu_static_prefix = prefix;
+}
+
+/* 给 file-scope static 符号名加 TU 前缀; 已内部命名的 (__sloc_/__libc_ 等) 保持原样 */
+static char *mangle_static_name(char *name)
+{
+    if (!tu_static_prefix || !name) return name;
+    if (strncmp(name, "__", 2) == 0) return name;
+    size_t n = strlen(tu_static_prefix) + strlen(name) + 1;
+    char *out = malloc(n);
+    if (!out) return name;
+    snprintf(out, n, "%s%s", tu_static_prefix, name);
+    return out;
+}
+
 static Ast *read_expr(void);
 static Ast *read_expr_int(int prec);
 static Ctype *make_ptr_type(Ctype *ctype);
@@ -92,7 +115,8 @@ void parser_reset(void)
     strings = make_list();
     flonums = make_list();
 
-    labelseq = 0;
+    /* labelseq 不在此重置: 多文件汇聚到同一 IR 后, .L%d 标签与 __sloc_%d
+     * 静态局部变量符号必须全局唯一, 因此保持跨文件单调递增。 */
     in_cond_expr = false;
 }
 
@@ -184,8 +208,12 @@ static Ast *ast_gvar(Ctype *ctype, char *name, bool filelocal)
     Ast *r = malloc(sizeof(Ast));
     r->type = AST_GVAR;
     r->ctype = ctype;
-    r->varname = name;
-    r->glabel = filelocal ? make_label() : name;
+    /* file-scope static 全局: 汇聚多文件时加 TU 前缀 (globalenv 仍以源码名索引) */
+    if (ctype && get_attr(ctype->attr).ctype_static)
+        r->varname = mangle_static_name(name);
+    else
+        r->varname = name;
+    r->glabel = filelocal ? make_label() : r->varname;
     dict_put(globalenv, name, r);
     r->has_at = 0;
     r->at_addr = 0;
@@ -950,7 +978,7 @@ static Ast *read_func_args(char *fname, Ast *func_ptr)
     Ast *func = dict_get(functionenv, fname);
     if(!func) error("Undecl function: %s", fname);
     
-    Ast *call = ast_funcall(func->ctype, fname, args, NULL);
+    Ast *call = ast_funcall(func->ctype, func->fname ? func->fname : fname, args, NULL);
     call->is_variadic = func->is_variadic;
     call->fixed_params = func->params ? (int)list_len(func->params) : 0;
     return call;
@@ -2930,8 +2958,13 @@ static Ast *read_func_def(Ctype *rettype, char *fname)
         return r;
     }
     
-    if(have_redefine_func(fname))
-        error("Redeclaration function: %s", fname);
+    /* functionenv 仍以源码名索引 (TU 内引用与重定义检查); 写进 AST 的 fname
+     * 对 file-scope static 加 TU 前缀, 使汇聚后的 IR 中符号唯一。 */
+    const char *key_name = fname;
+    if (rettype && get_attr(rettype->attr).ctype_static)
+        fname = mangle_static_name(fname);
+    if(have_redefine_func((char*)key_name))
+        error("Redeclaration function: %s", key_name);
     
     expect('(');
     localenv = make_dict(globalenv);
@@ -2963,7 +2996,7 @@ static Ast *read_func_def(Ctype *rettype, char *fname)
         if (isr_id >= 0) {
             Ast *func_decl = ast_func_decl(rettype, fname, params);
                 func_decl->is_variadic = fn_variadic;
-            dict_put(functionenv, fname, func_decl);
+            dict_put(functionenv, (char*)key_name, func_decl);
             localenv = make_dict(localenv);
             localvars = make_list();
             labels = make_list();
@@ -2972,13 +3005,13 @@ static Ast *read_func_def(Ctype *rettype, char *fname)
             localenv = dict_parent(localenv);
             localvars = NULL;
             labels = NULL;
-            dict_put(functionenv, fname, r);
+            dict_put(functionenv, (char*)key_name, r);
             return r;
         }
         // 先创建函数声明并添加到符号表，支持递归调用
         Ast *func_decl = ast_func_decl(rettype, fname, params);
                 func_decl->is_variadic = fn_variadic;
-        dict_put(functionenv, fname, func_decl);
+        dict_put(functionenv, (char*)key_name, func_decl);
         
         localenv = make_dict(localenv);
         localvars = make_list();
@@ -2991,12 +3024,12 @@ static Ast *read_func_def(Ctype *rettype, char *fname)
         labels = NULL;
 
         // 更新符号表中的函数定义
-        dict_put(functionenv, fname, r);
+        dict_put(functionenv, (char*)key_name, r);
         return r;
     }else if (is_punct(tok, ';')) {
         Ast *r = ast_func_decl(rettype, fname, params);
         r->is_variadic = fn_variadic;
-        dict_put(functionenv, fname, r);
+        dict_put(functionenv, (char*)key_name, r);
         return r;
     }
 
@@ -3100,31 +3133,35 @@ static Ast *read_decl_or_func_def(void)
                 expect('(');
                 read_func_ptr_params();
                 Ctype *fnptr_ret = make_ptr_type(ctype);
-                if (have_redefine_func(ident))
-                    error("Redeclaration function: %s", ident);
+                /* file-scope static: AST 中加 TU 前缀, functionenv 仍按源码名索引 */
+                char *fptr_key = ident;
+                char *fptr_name = get_attr(ctype->attr).ctype_static
+                                      ? mangle_static_name(ident) : ident;
+                if (have_redefine_func(fptr_key))
+                    error("Redeclaration function: %s", fptr_key);
                 Token t = read_token();
                 if (is_punct(t, ';')) {
-                    Ast *r = ast_func_decl(fnptr_ret, ident, params);
+                    Ast *r = ast_func_decl(fnptr_ret, fptr_name, params);
                     r->is_variadic = fptr_fn_variadic;
-                    dict_put(functionenv, ident, r);
+                    dict_put(functionenv, fptr_key, r);
                     return r;
                 }
                 if (!is_punct(t, '{'))
                     error("Expected '{' or ';' after function returning function pointer");
                 localenv = make_dict(globalenv);
-                Ast *func_decl = ast_func_decl(fnptr_ret, ident, params);
+                Ast *func_decl = ast_func_decl(fnptr_ret, fptr_name, params);
                 func_decl->is_variadic = fptr_fn_variadic;
-                dict_put(functionenv, ident, func_decl);
+                dict_put(functionenv, fptr_key, func_decl);
                 localenv = make_dict(localenv);
                 localvars = make_list();
                 labels = make_list();
                 Ast *body = read_compound_stmt();
-                Ast *r = ast_func_def(fnptr_ret, ident, params, body, localvars, labels);
+                Ast *r = ast_func_def(fnptr_ret, fptr_name, params, body, localvars, labels);
                 r->is_variadic = fptr_fn_variadic;
                 localenv = dict_parent(localenv);
                 localvars = NULL;
                 labels = NULL;
-                dict_put(functionenv, ident, r);
+                dict_put(functionenv, fptr_key, r);
                 return r;
             }
             expect(')');

@@ -275,28 +275,72 @@ static bool unit_references_name(SSAUnit *unit, const char *name) {
     return false;
 }
 
-/* 每个输入翻译单元的编译任务 (两阶段: 先全部解析建 SSA, 再统一补链/优化/代码生成) */
-typedef struct {
-    char *path;
-    SSABuild *b;
-    List *strings;      /* 本单元解析期的字符串/类型池 (代码生成前保持存活) */
-    List *ctypes;
-    List *libc_strings; /* 本单元内嵌内置 libc 时的池 (无内嵌则 NULL) */
-    List *libc_ctypes;
-} UnitJob;
-
-/* 收集所有输入单元定义的函数名 (在优化/代码生成之前收集, 避免 SSA 释放后悬垂) */
-static List *collect_unit_func_names(List *jobs) {
+/* 收集共享 unit 中已定义的函数名 (内置 libc 按需补链前收集) */
+static List *collect_unit_func_names(SSAUnit *unit) {
     List *names = make_list();
-    for (Iter it = list_iter(jobs); !iter_end(it);) {
-        UnitJob *j = iter_next(&it);
-        if (!j || !j->b || !j->b->unit || !j->b->unit->funcs) continue;
-        for (Iter fit = list_iter(j->b->unit->funcs); !iter_end(fit);) {
-            Func *f = iter_next(&fit);
-            if (f && f->name) list_push(names, strdup(f->name));
-        }
+    if (!unit || !unit->funcs) return names;
+    for (Iter fit = list_iter(unit->funcs); !iter_end(fit);) {
+        Func *f = iter_next(&fit);
+        if (f && f->name) list_push(names, strdup(f->name));
     }
     return names;
+}
+
+/* 释放共享 IR 与解析池 (优化/代码生成之后) */
+static void release_shared(SSABuild *b, List *pools) {
+    if (b) ssa_build_destroy(b);
+    if (pools) {
+        for (Iter it = list_iter(pools); !iter_end(it);) {
+            List *p = iter_next(&it);
+            if (p) list_free(p);
+        }
+        list_free(pools);
+    }
+}
+
+static void free_input_paths(List *input_paths) {
+    if (!input_paths) return;
+    for (Iter it = list_iter(input_paths); !iter_end(it);) free(iter_next(&it));
+    free(input_paths);
+}
+
+/* 汇聚为单一 IR 后, 跨文件重复定义不再由 obj_link 隐式处理, 在此显式诊断:
+ *  - 同名函数定义出现两次 → error
+ *  - 同名全局变量两条都带显式初值 → error
+ * (定义与 extern 声明、tentative 定义的合并由 ssa_define_global 处理) */
+static int diagnose_duplicate_defs(SSAUnit *unit) {
+    int errors = 0;
+    if (!unit) return 0;
+    if (unit->funcs) {
+        for (int i = 0; i < unit->funcs->len; i++) {
+            Func *a = (Func*)list_get(unit->funcs, i);
+            if (!a || !a->name) continue;
+            for (int j = 0; j < i; j++) {
+                Func *b = (Func*)list_get(unit->funcs, j);
+                if (b && b->name && strcmp(a->name, b->name) == 0) {
+                    fprintf(stderr, "error: duplicate definition of function '%s'\n", a->name);
+                    errors++;
+                    break;
+                }
+            }
+        }
+    }
+    if (unit->globals) {
+        for (int i = 0; i < unit->globals->len; i++) {
+            GlobalVar *a = (GlobalVar*)list_get(unit->globals, i);
+            if (!a || !a->name || a->is_extern || !a->has_init) continue;
+            for (int j = 0; j < i; j++) {
+                GlobalVar *b = (GlobalVar*)list_get(unit->globals, j);
+                if (!b || !b->name || b->is_extern || !b->has_init) continue;
+                if (strcmp(a->name, b->name) == 0) {
+                    fprintf(stderr, "error: duplicate definition of global '%s'\n", a->name);
+                    errors++;
+                    break;
+                }
+            }
+        }
+    }
+    return errors;
 }
 
 static bool names_contain(List *names, const char *name) {
@@ -475,12 +519,21 @@ int main(int argc, char **argv) {
         hex_fp = out_fp;
     }
 
-    /* ---- 支持多文件编译/链接 ----
-     * 阶段 1: 预处理 + 解析 + 构建 SSA (全部输入单元);
-     * 阶段 2: 按需补链内置 libc (需看到所有单元的定义, 避免与显式传入的
-     *         libc 源文件重复定义) → 优化 → 代码生成。 */
-    List *objs = make_list();
-    List *jobs = make_list();
+    /* ---- 多文件编译: 所有输入单元汇聚到同一个 SSAUnit (whole-program) ----
+     * 阶段 1: 逐文件 预处理 + 解析 + 构建 SSA, 全部进入共享 unit; 解析期按 TU
+     *         序号给 file-scope static 符号加前缀 (避免跨文件撞名), 各 TU 的
+     *         解析池 (strings/ctypes) 保留到代码生成结束;
+     * 阶段 2: 按需补链内置 libc (需看到所有单元的定义, 避免与显式传入的 libc
+     *         源文件重复定义) → 优化 → 代码生成 (单次, 覆盖全部单元) →
+     *         启动/运行时代码注入。汇聚后不再需要跨目标文件链接 (obj_link)。 */
+    SSABuild *shared = ssa_build_create();
+    List *pools = make_list();   /* 解析池: 活到代码生成结束 */
+    if (!shared) {
+        fprintf(stderr, "error: ssa_build_create failed\n");
+        goto fail_cleanup;
+    }
+    bool multi_input = (list_len(input_paths) > 1);
+    int tu_index = 0;
     const char *first_input = NULL;
 
     for (Iter it = list_iter(input_paths); !iter_end(it);) {
@@ -497,6 +550,12 @@ int main(int argc, char **argv) {
 
         /* 2. 解析 AST */
         parser_reset();
+        /* 多文件: 本 TU 的 file-scope static 符号前缀 (单文件保持原名) */
+        if (multi_input) {
+            char pfx[32];
+            snprintf(pfx, sizeof(pfx), "__tu%d_", ++tu_index);
+            parser_set_tu_static_prefix(pfx);
+        }
         List *toplevels = read_toplevels();
         if (!toplevels) {
             fprintf(stderr, "error: parse failed: %s\n", path);
@@ -514,222 +573,91 @@ int main(int argc, char **argv) {
             continue; /* next input file */
         }
 
-        /* 3. 构建 SSA */
-        SSABuild *b = ssa_build_create();
-        if (!b) {
-            fprintf(stderr, "error: ssa_build_create failed\n");
-            goto fail_cleanup;
-        }
+        /* 3. 构建 SSA (进入共享 unit) */
+        int func_start = shared->unit->funcs ? shared->unit->funcs->len : 0;
         for (Iter i = list_iter(toplevels); !iter_end(i);) {
             Ast *v = iter_next(&i);
-            if (v) ast_to_ssa(b, v);
+            if (v) ast_to_ssa(shared, v);
         }
+        /* 本 TU 的解析池被其 IR 引用 (类型/字符串), 需活到代码生成结束 */
+        list_push(pools, strings);
+        list_push(pools, ctypes);
 
-        /* If user requested SSA dump, print before/after optimization and skip codegen */
+        /* If user requested SSA dump, print this file's funcs before optimization */
         if (opt_ssa) {
-            printf("\n=== SSA Before Optimization ===\n");
-            ssa_print(stdout, b->unit);
-            ssa_optimize(b->unit, opt_level);
-            printf("\n=== Optimized SSA Output ===\n");
-            ssa_print(stdout, b->unit);
-            ssa_build_destroy(b);
-            list_free(strings);
-            list_free(ctypes);
-            continue; /* next input file */
-        }
-
-        UnitJob *job = calloc(1, sizeof(UnitJob));
-        if (!job) {
-            fprintf(stderr, "error: out of memory\n");
-            goto fail_cleanup;
-        }
-        job->path = path;
-        job->b = b;
-        job->strings = strings;
-        job->ctypes = ctypes;
-        list_push(jobs, job);
-    }
-
-    List *all_func_names = collect_unit_func_names(jobs);
-
-    /* 内置 libc 补链: 汇总所有输入单元引用且均未定义的标准函数, 一次性嵌入
-     * 第一个引用它们的单元 (使跨函数指针目标空间推断能看到用户调用点;
-     * 每个函数只定义一份, 多文件链接不会重复定义)。 */
-    {
-        List *needed = make_list();
-        UnitJob *host = NULL;
-        for (Iter jt = list_iter(jobs); !iter_end(jt);) {
-            UnitJob *job = iter_next(&jt);
-            if (!job || !job->b) continue;
-            if (collect_needed_libc(job->b->unit, all_func_names, needed) && !host) {
-                host = job;
+            printf("\n=== SSA Before Optimization (%s) ===\n", path);
+            for (int fi = func_start; fi < shared->unit->funcs->len; fi++) {
+                Func *f = (Func*)list_get(shared->unit->funcs, fi);
+                if (f) ssa_print_func(stdout, f);
             }
         }
-        char needs[1024];
-        if (host && build_need_defs(needed, needs, sizeof(needs))) {
-            List *lt = parse_builtin_libc_toplevels(needs);
-            if (lt) {
-                int before = host->b->unit->funcs ? host->b->unit->funcs->len : 0;
-                for (Iter li = list_iter(lt); !iter_end(li);) {
-                    Ast *lv = iter_next(&li);
-                    if (lv) ast_to_ssa(host->b, lv);
-                }
-                if (host->b->unit->funcs) {
-                    for (int fi = before; fi < host->b->unit->funcs->len; fi++) {
-                        Func *lf = (Func*)list_get(host->b->unit->funcs, fi);
-                        if (lf) lf->from_builtin_libc = true;
-                    }
-                }
-                /* 内嵌 libc 的解析池需要活到该单元代码生成之后 */
-                host->libc_strings = strings;
-                host->libc_ctypes = ctypes;
-            }
-        }
-        list_free(needed);
     }
+    parser_set_tu_static_prefix(NULL);
 
-    for (Iter jt = list_iter(jobs); !iter_end(jt);) {
-        UnitJob *job = iter_next(&jt);
-        if (!job) continue;
-
-        /* 优化 */
-        ssa_optimize(job->b->unit, opt_level);
-
-        /* 4. 代码生成 */
-        ObjFile *o = BACKEND_GEN(job->b->unit);
-        ssa_build_destroy(job->b);
-        list_free(job->strings);
-        list_free(job->ctypes);
-        if (job->libc_strings) list_free(job->libc_strings);
-        if (job->libc_ctypes) list_free(job->libc_ctypes);
-
-        if (!o) {
-            fprintf(stderr, "error: code generation failed: %s\n", job->path);
-            goto fail_cleanup;
-        }
-        list_push(objs, o);
-    }
-    list_free(all_func_names);
-
-    if (opt_ssa) {
-        /* SSA dump 已完成: 不进入代码生成/链接阶段 (避免误报 undefined main) */
-        for (Iter it3 = list_iter(input_paths); !iter_end(it3);) free(iter_next(&it3));
-        free(input_paths);
-        free(objs);
-        free(jobs);
+    if (opt_ast) {
+        /* 仅输出 AST: 不进入 libc 补链/优化/代码生成 */
+        release_shared(shared, pools);
+        shared = NULL;
+        pools = NULL;
+        free_input_paths(input_paths);
         pp_global_free();
         return 0;
     }
 
-    /* 如果只有一个输入文件，直接使用 objs[0] ，否则链接所有 objs */
-    ObjFile *out = NULL;
-    if (list_len(objs) == 1) {
-        out = list_get(objs, 0);
-    } else {
-        /* 找到第一个含 main 定义的文件(保留其 main), 其余文件的 main 标 extern,
-         * 避免重复定义。之前固定保留第一个文件, 但第一个文件可能没有 main
-         * (如 SDCC 回归测试: 测试文件 + 生成 wrapper 的 main)。 */
-        char *main_file = NULL;
-        {
-            Iter pit0 = list_iter(input_paths);
-            Iter oit0 = list_iter(objs);
-            while (!iter_end(pit0) && !iter_end(oit0)) {
-                char *pp0 = iter_next(&pit0);
-                ObjFile *oo0 = iter_next(&oit0);
-                if (!pp0 || !oo0) continue;
-                bool has_main = false;
-                for (Iter sit0 = list_iter(oo0->symbols); !iter_end(sit0);) {
-                    Symbol *s0 = iter_next(&sit0);
-                    if (s0 && s0->name && s0->section >= 0 && strcmp(s0->name, "main") == 0) {
-                        has_main = true; break;
-                    }
+    /* 内置 libc 补链: 汇总所有输入单元引用且均未定义的标准函数, 一次性并入共享
+     * unit (每个函数只定义一份, 多文件不会重复定义; 跨函数分析也能看到全部调用点)。 */
+    {
+        List *all_names = collect_unit_func_names(shared->unit);
+        List *needed = make_list();
+        collect_needed_libc(shared->unit, all_names, needed);
+        char needs[1024];
+        if (build_need_defs(needed, needs, sizeof(needs))) {
+            List *lt = parse_builtin_libc_toplevels(needs);
+            if (lt) {
+                int before = shared->unit->funcs ? shared->unit->funcs->len : 0;
+                for (Iter li = list_iter(lt); !iter_end(li);) {
+                    Ast *lv = iter_next(&li);
+                    if (lv) ast_to_ssa(shared, lv);
                 }
-                if (has_main) { main_file = pp0; break; }
+                for (int fi = before; fi < shared->unit->funcs->len; fi++) {
+                    Func *lf = (Func*)list_get(shared->unit->funcs, fi);
+                    if (lf) lf->from_builtin_libc = true;
+                }
+                /* libc 的解析池同样需活到代码生成结束 */
+                list_push(pools, strings);
+                list_push(pools, ctypes);
             }
         }
+        list_free(all_names);
+        list_free(needed);
+    }
 
-        Iter pit = list_iter(input_paths);
-        Iter oit = list_iter(objs);
-        while (!iter_end(pit) && !iter_end(oit)) {
-            char *pp = iter_next(&pit);
-            ObjFile *oo = iter_next(&oit);
-            if (!pp || !oo) continue;
-            if (main_file && strcmp(pp, main_file) == 0) continue;
-            /* Scan symbols and mark 'main' as extern */
-            for (Iter sit = list_iter(oo->symbols); !iter_end(sit);) {
-                Symbol *s = iter_next(&sit);
-                if (!s || !s->name) continue;
-                if (strcmp(s->name, "main") == 0) {
-                    s->section = -1;
-                    s->flags |= SYM_FLAG_EXTERN;
-                }
-            }
-                /* Also remove the assembly block for _main from sections (labels + body) */
-                for (Iter secit = list_iter(oo->sections); !iter_end(secit);) {
-                    Section *sec = iter_next(&secit);
-                    if (!sec || !sec->asminstrs) continue;
-                    List *new_list = make_list();
-                    bool skip = false;
-                    for (Iter ait = list_iter(sec->asminstrs); !iter_end(ait);) {
-                        AsmInstr *ain = iter_next(&ait);
-                        if (!ain) continue;
-                        if (!skip) {
-                            if (ain->op && strcmp(ain->op, "_main:") == 0) {
-                                /* start skipping this function */
-                                skip = true;
-                                /* free this label instruction */
-                                if (ain->args) { list_free(ain->args); free(ain->args); }
-                                if (ain->ssa) free(ain->ssa);
-                                free(ain->op);
-                                free(ain);
-                                continue;
-                            } else {
-                                /* keep instruction */
-                                list_push(new_list, ain);
-                            }
-                        } else {
-                            /* currently skipping until next label */
-                            size_t oplen = ain->op ? strlen(ain->op) : 0;
-                            bool is_label = (oplen > 0 && ain->op[oplen - 1] == ':');
-                            if (is_label) {
-                                /* stop skipping and keep this label */
-                                skip = false;
-                                list_push(new_list, ain);
-                            } else {
-                                /* free this instruction */
-                                if (ain->args) { list_free(ain->args); free(ain->args); }
-                                if (ain->ssa) free(ain->ssa);
-                                if (ain->op) free(ain->op);
-                                free(ain);
-                            }
-                        }
-                    }
-                    /* replace asminstrs list */
-                    /* free old list node containers without freeing elem pointers (they were moved or freed above) */
-                    if (sec->asminstrs) {
-                        struct __ListNode *node = ((List *)sec->asminstrs)->head;
-                        while (node) {
-                            struct __ListNode *nxt = node->next;
-                            free(node);
-                            node = nxt;
-                        }
-                        free(sec->asminstrs);
-                    }
-                    sec->asminstrs = new_list;
-                }
-        }
+    /* 跨文件重复定义诊断 (此前由 obj_link 隐式覆盖, 汇聚后需显式报错) */
+    if (diagnose_duplicate_defs(shared->unit) > 0)
+        goto fail_cleanup;
 
-        out = obj_link(objs);
-        if (!out) {
-            fprintf(stderr, "error: linking objects failed\n");
-            goto fail_cleanup;
-        }
-        out->is_linked = 1;
-        /* 释放原始对象列表（obj_link 不会释放输入对象） */
-        for (Iter it2 = list_iter(objs); !iter_end(it2);) {
-            ObjFile *o = iter_next(&it2);
-            if (o) obj_free(o);
-        }
+    /* 优化 (全程序) */
+    ssa_optimize(shared->unit, opt_level);
+
+    if (opt_ssa) {
+        printf("\n=== Optimized SSA Output ===\n");
+        ssa_print(stdout, shared->unit);
+        release_shared(shared, pools);
+        shared = NULL;
+        pools = NULL;
+        free_input_paths(input_paths);
+        pp_global_free();
+        return 0;
+    }
+
+    /* 4. 代码生成: 单次覆盖全部输入单元 */
+    ObjFile *out = BACKEND_GEN(shared->unit);
+    release_shared(shared, pools);
+    shared = NULL;
+    pools = NULL;
+    if (!out) {
+        fprintf(stderr, "error: code generation failed\n");
+        goto fail_cleanup;
     }
 
     /* 注入 startup / runtime */
@@ -779,10 +707,7 @@ int main(int argc, char **argv) {
             if (hex_path && hex_path != asm_path) remove(hex_path);
             free(asm_path);
             free(hex_path);
-            for (Iter it5 = list_iter(input_paths); !iter_end(it5);) free(iter_next(&it5));
-            free(input_paths);
-            free(objs);
-            list_free(jobs);
+            free_input_paths(input_paths);
             pp_global_free();
             return 1;
         }
@@ -798,6 +723,7 @@ int main(int argc, char **argv) {
                 c251_backend_errors);
         if (asm_fp != stdout && asm_path) remove(asm_path);
         if (hex_fp != stdout && hex_fp != asm_fp && hex_path) remove(hex_path);
+        if (out) obj_free(out);
         goto fail_cleanup;
     }
 #endif
@@ -807,29 +733,20 @@ int main(int argc, char **argv) {
     if (hex_fp != stdout && hex_fp != asm_fp) fclose(hex_fp);
     free(asm_path);
     free(hex_path);
-
-    /* 释放 input_paths 列表内存 */
-    for (Iter it3 = list_iter(input_paths); !iter_end(it3);) free(iter_next(&it3));
-    free(input_paths);
-    free(objs);
-    list_free(jobs);
+    free_input_paths(input_paths);
     pp_global_free();
     return 0;
 
 fail_cleanup:
     /* 清理 on error */
-    for (Iter it4 = list_iter(objs); !iter_end(it4);) {
-        ObjFile *o = iter_next(&it4);
-        if (o) obj_free(o);
-    }
-    for (Iter it5 = list_iter(input_paths); !iter_end(it5);) free(iter_next(&it5));
-    free(input_paths);
-    free(objs);
-    list_free(jobs);
+    release_shared(shared, pools);
     if (asm_fp != stdout) fclose(asm_fp);
     if (hex_fp != stdout && hex_fp != asm_fp) fclose(hex_fp);
+    if (asm_path) remove(asm_path);
+    if (hex_path && hex_path != asm_path) remove(hex_path);
     free(asm_path);
     free(hex_path);
+    free_input_paths(input_paths);
     return 1;
 }
 
