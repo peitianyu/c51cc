@@ -772,7 +772,9 @@ static bool relocate_interval_for_coalesce(LinearScanContext* lsc, C51GenContext
     bool busy[8] = {false};
     for (int j = 0; j < dst_size && dst_reg + j < 8; j++) busy[dst_reg + j] = true;
     for (int j = 0; j < lsc->interval_count; j++) {
-        if (j == other_idx || j == src_iv || j == dst_iv) continue;
+        /* 不跳过 src_iv: src 尚未确定能归并到 dst_reg, 不能把它当前占用的
+         * 寄存器当成空闲 (否则归并失败时 other 会与 src 撞车) */
+        if (j == other_idx || j == dst_iv) continue;
         LiveInterval* other = &lsc->intervals[j];
         if (other->val <= 0) continue;
         if (other->reg < 0 || other->reg == SPILL_REG || other->reg == ACC_REG) continue;
@@ -780,10 +782,15 @@ static bool relocate_interval_for_coalesce(LinearScanContext* lsc, C51GenContext
         for (int ri = 0; ri < other->size && other->reg + ri < 8; ri++)
             busy[other->reg + ri] = true;
     }
+    /* 迁入的目标寄存器不能在被调用者破坏的范围内 (区间跨 call 时) */
+    unsigned int o_clobber = 0;
+    if (genctx->current_func)
+        o_clobber = interval_call_clobber_mask(genctx->current_func, genctx, o->start, o->end);
     const int* rorder = alloc_order_for_interval(o);
     for (int oi = 0; oi < 8; oi++) {
         int r = rorder[oi];
         if (r < k_temp_reg_min || r + o->size - 1 > k_temp_reg_max) continue;
+        if (interval_reg_range_clobbered(o_clobber, r, o->size)) continue;
         bool ok = true;
         for (int ri = 0; ri < o->size; ri++) {
             if (r + ri < 0 || r + ri >= 8 || busy[r + ri]) { ok = false; break; }
@@ -932,6 +939,15 @@ static void coalesce_phi_registers(LinearScanContext* lsc, C51GenContext* genctx
                                 if (qv == dst_val) { conflict = true; break; }
                             }
                         }
+                    }
+
+                    /* src 合并进 dst_reg 前: dst_reg 不能在 src 生命周期内被 call 破坏
+                     * (先检查再迁移, 避免迁移完成后才发现不能归并) */
+                    if (!conflict) {
+                        unsigned int src_clobber = interval_call_clobber_mask(
+                            coalesce_func, genctx, src_start, src_end);
+                        if (interval_reg_range_clobbered(src_clobber, dst_reg, dst_size))
+                            conflict = true;
                     }
 
                     for (int ci = 0; ci < lsc->interval_count && !conflict; ci++) {

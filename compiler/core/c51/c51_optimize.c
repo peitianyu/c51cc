@@ -686,10 +686,13 @@ static int peephole_anl_bit0_branch(List* instrs, int start) {
     ins2->op = is_jnz ? strdup("JB") : strdup("JNB");
 
     /* 修改参数：从 [label] 改为 [ACC.0, label] */
-    /* 原来只有 1 个参数 label，需要插入 ACC.0 在前面 */
+    /* 原来只有 1 个参数 label，需要插入 ACC.0 在前面。
+     * 注意: label 指向 head->elem, 先复制再释放 (否则 strdup(label) 读到
+     * 被 strdup("ACC.0") 复用的已释放内存, 标签变成 ACC.0)。 */
+    char* label_copy = strdup(label);
     free(ins2->args->head->elem);
     ins2->args->head->elem = strdup("ACC.0");
-    list_push(ins2->args, strdup(label));
+    list_push(ins2->args, label_copy);
 
     /* 删除 ANL A, #1 */
     remove_instr(instrs, start);

@@ -1,6 +1,6 @@
 
-#ifdef __C251__
-/* C251: int = 16 bit, pointer = 16 bit */
+#if defined(__C251__) || defined(__C51__)
+/* C251 / C51: int = 16 bit, pointer = 16 bit */
 int
 main()
 {

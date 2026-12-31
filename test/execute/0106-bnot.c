@@ -1,14 +1,19 @@
 
-#ifdef __C251__
-/* C251: int = 16 bit, long long not supported */
+#if defined(__C251__) || defined(__C51__)
+/* C251 / C51: int = 16 bit, long = 32 bit (long long 按 32 位 long 处理) */
 int
 main()
 {
 	int x;
+	long l;
 	x = 0;
 	x = ~x;
 	if (x != 0xffff)
 		return 1;
+	l = 0;
+	l = ~l;
+	if (l != 0xffffffff)
+		return 2;
 	return 0;
 }
 #else
