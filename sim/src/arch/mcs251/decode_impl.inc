@@ -164,24 +164,29 @@ static void regop2_word(MCS251 *c, int op, int rd, int rs)
         mcs251_st_wrj16(c, rd, r); break; }
     case OP_MUL: {
         uint32_t res = (uint32_t)a * b;
-        /* C251 MUL WRj,WRj: 32 位结果 → 目标 WRj 的 DR 对 (partner = rd ^ 2),
-           低字 → 目标 WRj (rd), 高字 → partner。Keil golden_compute:
-           MUL WR6,WR4; XRL WR4,WR4 (清高字); MOV [..],WR6 (结果读低字 WR6)。 */
-        mcs251_st_wrj16(c, rd, res & 0xFFFF);
-        mcs251_st_wrj16(c, rd ^ 2, (res >> 16) & 0xFFFF);
+        /* C251 MUL WRj,WRk: 32 位结果落到 WRj 所在的【对齐 DR 对】:
+           偶字 (R 索引 & ~2) = 高字, 奇字 = 低字 (大端). 即无论目标是
+           DR 的高字 (WR0/WR4) 还是低字 (WR2/WR6), 高字总在偶数字。
+           证据: Keil C2SXS.LIB ?C?LMUL "MUL WR0,WR6 ... MOV WR4,WR2; ...
+           ADD WR4,WR2" — 跨项必须取 LW (WR2) 才能得到正确高字;
+           ?C?LIMUL 的 "MUL WR2,WR0" 同款. (旧实现 low→target 只对
+           奇字目标碰巧成立 — 导致 Keil 链接库的 long 用例返回值错.) */
+        int base = rd & ~2;              /* 对齐 DR 的偶字 (高字) */
+        mcs251_st_wrj16(c, base, (res >> 16) & 0xFFFF);
+        mcs251_st_wrj16(c, base ^ 2, res & 0xFFFF);
         mcs251_muldiv8_flags(c, res > 0xFFFF);
         mcs251_logicw_flags(c, res, 2);
         break; }
     case OP_DIV: {
         uint16_t q = 0, r = 0, ov = 0;
         if (b != 0) { q = a / b; r = a % b; } else { ov = 1; }
-        /* C251 DIV WRj,WRj: 商→目标 WRj (rd), 余数→ DR 对另一侧。
-           Keil golden_compute: DIV WR6,WR4; MOV [..],WR6 (商读 WR6);
-           DIV WR4,WR6; MOV [..],WR4 (商读 WR4)。原实现余数→rd 反了
-           (u16 无符号除法 suite 06 商错; ?C?LIB_CODE 符号 helper 也
-           依赖商→WR6)。 */
-        mcs251_st_wrj16(c, rd, q);
-        mcs251_st_wrj16(c, (rd & 2) == 0 ? rd + 2 : rd - 2, r);
+        /* C251 DIV WRj,WRk: 结果落到 WRj 所在的【对齐 DR 对】:
+           奇字 (低字) = 商, 偶字 (高字) = 余数. 证据: Keil ?C?ULDIV:
+           "DIV WR6,WR2; MOV WR2,WR4" (余数 → WR4 = 偶字) 与
+           "DIV WR4,WR8; MOV WR0,WR4" (余数在读框 → WR4 = 偶字, 商在 WR6). */
+        int base = rd & ~2;
+        mcs251_st_wrj16(c, base ^ 2, q);   /* 商 → 奇字 (低字) */
+        mcs251_st_wrj16(c, base, r);       /* 余数 → 偶字 (高字) */
         mcs251_muldiv8_flags(c, ov);
         mcs251_logicw_flags(c, q, 2);
         break; }
@@ -451,10 +456,7 @@ static void regop2_generic(MCS251 *c, int op, uint8_t b1)
         int k = idx * 4;
         uint8_t b2 = fetch8(c);
         int m = b2 >> 4;
-        fprintf(stderr, "[DEC-B] pc=%04X b1=%02X b2=%02X idx=%d k=%d m=%d op=%d cy=%llu\n",
-                (unsigned)(c->pc - 3), b1, b2, idx, k, m, op,
-                (unsigned long long)c->cycles);
-        regop2_ind(c, op, m, 1, mcs251_ld_drk32(c, k) & 0xFFFFFF, 1);
+        regop2_ind(c, op, m, 1, mcs251_dr_addr24(c, k), 1);
         break; }
     case 0x3: { /* Rm,dir16 */
         int m = idx;
@@ -597,7 +599,7 @@ static void inc_dec_short(MCS251 *c, int dec)
         uint8_t b2 = fetch8(c);
         uint32_t addr;
         if (b1 & 2) {  /* @DRk (far: 路由 XFR/code) */
-            addr = mcs251_ld_drk32(c, idx * 4) & 0xFFFFFF;
+            addr = mcs251_dr_addr24(c, idx * 4);
             if (dec)
                 mcs251_st_far16(c, addr, mcs251_ld_wrj16(c, (b2 >> 4) * 2));
             else
@@ -705,6 +707,14 @@ static void mov_dis(MCS251 *c, uint8_t op0)
         uint32_t addr = (mcs251_ld_wrj16(c, lo * 2) + dis) & 0xFFFF;
         mcs251_st_mem8(c, addr, mcs251_ld_reg8(c, hi));
         break; }
+    case 0x29: { /* MOV Rm,@DRk+dis16 (far 字节读, Keil 133: 29 73 0001) */
+        uint32_t addr = (mcs251_dr_addr24(c, lo * 4) + dis) & 0xFFFFFF;
+        mcs251_st_reg8(c, hi, mcs251_ld_far8(c, addr));
+        break; }
+    case 0x39: { /* MOV @DRk+dis16,Rm (far 字节写) */
+        uint32_t addr = (mcs251_dr_addr24(c, lo * 4) + dis) & 0xFFFFFF;
+        mcs251_st_far8(c, addr, mcs251_ld_reg8(c, hi));
+        break; }
     case 0x49: { /* MOV WRj,@WRj+dis16 (字级位移读, int 数组折叠) */
         uint32_t addr = (mcs251_ld_wrj16(c, lo * 2) + dis) & 0xFFFF;
         mcs251_st_wrj16(c, hi * 2, mcs251_ld_mem16(c, addr));
@@ -714,14 +724,14 @@ static void mov_dis(MCS251 *c, uint8_t op0)
         mcs251_st_mem16(c, addr, mcs251_ld_wrj16(c, hi * 2));
         break; }
     case 0x69: { /* MOV WRj,@DRk+dis16 (far: 路由 XFR/code) */
-        uint32_t addr = (mcs251_ld_drk32(c, lo * 4) + dis) & 0xFFFFFF;
+        uint32_t addr = (mcs251_dr_addr24(c, lo * 4) + dis) & 0xFFFFFF;
         mcs251_st_wrj16(c, hi * 2, mcs251_ld_far16(c, addr));
         break; }
     case 0x79: { /* MOV @DRk+dis16,WRj (far: 路由 XFR/code) */
-        uint32_t addr = (mcs251_ld_drk32(c, lo * 4) + dis) & 0xFFFFFF;
+        uint32_t addr = (mcs251_dr_addr24(c, lo * 4) + dis) & 0xFFFFFF;
         mcs251_st_far16(c, addr, mcs251_ld_wrj16(c, hi * 2));
         break; }
-    default: break;   /* 0x29/0x39/0x49/0x59 未用 */
+    default: break;   /* 0x29/0x39 far 字节位移读写已补 */
     }
 }
 
@@ -851,7 +861,7 @@ static void mov_op1_reg(MCS251 *c)
         break; }
     case 0xB: { /* MOV @DRk,Rm : byte2 = m 0000 (far: 路由 XFR/code) */
         uint8_t b2 = fetch8(c);
-        uint32_t addr = mcs251_ld_drk32(c, idx * 4) & 0xFFFFFF;
+        uint32_t addr = mcs251_dr_addr24(c, idx * 4);
         mcs251_st_far8(c, addr, mcs251_ld_reg8(c, b2 >> 4));
         break; }
     case 0x3: { /* MOV dir16,Rm */
@@ -943,6 +953,7 @@ static void decode_8051(MCS251 *c, uint8_t op0)
            并发中断 (UART TX TI+RX RI 重叠) 不丢失。普通 RET (main
            返回) 无 pending, 不影响 restart 判定。 */
         c->in_isr = 0;
+        c->irq_after_reti = 1;   /* RETI 后允许至少 1 条指令执行 (8051 语义) */
         if (mcs251_irq_pending(c))
             c->irq_requested = 1;
         break;                         /* RETI */

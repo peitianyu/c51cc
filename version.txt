@@ -932,3 +932,33 @@ version: 0.4.0 (c51 全面优化: 可比用例指令数/代码字节均低于 Ke
     (18710/21012)；另 4 个返回值不一致用例按 keil_compare 口径排除
     (129/23 Keil 非重入递归、92_volatile_loop_sfr、58_sizeof)
   - 回归: c51 suite 133/133 PASS
+
+version: 0.4.1 (c251 Keil 语义对齐修复 + 尺寸/指令数优化 + Keil 对比工具, 2026-12-31)
+  - 语义修复 (Keil C2SXS.LIB 实证): sim 的 MUL/DIV WRj,WRk 结果改为写入 WRj 所在的
+    对齐 DR 对 (偶字=高字/余数, 奇字=低字/商), 修 110/112/114/124/126/42 等 Keil 侧
+    long 用例返回值不一致; 编译器 ?C?LMUL 改用奇字 WR18、16 位 MUL 目标优先奇字
+    (want_odd_word, 偶字兜底补 MOV)、16 位无符号 DIV 商/余按 (t1&2)?t1:t1^2 取
+  - sim 补齐: 0x29/0x39 (MOV Rm,@DRk+dis16 / MOV @DRk+dis16,Rm far 字节位移读写);
+    @DR56=DPTR 的 far 有效地址 (DPXL:DPH:DPL) + far 段路由 (0x00xxxx=EDATA,
+    0x01xxxx=XDATA, 见 Keil map); 8051 "RETI 后至少执行 1 条指令才响应下一中断" 语义;
+    CLI 新增 --run-state (输出 arch/pc/cycles/icount/stop)
+  - 编译器 sbit 修复: 非位寻址 SFR 的 sbit (STC32G AUXR=0x8E T0x12 / P_SW2=0xBA
+    EAXFR) 改用 251 源模式 0xA9 前缀位指令 (显式 byte+bit, Keil 实证 A9 D7 8E);
+    旧实现按 8051 位地址 saddr|bit 编码, 错落到 TCON.7(TF1) / IP.7
+  - 优化: ?C?SIDIV16 重写为 Keil 风格 (F0 存商符号, 正数快路径 8 条);
+    ?C?ULDIV/?C?SLDIV 增加两操作数高字为 0 时单条 16 位硬件 DIV 快路径
+    (127_isr_long_scratch 指令 24169->5297 < Keil 7432, 75_timer0_irq 3713->371);
+    2 的幂常量除模强度削减 (有符号允许 2; 无符号 div->SRL / mod->ANL);
+    SSA 同符号地址差值常量折叠 (&x[1]-&x[0], 0038-ptradd 123->32B < Keil 56B);
+    不可达 ret-only 块清理 (0034-logandor 125->115B 等)
+  - 测试: 85_interrupt_using 的 TH0 0xFF->0xF0 (T0x12=1 时 mode2 重装 0xFF 每时钟
+    溢出 = 中断风暴, 期望 t0_flag==1 不可达, Keil 同样挂死)
+  - 工具/文档: 新增 scripts/c251/keil_compare.py (code/ins/ret 三列对比 + 缓存);
+    docs/keil-c251-long-golden.md 增补 §5 (MUL/DIV 对齐 DR 对规则与实证)
+  - 回归: c251 suite 133/133、execute 106/106、sim functional 103/103、
+    c51 suite 133/133、diff_8051 104/104
+  - Keil 对比 (-O1 vs OPTIMIZE(9,SIZE)): suite code 91.8% ins 0.07 (无 ins 超标),
+    execute code 47.5% ins 1.34 (0042-prime ins 1.44 主导); 仍有 16 项 code 超标
+    (suite 108/132/133/130/114/129/23/126/18/86/82/124/112; execute 0034/0042/0057/0041)
+  - 已知遗留: c251cc u8 累加未按 8 位截断 (92_volatile_loop_sfr 期望依赖此 bug);
+    58_sizeof/0039-sizeof 为指针宽度设计差异 (Keil 通用指针 3B vs c251cc 2B)

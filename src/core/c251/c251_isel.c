@@ -287,9 +287,11 @@ static bool wr_partner_pinned(ISelContext* isel, int w) {
  * 调用方需自行避免复用（emit_phi_copies 用 avoid 列表收集已用 WR）。 */
 static int isel_temp_wr_avoid_list(ISelContext* isel, const int *avoid, int navoid) {
     C251GenContext *ctx = isel->ctx;
+    int odd = isel->want_odd_word;
     for (int w = 0; w <= 14; w += 2) {
         if (w == 10) continue;   /* WR10 含 A=R11 → 不分配 */
         if (w == 8 && isel->dr8_pinned) continue;  /* DR8 pinned 槽 */
+        if (odd && !(w & 2)) continue;
         if (isel->temp_busy[w/2]) continue;
         int hit = 0;
         for (int i = 0; i < navoid; i++) if (w == avoid[i]) { hit = 1; break; }
@@ -300,6 +302,7 @@ static int isel_temp_wr_avoid_list(ISelContext* isel, const int *avoid, int navo
     for (int w = 0; w <= 14; w += 2) {
         if (w == 10) continue;
         if (w == 8 && isel->dr8_pinned) continue;
+        if (odd && !(w & 2)) continue;
         if (isel->temp_busy[w/2]) continue;
         int hit = 0;
         for (int i = 0; i < navoid; i++) if (w == avoid[i]) { hit = 1; break; }
@@ -314,6 +317,7 @@ static int isel_temp_wr_avoid_list(ISelContext* isel, const int *avoid, int navo
     for (int w = 0; w <= 14; w += 2) {
         if (w == 10) continue;
         if (w == 8 && isel->dr8_pinned) continue;
+        if (odd && !(w & 2)) continue;
         if (isel->temp_busy[w/2]) continue;
         int hit = 0;
         for (int i = 0; i < navoid; i++) if (w == avoid[i]) { hit = 1; break; }
@@ -331,22 +335,26 @@ static int isel_temp_wr_avoid_list(ISelContext* isel, const int *avoid, int navo
     }
     /* 兜底: 所有寄存器被活值/pinned 占用 → PUSH 保护后借用, 本指令结束后 POP 恢复。
      * 不强制溢出 (spill 会移除绑定/改变槽权威, 使已发射的前驱或回边代码读旧寄存器出错) */
-    for (int w = 0; w <= 14; w += 2) {
-        if (w == 10) continue;
-        if (w == 8 && isel->dr8_pinned) continue;
-        int hit = 0;
-        for (int i = 0; i < navoid; i++) if (w == avoid[i]) { hit = 1; break; }
-        if (hit) continue;
-        if (isel->temp_busy[w/2]) continue;
-        if (isel->partner_free && wr_partner_pinned(isel, w)) continue;
-        ValueName rv = isel->reg_val[w/2];
-        if (rv < 0) continue;
-        if (isel->temp_protect_cnt >= 8) break;
-        char wb[8]; snprintf(wb, sizeof(wb), "WR%d", w);
-        isel_emit(isel, "PUSH", wb, NULL);
-        isel->temp_protect[isel->temp_protect_cnt++] = w;
-        isel->temp_busy[w/2] = 1;
-        return w;
+    for (int pass = 0; pass < (odd ? 2 : 1); pass++) {
+        int need_odd = odd && pass == 0;
+        for (int w = 0; w <= 14; w += 2) {
+            if (w == 10) continue;
+            if (w == 8 && isel->dr8_pinned) continue;
+            if (need_odd && !(w & 2)) continue;
+            int hit = 0;
+            for (int i = 0; i < navoid; i++) if (w == avoid[i]) { hit = 1; break; }
+            if (hit) continue;
+            if (isel->temp_busy[w/2]) continue;
+            if (isel->partner_free && wr_partner_pinned(isel, w)) continue;
+            ValueName rv = isel->reg_val[w/2];
+            if (rv < 0) continue;
+            if (isel->temp_protect_cnt >= 8) break;
+            char wb[8]; snprintf(wb, sizeof(wb), "WR%d", w);
+            isel_emit(isel, "PUSH", wb, NULL);
+            isel->temp_protect[isel->temp_protect_cnt++] = w;
+            isel->temp_busy[w/2] = 1;
+            return w;
+        }
     }
     return 0; /* 理论不可达 */
 }
@@ -432,6 +440,7 @@ int isel_alloc_wr(ISelContext* isel, ValueName val) {
     for (int i = 0; i < 8; i++) {
         if (i == 5) continue;   /* WR10 (含 A=R11) */
         if (i == 4 && isel->dr8_pinned) continue;  /* DR8 pinned 槽 */
+        if (isel->want_odd_word && (i & 1) == 0) continue;  /* MUL: 只需奇字 */
         if (isel->partner_free && wr_partner_pinned(isel, i * 2)) continue;
         ValueName rv = isel->reg_val[i];
         if (rv >= 0 && !value_is_pinned(isel, rv)
@@ -446,6 +455,7 @@ int isel_alloc_wr(ISelContext* isel, ValueName val) {
         for (int i = 0; i < 8; i++) {
             if (i == 5) continue;
             if (i == 4 && isel->dr8_pinned) continue;
+            if (isel->want_odd_word && (i & 1) == 0) continue;
             if (isel->partner_free && wr_partner_pinned(isel, i * 2)) continue;
             if (isel->reg_val[i] < 0) { w = i * 2; break; }
         }
@@ -479,6 +489,7 @@ static int isel_alloc_wr_inplace(ISelContext* isel, ValueName dest, ValueName sr
     free(dk);
     int r = isel_value_reg(ctx, src);
     if (r < 0) return -1;
+    if (isel->want_odd_word && (r & 2) == 0) return -1;  /* MUL: 需奇字目标 */
     if (pinw >= 0 && r != pinw) return -1;
     bool src_pinned_phi = false;
     if (value_is_pinned(isel, src)) {
@@ -1685,6 +1696,20 @@ static void emit_udiv32_core_asm(ISelContext* hi, int* lseq) {
     isel_emit(hi, "JNE", l_loop, NULL);
 }
 
+/* 32 位除 16 位快路径: DR4(被除数)/DR0(除数) 高字均为 0 → 单条硬件 DIV.
+ * 商 → DR4, 余数 → DR0, RET. l_slow = 高字非零时跳转的标籾. */
+static void emit_udiv16_fastpath(ISelContext* hi, const char* l_slow) {
+    isel_emit(hi, "ORL", "WR4", "WR4");
+    isel_emit(hi, "JNE", l_slow, NULL);
+    isel_emit(hi, "ORL", "WR0", "WR0");
+    isel_emit(hi, "JNE", l_slow, NULL);
+    isel_emit(hi, "DIV", "WR6", "WR2");     /* 商 → WR6, 余 → WR4 (partner) */
+    isel_emit(hi, "MOV", "WR2", "WR4");     /* 余数 → DR0 低字 */
+    isel_emit(hi, "XRL", "WR0", "WR0");     /* DR0 高字 = 0 */
+    isel_emit(hi, "XRL", "WR4", "WR4");     /* 商高字 = 0 → DR4 */
+    isel_emit(hi, "RET", NULL, NULL);
+}
+
 void c251_emit_helpers(C251GenContext* ctx) {
     if (!ctx || !ctx->obj) return;
     if (!ctx->need_lmul && !ctx->need_sdiv16 && !ctx->need_sldiv && !ctx->need_uldiv) return;
@@ -1698,58 +1723,63 @@ void c251_emit_helpers(C251GenContext* ctx) {
     int lseq = 0;
     if (ctx->need_lmul) {
         helper_emit_begin(&hi, ctx->obj, sec_idx, "?C?LMUL");
-        /* a=DR4 (WR4:WR6), b=DR0 (WR0:WR2); 临时只用 WR14(+partner WR12),
-         * 不破坏 WR8 (常用 pinned 循环变量), 减少调用方 PUSH/POP。 */
-        /* 临时只用扩展 WR16(partner WR18), 不破坏 R0-R15 (WR8/DR12 等
-         * 调用方 live 值), 调用点 PUSH/POP 可被 clobber 裁剪掉 */
-        isel_emit(&hi, "MOV", "WR16", "WR6");   /* aL */
-        isel_emit(&hi, "MUL", "WR16", "WR0");   /* aL*bH → low WR16, high WR18 */
-        isel_emit(&hi, "MOV", "WR0", "WR16");   /* cross_b (bH 已消费) */
-        isel_emit(&hi, "MOV", "WR16", "WR4");   /* aH */
-        isel_emit(&hi, "MUL", "WR16", "WR2");   /* aH*bL → low WR16, high WR18 */
-        isel_emit(&hi, "ADD", "WR0", "WR16");   /* 交叉项低字和 */
+        /* a=DR4 (WR4:WR6), b=DR0 (WR0:WR2). 硬件 MUL/DIV 结果写【对齐 DR 对】:
+         * 奇字目标 (WR18 = DR16 低字) → low 在 WR18, high 在 WR16. 临时用扩展
+         * WR18 (partner WR16), 不破坏 R0-R15 (WR8/DR12 等调用方 live 值),
+         * 调用点 PUSH/POP 可被 clobber 裁剪掉. */
+        isel_emit(&hi, "MOV", "WR18", "WR6");   /* aL */
+        isel_emit(&hi, "MUL", "WR18", "WR0");   /* aL*bH → low WR18, high WR16 */
+        isel_emit(&hi, "MOV", "WR0", "WR18");   /* cross_b = low (bH 已消费) */
+        isel_emit(&hi, "MOV", "WR18", "WR4");   /* aH */
+        isel_emit(&hi, "MUL", "WR18", "WR2");   /* aH*bL → low WR18 */
+        isel_emit(&hi, "ADD", "WR0", "WR18");   /* 交叉项低字和 */
         isel_emit(&hi, "MUL", "WR6", "WR2");    /* aL*bL → low WR6, high WR4 */
         isel_emit(&hi, "ADD", "WR4", "WR0");    /* 结果→DR4 */
         isel_emit(&hi, "RET", NULL, NULL);
     }
     if (ctx->need_sdiv16) {
         helper_emit_begin(&hi, ctx->obj, sec_idx, "?C?SIDIV16");
-        /* WR6 = 被除数, WR4 = 除数 → WR6 = 商, WR4 = 余数 (WR0:R1 存符号计数) */
-        char l1[24], l2[24], l3[24], l4[24];
-        snprintf(l1, sizeof(l1), "?H%d", lseq++);
-        snprintf(l2, sizeof(l2), "?H%d", lseq++);
-        snprintf(l3, sizeof(l3), "?H%d", lseq++);
-        snprintf(l4, sizeof(l4), "?H%d", lseq++);
-        isel_emit(&hi, "XRL", "WR0", "WR0");
-        isel_emit(&hi, "MOV", "A", "R6");     /* 符号位 = WR6 高字节 bit7 */
-        isel_emit(&hi, "JNB", "0xE7", l1);
-        isel_emit(&hi, "XRL", "WR6", "#FFFF");
-        isel_emit(&hi, "INC", "WR6", NULL);
-        isel_emit(&hi, "INC", "R0", NULL);
-        isel_emit(&hi, "INC", "R1", NULL);
-        helper_emit_label(&hi, l1);
-        isel_emit(&hi, "MOV", "A", "R4");
-        isel_emit(&hi, "JNB", "0xE7", l2);
+        /* WR6 = 被除数, WR4 = 除数 → WR6 = 商 (向零截断), WR4 = 余数.
+         * 写法对齐 Keil C2SXS.LIB ?C?SIDIV: PSW.5(F0)=商符号位,
+         * 正数快路径只跑 CLR/MOV/JNB/MOV/JNB/DIV/JNB/RET = 8 条. */
+        char l_b[24], l_a_pos[24], l_q[24], l_done[24];
+        snprintf(l_b, sizeof(l_b), "?H%d", lseq++);
+        snprintf(l_a_pos, sizeof(l_a_pos), "?H%d", lseq++);
+        snprintf(l_q, sizeof(l_q), "?H%d", lseq++);
+        snprintf(l_done, sizeof(l_done), "?H%d", lseq++);
+        isel_emit(&hi, "CLR", "0xD5", NULL);        /* F0 = 0 (商符号位) */
+        isel_emit(&hi, "MOV", "A", "R4");          /* 除数高字节 (符号位) */
+        isel_emit(&hi, "JNB", "0xE7", l_b);
+        isel_emit(&hi, "CPL", "0xD5", NULL);
         isel_emit(&hi, "XRL", "WR4", "#FFFF");
         isel_emit(&hi, "INC", "WR4", NULL);
-        isel_emit(&hi, "INC", "R0", NULL);
-        helper_emit_label(&hi, l2);
-        isel_emit(&hi, "DIV", "WR6", "WR4");
-        isel_emit(&hi, "MOV", "A", "R0");
-        isel_emit(&hi, "DEC", "A", NULL);
-        isel_emit(&hi, "JNZ", l3, NULL);
+        helper_emit_label(&hi, l_b);
+        isel_emit(&hi, "MOV", "A", "R6");          /* 被除数高字节 */
+        isel_emit(&hi, "JNB", "0xE7", l_a_pos);
+        isel_emit(&hi, "CPL", "0xD5", NULL);
         isel_emit(&hi, "XRL", "WR6", "#FFFF");
         isel_emit(&hi, "INC", "WR6", NULL);
-        helper_emit_label(&hi, l3);
-        isel_emit(&hi, "MOV", "A", "R1");
-        isel_emit(&hi, "JZ", l4, NULL);
+        isel_emit(&hi, "DIV", "WR6", "WR4");      /* 负被除数路径: 余数需取负 */
         isel_emit(&hi, "XRL", "WR4", "#FFFF");
         isel_emit(&hi, "INC", "WR4", NULL);
-        helper_emit_label(&hi, l4);
+        isel_emit(&hi, "SJMP", l_q, NULL);
+        helper_emit_label(&hi, l_a_pos);
+        isel_emit(&hi, "DIV", "WR6", "WR4");      /* 正被除数: 余数符号已正确 */
+        helper_emit_label(&hi, l_q);
+        isel_emit(&hi, "JNB", "0xD5", l_done);
+        isel_emit(&hi, "XRL", "WR6", "#FFFF");
+        isel_emit(&hi, "INC", "WR6", NULL);
+        helper_emit_label(&hi, l_done);
         isel_emit(&hi, "RET", NULL, NULL);
     }
     if (ctx->need_uldiv) {
         helper_emit_begin(&hi, ctx->obj, sec_idx, "?C?ULDIV");
+        /* 快路径: 被除数/除数高字均 0 → 单条 16 位硬件 DIV (与 Keil ?C?ULDIV
+         * 同思路; 免 32 轮移位-减法). */
+        char l_slow[24];
+        snprintf(l_slow, sizeof(l_slow), "?H%d", lseq++);
+        emit_udiv16_fastpath(&hi, l_slow);
+        helper_emit_label(&hi, l_slow);
         emit_udiv32_core_asm(&hi, &lseq);
         isel_emit(&hi, "MOV", "DR0", "DR16");   /* 余数 DR16 → DR0 (2B) */
         isel_emit(&hi, "RET", NULL, NULL);
@@ -1781,7 +1811,24 @@ void c251_emit_helpers(C251GenContext* ctx) {
         isel_emit(&hi, "SUB", "DR20", "DR0");
         isel_emit(&hi, "MOV", "DR0", "DR20");
         helper_emit_label(&hi, l_bpos);
+        /* 快路径: 两操作数高字均为 0 → 单条 16 位硬件 DIV, 结果归位到
+         * DR4(商)/DR16(余), 再并入下方符号修正. (x/3 类小被除数走此路) */
+        char l_slow[24], l_fix[24];
+        snprintf(l_slow, sizeof(l_slow), "?H%d", lseq++);
+        snprintf(l_fix, sizeof(l_fix), "?H%d", lseq++);
+        isel_emit(&hi, "ORL", "WR4", "WR4");
+        isel_emit(&hi, "JNE", l_slow, NULL);
+        isel_emit(&hi, "ORL", "WR0", "WR0");
+        isel_emit(&hi, "JNE", l_slow, NULL);
+        isel_emit(&hi, "DIV", "WR6", "WR2");     /* 商 → WR6, 余 → WR4 */
+        isel_emit(&hi, "MOV", "WR2", "WR4");     /* 余数 → DR0 低字 */
+        isel_emit(&hi, "XRL", "WR0", "WR0");     /* DR0 高字 = 0 */
+        isel_emit(&hi, "XRL", "WR4", "WR4");     /* 商高字 = 0 → DR4 */
+        isel_emit(&hi, "MOV", "DR16", "DR0");   /* 余数 → DR16 (与慢路径统一) */
+        isel_emit(&hi, "SJMP", l_fix, NULL);
+        helper_emit_label(&hi, l_slow);
         emit_udiv32_core_asm(&hi, &lseq);
+        helper_emit_label(&hi, l_fix);
         /* 商符号 = F0 ^ F1 */
         isel_emit(&hi, "JNB", "0xF0", l_fapos);
         isel_emit(&hi, "JB", "0xF1", l_qdone);
@@ -1928,6 +1975,17 @@ static int sfr_lookup(C251GenContext *ctx, const char *sym, int *addr, int *bit)
 static unsigned sbit_ba(int saddr, int sbit) {
     if (saddr >= 0x80) return (unsigned)(saddr | (sbit & 7)) & 0xFF;
     return (unsigned)((saddr - 0x20) * 8 + (sbit & 7)) & 0xFF;
+}
+
+/* sbit 操作数文本: 位寻址 SFR (0x80+ 且 8 对齐) / IRAM 位区 → 经典 8051 位地址
+ * "0xNN"; 非位寻址 SFR (STC32G AUXR=0x8E T0x12 / P_SW2=0xBA EAXFR 等) →
+ * "0xNN.b" 形式, 由编码器发射 251 源模式 0xA9 前缀位指令 (显式 byte+bit;
+ * Keil 实证 sbit T0x12=AUXR^7 → A9 D7 8E SETB T0x12). */
+static void sbit_arg(char *buf, size_t n, int saddr, int sbit) {
+    if (saddr >= 0x80 && (saddr & 7) != 0)
+        snprintf(buf, n, "0x%02X.%d", saddr & 0xFF, sbit & 7);
+    else
+        snprintf(buf, n, "0x%02X", sbit_ba(saddr, sbit));
 }
 
 /* 从 SSA 指令取 src1/src2 值名 */
@@ -4009,7 +4067,10 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
         int wr = -1;
         if (ins->op == IROP_MUL) {
             /* MUL WRj 会写 partner (j^2): 禁止就地复用 partner 被 pinned 活值占用的
-             * 源寄存器 (否则为保 pinned 值每轮 spill/reload), 改选 partner 空闲的 WR */
+             * 源寄存器 (否则为保 pinned 值每轮 spill/reload), 改选 partner 空闲的 WR。
+             * 另: C251 硬件把 32 位积的【低字】放到 DR 对的奇字 (WR2/WR6/WR10/WR14),
+             * 偶字拿高字 → MUL 结果拥有者优先分配奇字。 */
+            isel->want_odd_word = 1;
             int r1 = isel_value_reg(ctx, s1);
             bool partner_pinned = false;
             if (r1 >= 0) {
@@ -4025,22 +4086,34 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             wr = isel_alloc_wr(isel, ins->dest);
             isel->partner_free = 0;
         }
+        isel->want_odd_word = 0;
         if (wr >= 0) {
             char wbuf[16]; wr_name(wbuf, sizeof(wbuf), wr);
             if (ins->op == IROP_MUL) spill_partner_before_mul(isel, wr, s1, s2);
             load_value_to_wr(isel, s1, wr);
             emit_binop_src2(isel, opm, ins->op, wbuf, wr, s1, s2, il, ins->imm.ival);
+            /* 偶字目标 : 低字落在 partner → 搬回目标 (仅奇数槽均被占时) */
+            if (ins->op == IROP_MUL && (wr & 2) == 0) {
+                char pbuf[16]; wr_name(pbuf, sizeof(pbuf), wr ^ 2);
+                isel_emit(isel, "MOV", wbuf, pbuf);
+            }
         } else {
             /* dest 溢出：计算到临时 → 存槽 */
-            if (ins->op == IROP_MUL) isel->partner_free = 1;
+            if (ins->op == IROP_MUL) { isel->partner_free = 1; isel->want_odd_word = 1; }
             int tmp = isel_temp_wr(isel, -1, -1);
             isel->partner_free = 0;
+            isel->want_odd_word = 0;
             char tbuf[16]; wr_name(tbuf, sizeof(tbuf), tmp);
             if (ins->op == IROP_MUL) spill_partner_before_mul(isel, tmp, s1, s2);
             load_value_to_wr(isel, s1, tmp);
             emit_binop_src2(isel, opm, ins->op, tbuf, tmp, s1, s2, il, ins->imm.ival);
             char *sp = alloc_spill_w(isel, ins->dest);
-            isel_emit(isel, "MOV", sp, tbuf);
+            if (ins->op == IROP_MUL && (tmp & 2) == 0) {
+                char pbuf[16]; wr_name(pbuf, sizeof(pbuf), tmp ^ 2);
+                isel_emit(isel, "MOV", sp, pbuf);
+            } else {
+                isel_emit(isel, "MOV", sp, tbuf);
+            }
         }
         break;
     }
@@ -4360,9 +4433,56 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             break;
         }
         if (us) {
-            /* 无符号：直接 DIV t1,t2 → q=t1, r=partner(t1) */
+            /* 无符号 16 位除/模 2^k 常量 → 移位/按位与 (16 位 SRL / ANL,
+             * 省硬件 DIV 与寄存器对齐开销; 模 2^k 只需 ANL 掩码) */
+            int64_t pcv2 = 0;
+            if (isel_const_of(ctx, ins, s2, &pcv2) && pcv2 >= 1 && pcv2 <= 0x8000
+                && (pcv2 & (pcv2 - 1)) == 0) {
+                int wr = isel_alloc_wr_inplace(isel, ins->dest, s1);
+                if (wr < 0) wr = isel_alloc_wr(isel, ins->dest);
+                if (wr >= 0) {
+                    char wbuf[16]; wr_name(wbuf, sizeof(wbuf), wr);
+                    if (s1 < 0 && has_imm_label(ins)) {
+                        char imm[32]; snprintf(imm, sizeof(imm), "#%lld", ins->imm.ival & 0xFFFF);
+                        isel_emit(isel, "MOV", wbuf, imm);
+                    } else {
+                        load_value_to_wr(isel, s1, wr);
+                    }
+                    if (want_mod) {
+                        char imm[32]; snprintf(imm, sizeof(imm), "#%lld", (long long)(pcv2 - 1) & 0xFFFF);
+                        isel_emit(isel, "ANL", wbuf, imm);   /* x % 2^k = x & (2^k-1) */
+                    } else {
+                        int ksh = 0; int64_t tv = pcv2;
+                        while (tv > 1) { tv >>= 1; ksh++; }
+                        for (int sh = 0; sh < ksh; sh++) isel_emit(isel, "SRL", wbuf, NULL);
+                    }
+                } else {
+                    int t = isel_temp_wr(isel, -1, -1);
+                    char tbuf[16]; wr_name(tbuf, sizeof(tbuf), t);
+                    if (s1 < 0 && has_imm_label(ins)) {
+                        char imm[32]; snprintf(imm, sizeof(imm), "#%lld", ins->imm.ival & 0xFFFF);
+                        isel_emit(isel, "MOV", tbuf, imm);
+                    } else {
+                        load_value_to_wr(isel, s1, t);
+                    }
+                    if (want_mod) {
+                        char imm[32]; snprintf(imm, sizeof(imm), "#%lld", (long long)(pcv2 - 1) & 0xFFFF);
+                        isel_emit(isel, "ANL", tbuf, imm);
+                    } else {
+                        int ksh = 0; int64_t tv = pcv2;
+                        while (tv > 1) { tv >>= 1; ksh++; }
+                        for (int sh = 0; sh < ksh; sh++) isel_emit(isel, "SRL", tbuf, NULL);
+                    }
+                    char *sp = alloc_spill_w(isel, ins->dest);
+                    isel_emit(isel, "MOV", sp, tbuf);
+                }
+                break;
+            }
+            /* 无符号：直接 DIV t1,t2 → 商在奇字 (低字), 余数在偶字 (高字) */
             isel->partner_free = 1;
+            isel->want_odd_word = 1;      /* 尽量让商直接落 t1 */
             int t1 = isel_temp_wr(isel, -1, -1);
+            isel->want_odd_word = 0;
             int t2 = isel_temp_wr(isel, t1, -1);
             isel->partner_free = 0;
             char b1[16], b2[16]; wr_name(b1, sizeof(b1), t1); wr_name(b2, sizeof(b2), t2);
@@ -4376,7 +4496,10 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             /* DIV 余数写 partner(t1) — 活值先溢出 (0041-queen 同类) */
             spill_partner_if_live(isel, t1);
             isel_emit(isel, "DIV", b1, b2);
-            int pr = (t1 & 2) == 0 ? t1 + 2 : t1 - 2;  /* 余数所在 DR 对另一侧 */
+            /* C251 硬件: DR 对奇字 = 商, 偶字 = 余数。t1 为偶字时商落在 partner。 */
+            int qr = (t1 & 2) ? t1 : (t1 ^ 2);   /* 商所在 WR */
+            int pr = qr ^ 2;                     /* 余数所在 WR */
+            char qbuf[16]; wr_name(qbuf, sizeof(qbuf), qr);
             char pbuf[16]; wr_name(pbuf, sizeof(pbuf), pr);
             int dw = isel_alloc_wr(isel, ins->dest);
             if (want_mod) {
@@ -4384,16 +4507,16 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 else if (dw < 0) { char *sp = alloc_spill_w(isel, ins->dest); isel_emit(isel, "MOV", sp, pbuf); }
                 /* dw == pr：余数已在 dest */
             } else {
-                if (dw >= 0 && dw != t1) { char db[16]; wr_name(db, sizeof(db), dw); isel_emit(isel, "MOV", db, b1); }
-                else if (dw < 0) { char *sp = alloc_spill_w(isel, ins->dest); isel_emit(isel, "MOV", sp, b1); }
-                /* dw == t1：商已在 dest */
+                if (dw >= 0 && dw != qr) { char db[16]; wr_name(db, sizeof(db), dw); isel_emit(isel, "MOV", db, qbuf); }
+                else if (dw < 0) { char *sp = alloc_spill_w(isel, ins->dest); isel_emit(isel, "MOV", sp, qbuf); }
+                /* dw == qr：商已在 dest */
             }
         } else {
             /* 有符号 16 位除 2^k 常量: 截断向零 = x>=0 ? x>>k : (x+(2^k-1))>>k
              * (SRA 算术右移), 避免调用 ?C?SIDIV16 及栈保存/helper 开销 */
             int64_t pcv = 0;
             if (!want_mod && isel_const_of(ctx, ins, s2, &pcv)
-                && pcv > 2 && pcv <= 0x4000 && (pcv & (pcv - 1)) == 0) {
+                && pcv >= 2 && pcv <= 0x4000 && (pcv & (pcv - 1)) == 0) {
                 int kshift = 0;
                 int64_t tmpv = pcv;
                 while (tmpv > 1) { tmpv >>= 1; kshift++; }
@@ -5507,7 +5630,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                     char dirdesc[32]; snprintf(dirdesc, sizeof(dirdesc), "0x%02X", saddr);
                     if (sbit >= 0) {
                         /* sbit 常量写: 值&1 → SETB/CLR 位直接操作 (Keil 同款, 省 6+ 指令 RMW) */
-                        char ba[16]; snprintf(ba, sizeof(ba), "0x%02X", sbit_ba(saddr, sbit));
+                        char ba[16]; sbit_arg(ba, sizeof(ba), saddr, sbit);
                         isel_emit(isel, (ins->imm.ival & 1) ? "SETB" : "CLR", ba, NULL);
                         break;
                     }
@@ -5584,7 +5707,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             if (sfr_lookup(ctx, sym, &saddr, &sbit)) {
                 char dirdesc[32]; snprintf(dirdesc, sizeof(dirdesc), "0x%02X", saddr);
                 if (sbit >= 0) {
-                    char ba[16]; snprintf(ba, sizeof(ba), "0x%02X", sbit_ba(saddr, sbit));
+                    char ba[16]; sbit_arg(ba, sizeof(ba), saddr, sbit);
                     Instr *vdef = isel_find_def_in_block(isel, val);
                     /* 1) lnot(load @sbitB) → CPL 自身翻转 / MOV C,B; CPL C; MOV bit,C */
                     if (vdef && vdef->op == IROP_LNOT && vdef->args && vdef->args->len > 0) {
@@ -5597,7 +5720,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                             if (lsaddr == saddr && lsbit == sbit) {
                                 isel_emit(isel, "CPL", ba, NULL);
                             } else {
-                                char ba2[16]; snprintf(ba2, sizeof(ba2), "0x%02X", sbit_ba(lsaddr, lsbit));
+                                char ba2[16]; sbit_arg(ba2, sizeof(ba2), lsaddr, lsbit);
                                 isel_emit(isel, "MOV", "C", ba2);
                                 isel_emit(isel, "CPL", "C", NULL);
                                 isel_emit(isel, "MOV", ba, "C");
@@ -5614,8 +5737,8 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                         if (s1 && s2 && sfr_lookup(ctx, (char*)s1, &a1s, &a1b) && a1b >= 0
                             && sfr_lookup(ctx, (char*)s2, &a2s, &a2b) && a2b >= 0) {
                             char ba1[16], ba2[16];
-                            snprintf(ba1, sizeof(ba1), "0x%02X", sbit_ba(a1s, a1b));
-                            snprintf(ba2, sizeof(ba2), "0x%02X", sbit_ba(a2s, a2b));
+                            sbit_arg(ba1, sizeof(ba1), a1s, a1b);
+                            sbit_arg(ba2, sizeof(ba2), a2s, a2b);
                             isel_emit(isel, "MOV", "C", ba1);
                             isel_emit(isel, vdef->op == IROP_OR ? "ORL" : "ANL", "C", ba2);
                             isel_emit(isel, "MOV", ba, "C");
@@ -5627,7 +5750,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                         const char *lsym = value_to_addr_lookup(ctx, *(ValueName*)list_get(vdef->args, 0));
                         int lsaddr = 0, lsbit = -1;
                         if (lsym && sfr_lookup(ctx, (char*)lsym, &lsaddr, &lsbit) && lsbit >= 0) {
-                            char ba2[16]; snprintf(ba2, sizeof(ba2), "0x%02X", sbit_ba(lsaddr, lsbit));
+                            char ba2[16]; sbit_arg(ba2, sizeof(ba2), lsaddr, lsbit);
                             isel_emit(isel, "MOV", "C", ba2);
                             isel_emit(isel, "MOV", ba, "C");
                             break;
@@ -5643,7 +5766,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                         const char *lsym = (src > 0) ? sbit_load_sym(isel, ctx, src) : NULL;
                         int lsaddr = 0, lsbit = -1;
                         if (lsym && sfr_lookup(ctx, (char*)lsym, &lsaddr, &lsbit) && lsbit >= 0) {
-                            char ba2[16]; snprintf(ba2, sizeof(ba2), "0x%02X", sbit_ba(lsaddr, lsbit));
+                            char ba2[16]; sbit_arg(ba2, sizeof(ba2), lsaddr, lsbit);
                             isel_emit(isel, "MOV", "C", ba2);
                             isel_emit(isel, "CPL", "C", NULL);
                             isel_emit(isel, "MOV", ba, "C");
@@ -5669,7 +5792,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                             } else if (neg && lsaddr == saddr && lsbit == sbit) {
                                 isel_emit(isel, "CPL", ba, NULL);
                             } else {
-                                char ba2[16]; snprintf(ba2, sizeof(ba2), "0x%02X", sbit_ba(lsaddr, lsbit));
+                                char ba2[16]; sbit_arg(ba2, sizeof(ba2), lsaddr, lsbit);
                                 isel_emit(isel, "MOV", "C", ba2);
                                 if (neg) isel_emit(isel, "CPL", "C", NULL);
                                 isel_emit(isel, "MOV", ba, "C");
@@ -6621,7 +6744,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                     const char *lsym = value_to_addr_lookup(ctx, *(ValueName*)list_get(d->args, 0));
                     int lsaddr = 0, lsbit = -1;
                     if (lsym && sfr_lookup(ctx, (char*)lsym, &lsaddr, &lsbit) && lsbit >= 0) {
-                        char ba[16]; snprintf(ba, sizeof(ba), "0x%02X", sbit_ba(lsaddr, lsbit));
+                        char ba[16]; sbit_arg(ba, sizeof(ba), lsaddr, lsbit);
                         /* JNB/JB 自身已编码取反, 真目标恒为 tid; 目标紧跟时省 SJMP */
                         bool bt_next = (tid == isel->next_block_id);
                         bool bf_next = (fid == isel->next_block_id);

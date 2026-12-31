@@ -241,6 +241,8 @@ int     sim_write_mem(Sim *s, SimSpace sp, uint32_t addr, const void *buf, size_
 
 /* dump/trace */
 void sim_dump_state(Sim *s, FILE *out, int qemu_compat);
+/* 打印一行跑完状态: arch=.. machine=.. pc=.. cycles=.. icount=.. stop=.. (--run-state) */
+void sim_print_run_state(const Sim *s, FILE *out);
 void sim_dump_ram(Sim *s, const char *path);
 
 #ifdef __cplusplus

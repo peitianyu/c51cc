@@ -3031,10 +3031,11 @@ static bool pass_store_load_forwarding(Func *f, Stats *s) {
                     if (bdef && bdef->op == IROP_ADDR && bdef->labels && bdef->labels->len > 0)
                         name = (const char *)list_get(bdef->labels, 0);
                     
-                    // 禁止对全局变量进行 store-to-load forwarding
-                    // 因为全局变量可能被其他代码/中断修改，即使在单个基本块内也不安全
+                    /* 禁止对全局变量进行 store-to-load forwarding
+                     * 因为全局变量可能被其他代码/中断修改，即使在单个基本块内也不安全
+                     * (试过放宽: 104/107/108 long 比较与 25/132 后端降级失败 — 回退) */
                     bool is_global = (bdef && bdef->op == IROP_ADDR && name && !is_local_var(f, name));
-                    
+
                     if (!is_global) {
                         /* load 宽度 */
                         int lw = (i->type && i->type->size > 0) ? i->type->size : 0;
@@ -4833,6 +4834,58 @@ static bool pass_offset_fold(Func *f, Stats *s) {
     return changed;
 }
 
+/*---------- 同符号地址差值常量折叠 ----------
+ * SUB(offset(ADDR, c1, s1), offset(ADDR, c2, s2)) → CONST (c1*s1 - c2*s2).
+ * 典型:  (Keil 常量折叠). 仅对两边都归到同一 ADDR 根的常量
+ * 偏移链生效 (动态偏移/不同符号不动). */
+static bool ptr_off_chain(Func *f, ValueName v, ValueName *root, long *byteoff) {
+    long total = 0;
+    ValueName cur = v;
+    for (int depth = 0; depth < 8; depth++) {
+        Instr *d = find_def_instr(f, cur);
+        if (!d || d->op != IROP_OFFSET) break;
+        long idx = 0;
+        bool have = offset_imm_of(d, &idx);
+        if (!have && get_const_value(f, get_arg(d, 1), &idx)) have = true;
+        if (!have) return false;
+        long esz = d->imm.ival > 0 ? d->imm.ival : 1;
+        total += idx * esz;
+        cur = get_arg(d, 0);
+        if (cur <= 0) return false;
+    }
+    Instr *rd = find_def_instr(f, cur);
+    if (!rd || rd->op != IROP_ADDR) return false;
+    *root = cur;
+    *byteoff = total;
+    return true;
+}
+
+static bool pass_ptr_diff_fold(Func *f, Stats *s) {
+    if (!f || !f->blocks) return false;
+    bool changed = false;
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *b = iter_next(&it);
+        if (!b || !b->instrs) continue;
+        for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
+            Instr *i = iter_next(&jt);
+            if (!i || i->op != IROP_SUB) continue;
+            ValueName ra = 0, rb = 0;
+            long oa = 0, ob = 0;
+            if (!ptr_off_chain(f, get_arg(i, 0), &ra, &oa)) continue;
+            if (!ptr_off_chain(f, get_arg(i, 1), &rb, &ob)) continue;
+            if (ra != rb) continue;
+            long diff = oa - ob;
+            i->op = IROP_CONST;
+            i->imm.ival = diff;
+            if (i->args) list_clear(i->args);
+            if (i->labels) list_clear(i->labels);
+            ++s->fold;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 /*---------- 分支目标相同 => jmp ----------*/
 static bool pass_br_same_target(Func *f, Stats *s) {
     bool changed = false;
@@ -5100,6 +5153,20 @@ static bool pass_jump_threading(Func *f, Stats *s) {
 }
 
 /*---------- 不可达块清理 ----------*/
+static int count_ret_blocks(Func *f) {
+    int n = 0;
+    if (!f || !f->blocks) return 0;
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *b = iter_next(&it);
+        if (!b || !b->instrs) continue;
+        for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
+            Instr *i = iter_next(&jt);
+            if (i && i->op == IROP_RET) { n++; break; }
+        }
+    }
+    return n;
+}
+
 static bool pass_unreachable_block_elim(Func *f, Stats *s) {
     if (!f || !f->blocks || !f->entry) return false;
     rebuild_preds(f);
@@ -5109,7 +5176,10 @@ static bool pass_unreachable_block_elim(Func *f, Stats *s) {
         Block *b = iter_next(&it);
         if (!b || b == f->entry) continue;
 
-        if (block_only_ret(b, NULL)) 
+        /* 不可达的 ret-only 块也一并清理 (原实现跳过它, 常量折叠后残留的
+         * 死 `ret const N` 块会继续生成 `MOV WR6,#N; RET` 字节).
+         * 仅当函数还有其他 ret 块时才删 (保底: 最后一个 ret 不删). */
+        if (block_only_ret(b, NULL) && count_ret_blocks(f) <= 1)
             continue;
 
         if (b->preds && b->preds->len > 0) 
@@ -6498,6 +6568,7 @@ void ssa_optimize_func(Func *f, int level) {
         RUN_PASS(pass_addr_deref_fold);
         RUN_PASS(pass_offset_imm_inline);
         RUN_PASS(pass_offset_fold);
+        RUN_PASS(pass_ptr_diff_fold);
         RUN_PASS(pass_dead_local_store_elim);
         RUN_PASS(pass_global_load);
         RUN_PASS(pass_copy_prop);

@@ -45,6 +45,11 @@ typedef struct ISelContext {
     /* 1 = 接下来的分配/临时选择须保证 partner (w^2) 处不是 pinned 活值 (MUL/DIV 用) */
     int partner_free;
 
+    /* 1 = 分配偏好 DR 对的奇字 WR (WR2/WR6/WR10/WR14): C251 硬件把 MUL 低字 /
+     * DIV 商放在奇字 (对齐偶字放高字/余数), 16 位 MUL 结果拥有者必须拿到奇字.
+     * 仅当奇数槽全被占时才会拿到偶字, 调用方自行补 MOV. */
+    int want_odd_word;
+
     /* 1 = 本函数使用 DR8 (WR8:WR10, 含 A=R11) 作为 32 位 pinned 槽
      * (仅无字节操作/调用/乘除的 simple32 函数): WR8/WR10 禁止普通分配/临时。 */
     int dr8_pinned;

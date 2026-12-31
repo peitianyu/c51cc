@@ -354,26 +354,38 @@ void mcs251_st_xram32(MCS251 *c, uint32_t addr, uint32_t v)
 
 uint8_t mcs251_ld_far8(MCS251 *c, uint32_t addr24)
 {
-    if ((addr24 & 0xFF0000) == 0xFF0000)      /* code 区 */
+    uint32_t hi = addr24 & 0xFF0000;
+    if (hi == 0xFF0000)                       /* code 区 */
         return mcs251_ld_code8(c, addr24 & 0xFFFF);
-    /* ★ 非 code: 低 16 位 < 0x10000 是 edata/IRAM (STC32 大端, 全局
-       .edata 从 0x08 起) — 与 mcs251_ld_mem8 同路由. 否则 @DRk 读
-       指针指向的 edata 全局 (p=g_arr, @DR4=8) 落到 xram 空区, 读到
-       0 (suite 48 p[0]). 0xFA00-0xFFFF 窗口由 xram8 内部处理. */
-    /* 0xFA00-0xFFFF 为 XFR 窗口 (高于普通 EDATA/IRAM 路由), 由 xram8 内部转 xfr */
-    if ((addr24 & 0xFFFF) < MCS251_XFR_LO)
+    /* 段选择 (Keil C251 数据段布局, 见 ?C?MAP: EDATA@000000, XDATA@010000):
+       0x00xxxx = EDATA/IRAM (XSMALL 全局 .edata 从 0x08 起), 0x01xxxx = XDATA
+       (xdata 段基址; 启动设 DPXL=1, DPTR 指向 0x01:0000+); 其余高字节
+       (0x7Exxxx 等) → XRAM/XFR 窗口 (低 16 位 0xFA00-0xFFFF 内部转 xfr)。 */
+    if (hi == 0 && (addr24 & 0xFFFF) < MCS251_XFR_LO)
         return mcs251_ld_iram8(c, addr24 & 0xFFFF);
     return mcs251_ld_xram8(c, addr24 & 0xFFFF);
 }
 
 void mcs251_st_far8(MCS251 *c, uint32_t addr24, uint8_t v)
 {
-    if ((addr24 & 0xFF0000) == 0xFF0000)
+    uint32_t hi = addr24 & 0xFF0000;
+    if (hi == 0xFF0000)
         return;                                /* code 只读, 忽略写 */
-    if ((addr24 & 0xFFFF) < MCS251_XFR_LO)
+    if (hi == 0 && (addr24 & 0xFFFF) < MCS251_XFR_LO)
         mcs251_st_iram8(c, addr24 & 0xFFFF, v);
     else
         mcs251_st_xram8(c, addr24 & 0xFFFF, v);
+}
+
+/* @DRk 的 24 位 far 有效地址。一般 DRk 取 ld_drk32 低 24 位; DR56 是 DPTR
+ * (SFR 别名布局: rf56=DPL, rf57=DPH, rf58=DPXL) → 地址 = DPXL:DPH:DPL。 */
+uint32_t mcs251_dr_addr24(MCS251 *c, int k)
+{
+    if (k == RF_DPX)
+        return ((uint32_t)c->rf[RF_DPX + 2] << 16)
+             | ((uint32_t)c->rf[RF_DPX + 1] << 8)
+             |  (uint32_t)c->rf[RF_DPX];
+    return mcs251_ld_drk32(c, k) & 0xFFFFFF;
 }
 
 uint16_t mcs251_ld_far16(MCS251 *c, uint32_t addr24)

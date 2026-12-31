@@ -132,6 +132,22 @@ static int parse_indirect_wr(const char *s) {
 
 /* @WRn+off → WR 索引 + 偏移（Keil 位移寻址 MOV @WRj+dis16,Rm）; 无 + 返回 0 偏移 */
 
+/* sbit 位操作数的 "byte.bit" 形式 (如 "0x8E.7"). 非位寻址 SFR 的 sbit
+ * (STC32G: AUXR=0x8E T0x12 / P_SW2=0xBA EAXFR 等) 不能用 8051 位地址,
+ * Keil C251 源模式用 A9 前缀位指令显式带 byte+bit (实证 A9 D7 8E SETB T0x12). */
+static bool parse_bit_byte_spec(const char *s, int *byte, int *bit) {
+    if (!s) return false;
+    const char *dot = strchr(s, '.');
+    if (!dot) return false;
+    char *e1 = NULL, *e2 = NULL;
+    long b = strtol(s, &e1, 0);
+    if (e1 != dot) return false;
+    long bi = strtol(dot + 1, &e2, 0);
+    if (*e2 != '\0' || b < 0 || b > 0xFF || bi < 0 || bi > 7) return false;
+    *byte = (int)b; *bit = (int)bi;
+    return true;
+}
+
 /* @DRn → DR 索引（24 位间接地址寄存器，far 指针访问），失败返回 -1 */
 static int parse_indirect_dr(const char *s) {
     if (!s || s[0] != '@' || s[1] != 'D' || s[2] != 'R') return -1;
@@ -579,6 +595,14 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
             if (!strcmp(op, "CPL")) { emit1(st, 0xF4); return 0; }
             return -1;
         }
+        {   /* 非位寻址 SFR 的 sbit: 0xA9 前缀位指令 (显式 byte+bit) */
+            int bb = 0, bn = 0;
+            if (parse_bit_byte_spec(a1, &bb, &bn)) {
+                int opc = !strcmp(op, "SETB") ? 0xD : (!strcmp(op, "CLR") ? 0xC : 0xB);
+                emit3(st, 0xA9, (unsigned char)((opc << 4) | (bn & 7)), (unsigned char)(bb & 0xFF));
+                return 0;
+            }
+        }
         char *end = NULL;
         long ba = a1 ? strtol(a1, &end, 16) : -1;
         if (a1 && *a1 != '#' && end && *end == '\0' && ba >= 0 && ba <= 0xFF) {
@@ -742,6 +766,31 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
     /* JB bit,label (0x20) / JNB bit,label (0x30): bit addr + rel8;
      * 越界降级: 反转位跳转 (rel=3) + LJMP 绝对跳转 */
     if (!strcmp(op, "JB") || !strcmp(op, "JNB")) {
+        int bb = 0, bn = 0;
+        if (a2 && parse_bit_byte_spec(a1, &bb, &bn)) {
+            /* 非位寻址 SFR sbit: A9 (op<<4|bit) byte rel8 */
+            int seq = st->jump_seq++;
+            int opc = !strcmp(op, "JB") ? 0x2 : 0x3;
+            if (seq_is_degraded(st->degraded_seqs, seq)) {
+                emit3(st, 0xA9, (unsigned char)(((opc == 0x2 ? 0x3 : 0x2) << 4) | bn),
+                      (unsigned char)(bb & 0xFF));
+                emit1(st, 0x03);
+                emit3(st, 0x02, 0x00, 0x00);
+                AbsFixup *fx = malloc(sizeof(AbsFixup));
+                fx->offset = st->pc - 3;
+                fx->symbol = strdup(a2);
+                list_push(st->abslabfixups, fx);
+                return 0;
+            }
+            emit3(st, 0xA9, (unsigned char)((opc << 4) | bn), (unsigned char)(bb & 0xFF));
+            emit1(st, 0x00);
+            RelFixup *fx = malloc(sizeof(RelFixup));
+            fx->offset = st->pc - 2;
+            fx->label = strdup(a2);
+            fx->seq = seq;
+            list_push(st->fixups, fx);
+            return 0;
+        }
         char *end = NULL; long ba = a1 ? strtol(a1, &end, 16) : -1;
         if (a1 && *a1 != '#' && end && *end == '\0' && ba >= 0 && ba <= 0xFF && a2) {
             int seq = st->jump_seq++;
@@ -829,7 +878,19 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
                 return 0;
             }
         }
-        /* 位操作: MOV C,bit (0xA2) / MOV bit,C (0x92) — 8051 位寻址 */
+        /* 位操作: MOV C,bit (0xA2) / MOV bit,C (0x92) — 8051 位寻址;
+         * 非位寻址 SFR sbit → A9 前缀 (9=bit←C, A=C←bit) */
+        {
+            int bb = 0, bn = 0;
+            if (a1 && !strcmp(a1, "C") && parse_bit_byte_spec(a2, &bb, &bn)) {
+                emit3(st, 0xA9, (unsigned char)((0xA << 4) | (bn & 7)), (unsigned char)(bb & 0xFF));
+                return 0;
+            }
+            if (a2 && !strcmp(a2, "C") && parse_bit_byte_spec(a1, &bb, &bn)) {
+                emit3(st, 0xA9, (unsigned char)((0x9 << 4) | (bn & 7)), (unsigned char)(bb & 0xFF));
+                return 0;
+            }
+        }
         if (a1 && !strcmp(a1, "C")) {
             char *end = NULL; long ba = a2 ? strtol(a2, &end, 16) : -1;
             if (a2 && *a2 != '#' && end && *end == '\0' && ba >= 0 && ba <= 0xFF) {
@@ -1214,8 +1275,15 @@ static int encode_instr(EncodeState *st, AsmInstr *ins) {
          * ANL/ORL/XRL Rm,#data: 5E/4E/6E m0 data (regop2 generic case 0x0)
          * 32 位: ANL/ORL/XRL DRk,DRk = 5F/4F/6F (k1/4)4|(k2/4) (regop2 dword) */
         int base = !strcmp(op, "ANL") ? 0x5D : (!strcmp(op, "ORL") ? 0x4D : 0x6D);
-        /* 位操作: ORL C,bit (0x72) / ANL C,bit (0x82) — 8051 位寻址 */
+        /* 位操作: ORL C,bit (0x72) / ANL C,bit (0x82) — 8051 位寻址;
+         * 非位寻址 SFR sbit → A9 前缀 (7=ORL, 8=ANL) */
         if (a1 && !strcmp(a1, "C") && (!strcmp(op, "ORL") || !strcmp(op, "ANL"))) {
+            int bb = 0, bn = 0;
+            if (parse_bit_byte_spec(a2, &bb, &bn)) {
+                int opc = !strcmp(op, "ORL") ? 0x7 : 0x8;
+                emit3(st, 0xA9, (unsigned char)((opc << 4) | (bn & 7)), (unsigned char)(bb & 0xFF));
+                return 0;
+            }
             char *end = NULL; long ba = a2 ? strtol(a2, &end, 16) : -1;
             if (a2 && *a2 != '#' && end && *end == '\0' && ba >= 0 && ba <= 0xFF) {
                 emit2(st, !strcmp(op, "ORL") ? 0x72 : 0x82, (unsigned char)(ba & 0xFF));

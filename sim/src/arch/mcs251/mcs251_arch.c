@@ -227,6 +227,11 @@ static void arch_pre_step(SimCpu *cpu, Sim *sim)
 {
     MCS251 *c = (MCS251 *)cpu;
     c->cycles = sim_cycles(sim);
+    /* RETI 后的第一条指令执行前不响应中断 (8051 硬件规则) */
+    if (c->irq_after_reti) {
+        c->irq_after_reti = 0;
+        return;
+    }
     if (c->irq_requested)
         mcs251_poll_interrupt(c);
 }

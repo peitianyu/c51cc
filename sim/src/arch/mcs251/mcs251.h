@@ -131,6 +131,11 @@ struct SimCpu {
        → ISR 未执行完 (未清 RI/TI) 时新中断重入, 同一 RI 处理 2 次
        (09 双串口 RX1_Buffer 多 1 字节根因)。 */
     int      in_isr;
+    /* RETI 后至少执行 1 条指令才再响应下一个中断 (8051 硬件语义: "the
+     * instruction following RETI executes before any pending interrupt is
+     * serviced"). 缺此规则时周期级中断源 (Timer0 T0x12=1 mode2 reload=0xFF)
+     * 会把主循环彻底饿死 (85_interrupt_using / Keil 同类挂起根因). */
+    int      irq_after_reti;
     /* 端口锁存输出缓冲 (P0-P7 = SFR 0x80/0x90/0xA0/0xB0/0xC0/0xC8/0xE8/0xF8)
      * — 直接读 sfr[] 即可, 无独立缓冲。 */
 
@@ -259,6 +264,7 @@ int  mcs251_irq_pending(MCS251 *c);     /* 有挂起且使能的中断 (RETI 后
 uint8_t mcs251_ld_xfr8(MCS251 *c, uint16_t xa);
 uint8_t mcs251_ld_far8(MCS251 *c, uint32_t addr24);
 void mcs251_st_far8(MCS251 *c, uint32_t addr24, uint8_t v);
+uint32_t mcs251_dr_addr24(MCS251 *c, int k);   /* @DRk 的 24 位 far 有效地址 (DR56=DPTR 特例) */
 uint16_t mcs251_ld_far16(MCS251 *c, uint32_t addr24);
 uint32_t mcs251_ld_far32(MCS251 *c, uint32_t addr24);
 void mcs251_st_far16(MCS251 *c, uint32_t addr24, uint16_t v);

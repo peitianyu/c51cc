@@ -116,3 +116,39 @@ g6 里 `a & 0xFFFF0000L` → `XRL WR6,WR6`(低字清零) 等也说明 Keil 从�
 - 16 位乘法/除法编码 `AD`/`8D` 与 Keil 相同 (`MUL/DIV WRj,WRk`)。
 - 注意: Keil 的 `MOV A,Rn` 用 `7C Bn` (source 模式通用 MOV Rm,Rn); 8051 的 `E8+n` 在 sim251 里也
   可用, 两者并存 (c251cc 对 R0-R7 用 `E8+n`, R8-R15 用 `7C`)。
+
+
+## 5. MUL / DIV 结果寄存器布局（对齐 DR 对）— 2026-12-31 复核
+
+对比 Keil 编译/链接后的实际库代码（`C2SXS.LIB`: `?C?LMUL` / `?C?LIMUL` / `?C?SIDIV` /
+`?C?ULDIV` / `?C?SLDIV`）发现 sim251 原实现把 `MUL/DIV WRj,WRk` 的结果"低字→目标 WRj、
+高字/余数→partner (j^2)"，**只对奇字目标偶然成立**。硬件/Keil 的真实规则是：
+
+> `MUL/DIV WRj,WRk` 的结果写入 **WRj 所在的对齐 DR 对** `DR(j & ~2)`（大端）：
+> - `MUL`: 偶字 = 高字，奇字 = 低字
+> - `DIV`: 偶字 = 余数，奇字 = 商
+
+证据（Keil 实测反汇编）：
+
+| 库例程 | 关键序列 | 说明 |
+|--------|----------|------|
+| `?C?LMUL` | `MOV WR10,WR2; MUL WR0,WR6; MOV WR0,WR4; MOV WR4,WR2; MUL WR0,WR10; ADD WR2,WR4; MUL WR6,WR10; ADD WR4,WR2` | 交叉项必须取 **LOW 字 (WR2)**：`MUL WR0,WR6` 的低字落在 WR2（偶字 WR0 是高字） |
+| `?C?LIMUL` | `MOV WR0,WR4; MUL WR6,WR2; MUL WR2,WR0; ADD WR4,WR2` | `MUL WR2,WR0` → 偶字 WR0 高 / 奇字 WR2 低 |
+| `long g(unsigned a,unsigned b){return (long)a*b;}` | `MUL WR6,WR4; RET` | 目标奇字 WR6 → 低字在 WR6、高字在 WR4 = DR4 正确 |
+| `?C?SIDIV` | `DIV WR6,WR4; ... XRL WR4,#FFFF; INC WR4` | 目标奇字：商 WR6、余 WR4（余数取负） |
+| `?C?ULDIV` | `DIV WR6,WR2; MOV WR2,WR4; XRL WR4,WR4` | 余数在偶字 WR4 → 搬到 WR2；`DIV WR4,WR8; MOV WR0,WR4` 中 `MOV WR0,WR4` 读的是**余数** → 商在奇字 WR6 |
+
+随此修正的 sim / 编译器改动（均在本次一起落地）：
+
+- `sim/src/arch/mcs251/decode_impl.inc`: `OP_MUL` / `OP_DIV` 改为对齐 DR 对布局。
+- `src/core/c251/c251_isel.c`: `?C?LMUL` 临时改用奇字 `WR18`；16 位 `MUL` 目标优先分配奇字
+  WR（`want_odd_word`，偶字目标兜底补 `MOV wr,wr^2`）；16 位无符号 `DIV` 的商/余按
+  `(t1 & 2) ? t1 : t1^2` 取；`?C?SIDIV16` 重写为 Keil 风格（F0 存商符号，正数快路径 8 条）。
+- `sim`: 补齐 `0x29/0x39`（`MOV Rm,@DRk+dis16` / `MOV @DRk+dis16,Rm` far 字节位移读写）、
+  `@DR56 = DPTR` 的 far 有效地址（`DPXL:DPH:DPL`）、far 段路由（`0x00xxxx`=EDATA/IRAM、
+  `0x01xxxx`=XDATA，见 Keil map: EDATA@000000 / XDATA@010000）。
+- `sim`: 实现 8051 "RETI 后至少执行 1 条指令才响应下一个中断" 语义。
+- `src/core/c251/c251_encode.c` + `c251_isel.c`: 非位寻址 SFR 的 `sbit`（STC32G `AUXR=0x8E`
+  `T0x12=AUXR^7`、`P_SW2=0xBA` `EAXFR=P_SW2^7`）改用 251 源模式 `0xA9` 前缀位指令
+  （显式 byte+bit，Keil 实证 `A9 D7 8E SETB T0x12`）。旧实现按 8051 位地址 `saddr|bit`
+  编码，把 `AUXR.7` 错落到 `TCON.7(TF1)`、`P_SW2.7` 错落到 `IP.7`。

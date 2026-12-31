@@ -119,10 +119,12 @@ def disasm_one(data, pc, code_lo, code_hi):
         hi = b1() >> 4; lo = b1() & 0xF; dis = (data[pc+2] << 8) | data[pc+3]
         names = {0x09: 'MOV %s,@%s+0x%04X' % (reg8(hi), wrj(lo), dis),
                  0x19: 'MOV @%s+0x%04X,%s' % (wrj(lo), dis, reg8(hi)),
+                 0x29: 'MOV %s,@%s+0x%04X' % (reg8(hi), drk(lo), dis),
+                 0x39: 'MOV @%s+0x%04X,%s' % (drk(lo), dis, reg8(hi)),
+                 0x49: 'MOV %s,@%s+0x%04X' % (wrj(hi), wrj(lo), dis),
+                 0x59: 'MOV @%s+0x%04X,%s' % (wrj(lo), dis, wrj(hi)),
                  0x69: 'MOV %s,@%s+0x%04X' % (wrj(hi), drk(lo), dis),
                  0x79: 'MOV @%s+0x%04X,%s' % (drk(lo), dis, wrj(hi))}
-        for k in (0x29, 0x39, 0x49, 0x59):
-            names[k] = 'MOV? 0x%02X (未用)' % k
         return names.get(op, '?'), 4, None, None
 
     if op == 0x0A: return 'MOVZ %s,%s' % (wrj(b1() >> 4), reg8(b1() & 0xF)), 2, None, None

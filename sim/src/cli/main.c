@@ -153,6 +153,7 @@ int main(int argc, char **argv)
     const char *serial = NULL;
     const char *dumpram = NULL;
     const char *runlist = NULL;
+    int print_run_state = 0;
     FILE *logf = stdout;
     uint64_t max_cycles = 2000000;
     uint64_t max_steps = UINT64_MAX;
@@ -183,6 +184,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--int2") && i + 1 < argc) g_int2_cy = strtoull(argv[++i], NULL, 0);
         else if (!strcmp(a, "--int3") && i + 1 < argc) g_int3_cy = strtoull(argv[++i], NULL, 0);
         else if (!strcmp(a, "--lvd") && i + 1 < argc) g_lvd_cy = (int)strtol(argv[++i], NULL, 0);
+        else if (!strcmp(a, "--run-state")) print_run_state = 1;
         else if (!strcmp(a, "-d") && i + 1 < argc) {
             /* QEMU-compat: enable instruction trace for `-d in_asm`. */
             if (strstr(argv[i + 1], "in_asm"))
@@ -221,6 +223,7 @@ int main(int argc, char **argv)
         }
         sim_run_ex(sim, max_cycles, max_steps, dump_every, lf);
         sim_dump_state(sim, lf, 0);
+        if (print_run_state) sim_print_run_state(sim, stdout);
         sim_dump_ram(sim, dumpram);
         if (serf) fclose(serf);
         if (lf != stdout) fclose(lf);
@@ -341,6 +344,7 @@ int main(int argc, char **argv)
     /* Run with periodic dumps so the harness sees the final state. */
     sim_run_ex(sim, max_cycles, max_steps, dump_every, logf);
     sim_dump_state(sim, logf, 1);
+    if (print_run_state) sim_print_run_state(sim, stdout);
 
     /* 全状态导出 (--dump-ram): 供功能测试验证任意内存/SFR/XFR 值。 */
     sim_dump_ram(sim, dumpram);
