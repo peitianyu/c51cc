@@ -607,12 +607,31 @@ static void emit_array_init_runtime(SSABuild *b, ValueName base, Ctype *type, As
     }
 }
 
-/* 结构体按字节拷贝 (src/dst 均为指向结构体的指针值) */
+/* 结构体值拷贝 (src/dst 均为指向结构体的指针值)。按 4/2/1 字节分块搬
+ * (大端下 load/store 同宽往返保留字节序)，避免逐字节展开生成大量 MOV/MOVS。 */
 static void emit_struct_copy(SSABuild *b, ValueName dst, ValueName src, int size)
 {
     if (!b || size <= 0) return;
-    static Ctype byte_type = {0, CTYPE_CHAR, 1, NULL};
-    for (int i = 0; i < size; i++) {
+    static Ctype byte_type  = {0, CTYPE_CHAR, 1, NULL};
+    static Ctype word_type  = {0, CTYPE_INT,  2, NULL};
+    static Ctype dword_type = {0, CTYPE_LONG, 4, NULL};
+    int i = 0;
+    for (; i + 4 <= size; i += 4) {
+        ValueName off = ssa_build_const(b, i);
+        ValueName sp = ssa_build_offset(b, src, off, 1);
+        ValueName v = ssa_build_load(b, sp, &dword_type, &dword_type);
+        ValueName dp = ssa_build_offset(b, dst, off, 1);
+        ssa_build_store(b, dp, v, &dword_type);
+    }
+    if (i + 2 <= size) {
+        ValueName off = ssa_build_const(b, i);
+        ValueName sp = ssa_build_offset(b, src, off, 1);
+        ValueName v = ssa_build_load(b, sp, &word_type, &word_type);
+        ValueName dp = ssa_build_offset(b, dst, off, 1);
+        ssa_build_store(b, dp, v, &word_type);
+        i += 2;
+    }
+    for (; i < size; i++) {
         ValueName off = ssa_build_const(b, i);
         ValueName sp = ssa_build_offset(b, src, off, 1);
         ValueName v = ssa_build_load(b, sp, &byte_type, &byte_type);

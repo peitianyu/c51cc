@@ -962,3 +962,28 @@ version: 0.4.1 (c251 Keil 语义对齐修复 + 尺寸/指令数优化 + Keil 对
     (suite 108/132/133/130/114/129/23/126/18/86/82/124/112; execute 0034/0042/0057/0041)
   - 已知遗留: c251cc u8 累加未按 8 位截断 (92_volatile_loop_sfr 期望依赖此 bug);
     58_sizeof/0039-sizeof 为指针宽度设计差异 (Keil 通用指针 3B vs c251cc 2B)
+
+version: 0.4.2 (c251 常量折叠正确性 + 全局常量转发/死存储消除 + 结构体分块拷贝, 2026-12-31)
+  - 常量折叠正确性: 比较/算术/移位按操作数类型宽度与符号性规范化 (32 位 long
+    0x80000000 与 -2147483648L 同 bit pattern; 105/107/108/111/115 回归);
+    unsigned 判定兼顾操作数类型 (C 常用算术转换); remove_redundant_trunc 不跨
+    有符号/无符号同宽转换; 修复 0x29/0x39 之外由全局转发暴露的 long 常量折叠 bug
+  - SSA 优化: 全局常量 store→load 转发 (含常量折叠后的 "@sym" 字面量 store 形式,
+    仅同块/同宽/非 volatile/非 __loc_ 标量); 同块死全局存储消除 (call/asm/volatile/
+    未知指针访问即清空候选) → 108_long_conv 451B→38B (< Keil 52B, 73.1%),
+    0034-logandor 115B→89B (< Keil 101B, 88.1%); 未知指针 store 清空转发 map
+  - 结构体值拷贝改为 4/2/1 字节分块 (大端同宽 load/store 往返保序) → 132_struct_value
+    837B→517B (185.6%→114.6%); u8 LOAD 仅被字节 STORE 消费时不再发 MOVS/MOVZ
+  - sbit 表达式抑制: 目标 ADDR 在本块稍后定义时也能查符号 (ssa_addr_label_lookup),
+    86_sbit_expr 156B→142B (< Keil 144B, 98.6%)
+  - 寄存器分配: helper-safe pinned WR 池顺序 {WR12,WR14,WR0,WR2,WR8,WR4,WR6};
+    ?C?SIDIV16 调用点仅保存 WR4/WR6 (0042-prime 指令 6024664→5111840, 1.44→1.22 Keil;
+    代码 181B→173B)
+  - 回归: c251 suite 133/133、execute 106/106、c51 suite 133/133、diff_8051 104/104
+  - Keil 对比 (-O1 vs OPTIMIZE(9,SIZE)): suite code 86.3% (15036/17425), ins 0.07
+    (25887/388479, 无 ins 超标); execute code 45.7% (2373/5189), ins 1.14
+    (5113845/4480911, 0042-prime 1.22 主导); 仍高于 Keil 的 code 用例 11+2:
+    suite 133_far_ptr/130_xdata_spill_ops/114_long_keil_abi/129_mutual_recursion/
+    23_func_recursive/126_signed_divmod/132_struct_value/18_nested_loop/
+    82_printf_chain/112_long_stress/124_xdata_dyn_index;
+    execute 0042-prime/0057-duff (0041-queen 需更大周期预算未测)

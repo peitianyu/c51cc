@@ -1355,6 +1355,18 @@ static bool pass_const_fold(Func *f, Stats *s) {
                     (d2 && is_unsigned_type(d2->type)))
                     u = true;
             }
+            /* 算术/移位同样按操作数符号性 (C 常用算术转换): i->type 有时丢失
+             * unsigned 属性 (105/111/115 常量折叠回归). */
+            if (!is_cmp && i->args && i->args->len >= 1) {
+                Instr *d1 = find_def_instr(f, get_arg(i, 0));
+                if (d1 && is_unsigned_type(d1->type))
+                    u = true;
+                if (i->args->len >= 2) {
+                    Instr *d2 = find_def_instr(f, get_arg(i, 1));
+                    if (d2 && is_unsigned_type(d2->type))
+                        u = true;
+                }
+            }
             bool ok = false;
 
 
@@ -1378,6 +1390,24 @@ static bool pass_const_fold(Func *f, Stats *s) {
                 }
             }
 
+            /* 算术/移位常量折叠前先把操作数规范化到结果类型宽度与符号性:
+             * 32 位 long 常量 0x80000000 必须按 -2147483648 参与有符号右移等. */
+            if (ha && hb && !is_cmp) {
+                int sz = (i->type && i->type->size > 0) ? i->type->size : 4;
+                if (sz <= 4) {
+                    if (u) {
+                        uint64_t mask = (1ULL << (sz * 8)) - 1;
+                        a = (int64_t)((uint64_t)a & mask);
+                        b_val = (int64_t)((uint64_t)b_val & mask);
+                    } else if (sz == 1) {
+                        a = (int8_t)a; b_val = (int8_t)b_val;
+                    } else if (sz == 2) {
+                        a = (int16_t)a; b_val = (int16_t)b_val;
+                    } else if (sz == 4) {
+                        a = (int32_t)a; b_val = (int32_t)b_val;
+                    }
+                }
+            }
             switch (i->op) {
             case IROP_ADD: case IROP_SUB: case IROP_MUL: case IROP_DIV: case IROP_MOD:
             case IROP_AND: case IROP_OR: case IROP_XOR:
@@ -1386,23 +1416,41 @@ static bool pass_const_fold(Func *f, Stats *s) {
                 ok = (ha && hb) && fold_binary_op(i->op, a, b_val, u, &r);
                 /* 无符号比较截断：类型宽度 (16/32 位) 掩码后比较
                  * (uint64_t)(-1)≠65535, 但 16 位 unsigned(-1=65535)==65535) */
-                if (ok && u) {
+                if (ok && is_cmp) {
                     Instr *d1 = find_def_instr(f, get_arg(i, 0));
                     Instr *d2 = find_def_instr(f, get_arg(i, 1));
                     int sz1 = (d1 && d1->type) ? d1->type->size : 4;
                     int sz2 = (d2 && d2->type) ? d2->type->size : 4;
                     int sz = sz1 > sz2 ? sz1 : sz2;
                     if (sz <= 4) {
-                        uint64_t mask = (1ULL << (sz * 8)) - 1;
-                        uint64_t ma = (uint64_t)a & mask;
-                        uint64_t mb = (uint64_t)b_val & mask;
-                        switch (i->op) {
-                        case IROP_EQ: r = (ma == mb ? 1 : 0); break;
-                        case IROP_NE: r = (ma != mb ? 1 : 0); break;
-                        case IROP_LT: r = (ma <  mb ? 1 : 0); break;
-                        case IROP_GT: r = (ma >  mb ? 1 : 0); break;
-                        case IROP_LE: r = (ma <= mb ? 1 : 0); break;
-                        case IROP_GE: r = (ma >= mb ? 1 : 0); break;
+                        if (u) {
+                            uint64_t mask = (1ULL << (sz * 8)) - 1;
+                            uint64_t ma = (uint64_t)a & mask;
+                            uint64_t mb = (uint64_t)b_val & mask;
+                            switch (i->op) {
+                            case IROP_EQ: r = (ma == mb ? 1 : 0); break;
+                            case IROP_NE: r = (ma != mb ? 1 : 0); break;
+                            case IROP_LT: r = (ma <  mb ? 1 : 0); break;
+                            case IROP_GT: r = (ma >  mb ? 1 : 0); break;
+                            case IROP_LE: r = (ma <= mb ? 1 : 0); break;
+                            case IROP_GE: r = (ma >= mb ? 1 : 0); break;
+                            }
+                        } else {
+                            /* 有符号比较同样需按操作数宽度规范化: 32 位 long 常量
+                             * 0x80000000 与 -2147483648L 是同一 bit pattern
+                             * (否则全局常量转发后  折叠成 true). */
+                            int64_t sa = a, sb = b_val;
+                            if (sz == 1) { sa = (int8_t)a; sb = (int8_t)b_val; }
+                            else if (sz == 2) { sa = (int16_t)a; sb = (int16_t)b_val; }
+                            else if (sz == 4) { sa = (int32_t)a; sb = (int32_t)b_val; }
+                            switch (i->op) {
+                            case IROP_EQ: r = (sa == sb ? 1 : 0); break;
+                            case IROP_NE: r = (sa != sb ? 1 : 0); break;
+                            case IROP_LT: r = (sa <  sb ? 1 : 0); break;
+                            case IROP_GT: r = (sa >  sb ? 1 : 0); break;
+                            case IROP_LE: r = (sa <= sb ? 1 : 0); break;
+                            case IROP_GE: r = (sa >= sb ? 1 : 0); break;
+                            }
                         }
                     }
                 }
@@ -1880,7 +1928,8 @@ static bool pass_remove_redundant_trunc(Func *f, Stats *s) {
             Ctype *src_type = def ? def->type : NULL;
             Ctype *dst_type = i->type;
             if (!dst_type) continue;
-            if (src_type && src_type->type == dst_type->type && src_type->size == dst_type->size) {
+            if (src_type && src_type->type == dst_type->type && src_type->size == dst_type->size
+                && get_attr(src_type->attr).ctype_unsigned == get_attr(dst_type->attr).ctype_unsigned) {
                 replace_all_uses(f, i->dest, src, &changed);
                 if (changed) {
                     i->op = IROP_NOP;
@@ -2759,9 +2808,30 @@ static bool pass_local_opts(Func *f, Stats *s) {
             if ((i->op == IROP_EQ || i->op == IROP_NE) && i->args->len >= 2) {
                 int64_t ca = 0, cb = 0;
                 if (get_const_value(f, a, &ca) && get_const_value(f, bv, &cb)) {
+                    /* 按操作数类型宽度/符号规范化后再比较 (32 位 long 常量
+                     * 0x80000000 与 -2147483648 是同一 bit pattern). */
+                    Instr *d1 = find_def_instr(f, a);
+                    Instr *d2 = find_def_instr(f, bv);
+                    int sz1 = (d1 && d1->type) ? d1->type->size : 4;
+                    int sz2 = (d2 && d2->type) ? d2->type->size : 4;
+                    int sz = sz1 > sz2 ? sz1 : sz2;
+                    bool uns = (d1 && is_unsigned_type(d1->type)) || (d2 && is_unsigned_type(d2->type));
+                    bool eq;
+                    if (sz > 4) {
+                        eq = (ca == cb);
+                    } else if (uns) {
+                        uint64_t mask = (1ULL << (sz * 8)) - 1;
+                        eq = (((uint64_t)ca & mask) == ((uint64_t)cb & mask));
+                    } else {
+                        int64_t sa = ca, sb = cb;
+                        if (sz == 1) { sa = (int8_t)ca; sb = (int8_t)cb; }
+                        else if (sz == 2) { sa = (int16_t)ca; sb = (int16_t)cb; }
+                        else if (sz == 4) { sa = (int32_t)ca; sb = (int32_t)cb; }
+                        eq = (sa == sb);
+                    }
                     bool is_eq = (i->op == IROP_EQ);
                     i->op = IROP_CONST;
-                    i->imm.ival = is_eq ? (ca == cb) : (ca != cb);
+                    i->imm.ival = is_eq ? eq : !eq;
                     list_clear(i->args);
                     ++s->fold; changed = true; continue;
                 }
@@ -2977,7 +3047,7 @@ static bool pass_store_load_forwarding(Func *f, Stats *s) {
     for (Iter it = list_iter(f->blocks); !iter_end(it);) {
         Block *b = iter_next(&it);
         if (!b) continue;
-        typedef struct { bool use_name; const char *name; ValueName base; int64_t offset; ValueName val; int width; Ctype *val_type; } StoreMap;
+        typedef struct { bool use_name; const char *name; ValueName base; int64_t offset; ValueName val; int width; Ctype *val_type; bool is_lit; int64_t lit; } StoreMap;
         StoreMap stores[64];
         int store_count = 0;
 
@@ -2987,6 +3057,37 @@ static bool pass_store_load_forwarding(Func *f, Stats *s) {
 
             if (i->op == IROP_STORE) {
                 if (is_volatile_mem(i)) { store_count = 0; continue; }
+                /* 常量折叠后的优化形式: labels[0]="@sym", imm.ival=常量值, args 清空 */
+                if (i->labels && i->labels->len > 0) {
+                    const char *l0 = (const char*)list_get(i->labels, 0);
+                    if (l0 && l0[0] == '@') {
+                        const char *nm = l0 + 1;
+                        int sw = (i->mem_type && i->mem_type->size > 0) ? i->mem_type->size : 0;
+                        bool found = false;
+                        for (int k = 0; k < store_count; k++) {
+                            if (stores[k].offset == 0 && stores[k].use_name &&
+                                stores[k].name && !strcmp(stores[k].name, nm)) {
+                                stores[k].val = 0; stores[k].width = sw;
+                                stores[k].val_type = i->mem_type;
+                                stores[k].is_lit = true; stores[k].lit = i->imm.ival;
+                                found = true; break;
+                            }
+                        }
+                        if (!found && store_count < 64) {
+                            stores[store_count].use_name = true;
+                            stores[store_count].name = nm;
+                            stores[store_count].base = 0;
+                            stores[store_count].offset = 0;
+                            stores[store_count].val = 0;
+                            stores[store_count].width = sw;
+                            stores[store_count].val_type = i->mem_type;
+                            stores[store_count].is_lit = true;
+                            stores[store_count].lit = i->imm.ival;
+                            store_count++;
+                        }
+                        continue;
+                    }
+                }
                 ValueName base = 0;
                 int64_t off = 0;
                 if (resolve_base_offset(f, get_arg(i, 0), &base, &off)) {
@@ -3018,8 +3119,12 @@ static bool pass_store_load_forwarding(Func *f, Stats *s) {
                         stores[store_count].val = get_arg(i, 1);
                         stores[store_count].width = sw;
                         stores[store_count].val_type = vt;
+                        stores[store_count].is_lit = false;
+                        stores[store_count].lit = 0;
                         store_count++;
                     }
+                } else {
+                    store_count = 0;   /* 未知指针写: 可能别名任何已跟踪地址 */
                 }
             } else if (i->op == IROP_LOAD) {
                 if (is_volatile_mem(i)) { store_count = 0; continue; }
@@ -3036,14 +3141,38 @@ static bool pass_store_load_forwarding(Func *f, Stats *s) {
                      * (试过放宽: 104/107/108 long 比较与 25/132 后端降级失败 — 回退) */
                     bool is_global = (bdef && bdef->op == IROP_ADDR && name && !is_local_var(f, name));
 
-                    if (!is_global) {
+                    if (1) {
+                        /* 全局: 仅转发同块常量写入且同宽 (非局部保持原路径) */
                         /* load 宽度 */
                         int lw = (i->type && i->type->size > 0) ? i->type->size : 0;
                         for (int k = 0; k < store_count; k++) {
                             if (stores[k].offset != off) continue;
+                            if (is_global) {
+                                /* 标量局部 symbol 也走到这里 (is_local_var 只登记数组/结构);
+                                 * 对其保持原保守屏障, 仅放宽真正全局变量。 */
+                                if (name && strncmp(name, "__loc_", 6) == 0) continue;
+                                if (!stores[k].is_lit) {
+                                    Instr *sv = find_def_instr(f, stores[k].val);
+                                    if (!sv || sv->op != IROP_CONST) continue;
+                                }
+                                if (stores[k].width != lw) continue;
+                            }
                             bool match = (name && stores[k].use_name && stores[k].name && !strcmp(stores[k].name, name)) ||
                                          (!name && !stores[k].use_name && stores[k].base == base);
                             if (match) {
+                                if (stores[k].is_lit) {
+                                    int64_t cv = stores[k].lit;
+                                    bool un = is_unsigned_type(i->type);
+                                    if (lw == 1) cv = un ? (int64_t)(uint8_t)cv : (int64_t)(int8_t)cv;
+                                    else if (lw == 2) cv = un ? (int64_t)(uint16_t)cv : (int64_t)(int16_t)cv;
+                                    else if (lw == 4) cv = un ? (int64_t)(uint32_t)cv : (int64_t)(int32_t)cv;
+                                    i->op = IROP_CONST;
+                                    i->imm.ival = cv;
+                                    list_clear(i->args);
+                                    if (i->labels) list_clear(i->labels);
+                                    changed = true; s->fold++;
+                                    break;
+                                }
                                 /* 同宽: 直接转发 (原行为) */
                                 if (stores[k].width == 0 || lw == 0 || stores[k].width == lw) {
                                     i->op = IROP_TRUNC;
@@ -3091,6 +3220,93 @@ static bool pass_store_load_forwarding(Func *f, Stats *s) {
                 }
             } else if (i->op == IROP_CALL) {
                 store_count = 0;
+            }
+        }
+    }
+    return changed;
+}
+
+/*---------- 同块死全局存储消除 ----------
+ * 同一基本块内, 对非 volatile 全局符号的 STORE 若随后被对同一符号(重叠区间)
+ * 的 STORE 覆盖, 且期间无任何可能读它的 LOAD/CALL/ASM/volatile/未知指针访问,
+ * 则前一 STORE 无观察者 (标准 C 非 volatile 全局无异步读), 可删除.
+ * 典型: 108_long_conv 常量折叠后大量  中间写。 */
+typedef struct { Instr *st; const char *name; int64_t off; int width; } GStoreCand;
+
+static bool pass_dead_global_store_elim(Func *f, Stats *s) {
+    if (!f || !f->blocks) return false;
+    bool changed = false;
+    for (Iter it = list_iter(f->blocks); !iter_end(it);) {
+        Block *b = iter_next(&it);
+        if (!b || !b->instrs) continue;
+        GStoreCand pend[64];
+        int np = 0;
+        for (Iter jt = list_iter(b->instrs); !iter_end(jt);) {
+            Instr *i = iter_next(&jt);
+            if (!i || i->op == IROP_NOP) continue;
+            if (i->op == IROP_CALL || i->op == IROP_ASM) { np = 0; continue; }
+            if (i->op == IROP_STORE) {
+                if (is_volatile_mem(i)) { np = 0; continue; }
+                const char *nm = NULL;
+                int64_t off = 0;
+                if (i->labels && i->labels->len > 0) {
+                    const char *l0 = (const char*)list_get(i->labels, 0);
+                    if (l0 && l0[0] == '@') { nm = l0 + 1; off = 0; }
+                }
+                if (!nm && i->args && i->args->len >= 2) {
+                    ValueName base = 0; int64_t boff = 0;
+                    if (resolve_base_offset(f, get_arg(i, 0), &base, &boff)) {
+                        Instr *bd = find_def_instr(f, base);
+                        if (bd && bd->op == IROP_ADDR && bd->labels && bd->labels->len > 0) {
+                            nm = (const char*)list_get(bd->labels, 0);
+                            if (nm && nm[0] == '@') nm++;
+                            off = boff;
+                        }
+                    }
+                }
+                int w = (i->mem_type && i->mem_type->size > 0) ? i->mem_type->size : 0;
+                if (!nm) { np = 0; continue; }          /* 未知指针写: 可能别名全部 */
+                for (int k = 0; k < np; ) {
+                    bool same = pend[k].name && !strcmp(pend[k].name, nm);
+                    bool overlap = same && pend[k].off < off + (w > 0 ? w : 1)
+                                        && off < pend[k].off + (pend[k].width > 0 ? pend[k].width : 1);
+                    if (overlap) {
+                        if (pend[k].st->op != IROP_NOP) {
+                            pend[k].st->op = IROP_NOP;
+                            if (s) s->fold++;
+                            changed = true;
+                        }
+                        pend[k] = pend[--np];
+                    } else {
+                        k++;
+                    }
+                }
+                if (np < 64) { pend[np].st = i; pend[np].name = nm; pend[np].off = off; pend[np].width = w; np++; }
+                continue;
+            }
+            if (i->op == IROP_LOAD) {
+                if (is_volatile_mem(i)) { np = 0; continue; }
+                const char *nm = NULL; int64_t off = 0;
+                if (i->args && i->args->len >= 1) {
+                    ValueName base = 0; int64_t boff = 0;
+                    if (resolve_base_offset(f, get_arg(i, 0), &base, &boff)) {
+                        Instr *bd = find_def_instr(f, base);
+                        if (bd && bd->op == IROP_ADDR && bd->labels && bd->labels->len > 0) {
+                            nm = (const char*)list_get(bd->labels, 0);
+                            if (nm && nm[0] == '@') nm++;
+                            off = boff;
+                        }
+                    }
+                }
+                if (!nm) { np = 0; continue; }          /* 未知读: 保守全清 */
+                int w = (i->type && i->type->size > 0) ? i->type->size : 1;
+                for (int k = 0; k < np; ) {
+                    bool same = pend[k].name && !strcmp(pend[k].name, nm);
+                    bool overlap = same && pend[k].off < off + w
+                                        && off < pend[k].off + (pend[k].width > 0 ? pend[k].width : 1);
+                    if (overlap) pend[k] = pend[--np]; else k++;
+                }
+                continue;
             }
         }
     }
@@ -3956,7 +4172,9 @@ static bool inline_multi_block(Func *f, Instr *call, int *next_val, Stats *s,
         if (!blk || blk == callee->entry) continue;
         List *nl = make_list();
         List *nlp = make_list();
-        /* phi åé (åæ¬æ®çå¨ instrs ç PHI) */
+        /* phi å
+é (å
+æ¬æ®çå¨ instrs ç PHI) */
         if (blk->phis) {
             for (Iter pt = list_iter(blk->phis); !iter_end(pt);) {
                 Instr *p = iter_next(&pt);
@@ -6563,6 +6781,7 @@ void ssa_optimize_func(Func *f, int level) {
         RUN_PASS(pass_lnot_cmp_invert);
         RUN_PASS(pass_simplify_redundant_ne);
         RUN_PASS(pass_store_load_forwarding);
+        RUN_PASS(pass_dead_global_store_elim);
         RUN_PASS(pass_load_load_forwarding);
         RUN_PASS(pass_load_cse_cross);
         RUN_PASS(pass_addr_deref_fold);

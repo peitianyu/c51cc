@@ -620,10 +620,12 @@ static int isel_alloc_wr_avoid(ISelContext* isel, ValueName val, const int *byte
 
 /* 查 ADDR 产物指向的全局符号名（无则 NULL） */
 static char* value_to_addr_lookup(C251GenContext* ctx, ValueName val);
+static const char* ssa_addr_label_lookup(C251GenContext *ctx, ValueName p);
 static int value_size_of_ctx(C251GenContext *ctx, ValueName v);
 static bool value_is_32(C251GenContext *ctx, ValueName v);
 static bool value_is_unsigned(ISelContext* isel, ValueName v);
 static bool has_imm_label(Instr* ins);
+static void save_live_regs_stack_mask(ISelContext* isel, unsigned clobber_mask);
 static void save_live_regs_stack(ISelContext* isel);
 static void restore_live_regs_stack(ISelContext* isel);
 static int isel_temp_dr_avoid(ISelContext* isel, const int *avoid, int nav);
@@ -2151,11 +2153,12 @@ static void load_u8_to_r(ISelContext* isel, ValueName v, int r) {
 
 /* 调用前活值压栈（caller-saves + 递归安全）：逆序 PUSH 活值 WR 对（WR14..WR0）
  * 单条 PUSH WRj = CA ((j/2)<<4|9) 保存两字节 (Keil golden isr2 同形: PUSH WR6=CA39) */
-static void save_live_regs_stack(ISelContext* isel) {
+static void save_live_regs_stack_mask(ISelContext* isel, unsigned clobber_mask) {
     C251GenContext *ctx = isel->ctx;
     isel->live_save_mask = 0;
     for (int i = 7; i >= 0; i--) {
         ValueName v = isel->reg_val[i];
+        if (!(clobber_mask & (1u << i))) continue;
         if (v < 0) continue;
         /* 当前指令之后不再使用的值无需保存 (如仅作为本次 call 实参的临时值) */
         if (getenv("C251_DBG_LIVE"))
@@ -2182,6 +2185,11 @@ static void save_live_regs_stack(ISelContext* isel) {
         isel_emit(isel, "PUSH", wb, NULL);
         isel->live_save_mask |= 1u << i;
     }
+}
+
+/* 默认未知调用: 所有普通 WR 都视为 caller-saved。 */
+static void save_live_regs_stack(ISelContext* isel) {
+    save_live_regs_stack_mask(isel, 0xFFu);
 }
 
 /* 调用后恢复：正序 POP WR（逆压栈序; 与 save 掩码严格对称） */
@@ -3107,9 +3115,13 @@ static bool u8_load_held8(ISelContext *isel, ValueName v, bool *sign_out) {
                     if (*(ValueName*)list_get(u->args, k) != v) continue;
                     uses++;
                     if (b != defb) return false;
-                    if (k != 0) return false;
+                    if (k != 0 && !(u->op == IROP_STORE && k == 1)) return false;
                     if (u->op == IROP_RET && k == 0 && u->type && u->type->size <= 1) {
                         if (addsub_used) return false;
+                        continue;
+                    }
+                    /* 只被 1 字节 STORE 消费: 存的是低字节 Rm, 无需 MOVS/MOVZ 扩展 */
+                    if (u->op == IROP_STORE && k == 1 && u->mem_type && u->mem_type->size <= 1) {
                         continue;
                     }
                     if (u->op == IROP_ADD || u->op == IROP_SUB) {
@@ -4573,7 +4585,9 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             }
             bool s1_ready = (r1 == 6 && !value_is_32(ctx, s1));
             bool s2_ready = (r2 == 4 && !value_is_32(ctx, s2));
-            save_live_regs_stack(isel);
+            /* ?C?SIDIV16 只改 WR4/WR6（以及 A/PSW），不改 WR0/WR2/WR8/WR12/WR14；
+             * 精确保存集避免 0042-prime 每轮 PUSH/POP 循环变量。 */
+            save_live_regs_stack_mask(isel, (1u << 2) | (1u << 3));
             if (!s1_ready && !s2_ready && r2 == 6) {
                 load_value_to_wr(isel, s2, 4);
                 s2_ready = true;
@@ -7037,7 +7051,7 @@ static const char *sbit_load_sym(ISelContext *isel, C251GenContext *ctx, ValueNa
     Instr *d = isel_find_def_in_block(isel, v);
     if (!d || d->op != IROP_LOAD || !d->args || d->args->len < 1) return NULL;
     ValueName lp = *(ValueName*)list_get(d->args, 0);
-    return value_to_addr_lookup(ctx, lp);
+    return ssa_addr_label_lookup(ctx, lp);
 }
 
 static bool sbit_is_suppressed(ISelContext *isel, ValueName v) {
@@ -7171,12 +7185,35 @@ static bool sbit_use_branch(ISelContext *isel, Instr *u, int k, int saddr, int s
     return false;
 }
 
+/* 取地址符号: 优先 value_to_addr 缓存 (已发射 ADDR), 未命中则扫当前函数
+ * SSA 找该值的 ADDR 定义 (ADDR 指令可能在本块稍后才被 isel 发射, 如
+ *  中目标 ADDR 排在 XOR 之后). */
+static const char* ssa_addr_label_lookup(C251GenContext *ctx, ValueName p) {
+    char *sym = value_to_addr_lookup(ctx, p);
+    if (sym) return sym;
+    Func *fn = ctx ? ctx->current_func : NULL;
+    if (!fn || !fn->blocks || p <= 0) return NULL;
+    for (Iter bit = list_iter(fn->blocks); !iter_end(bit);) {
+        Block *b = iter_next(&bit);
+        if (!b || !b->instrs) continue;
+        for (Iter it = list_iter(b->instrs); !iter_end(it);) {
+            Instr *i = iter_next(&it);
+            if (!i || i->dest != p || i->op != IROP_ADDR) continue;
+            if (!i->labels || i->labels->len == 0) return NULL;
+            const char *l = (const char*)list_get(i->labels, 0);
+            if (!l) return NULL;
+            return (l[0] == '@') ? l + 1 : l;
+        }
+    }
+    return NULL;
+}
+
 static bool sbit_store_target_sbit(C251GenContext *ctx, Instr *st) {
     if (!st || st->op != IROP_STORE || !st->args || st->args->len < 2) return false;
     ValueName p = *(ValueName*)list_get(st->args, 0);
-    char *sym = value_to_addr_lookup(ctx, p);
+    const char *sym = ssa_addr_label_lookup(ctx, p);
     int a = 0, b = -1;
-    return sym && sfr_lookup(ctx, sym, &a, &b) && b >= 0;
+    return sym && sfr_lookup(ctx, (char*)sym, &a, &b) && b >= 0;
 }
 
 static bool sbit_val_const1(ISelContext *isel, Instr *ins, ValueName v) {
@@ -7962,7 +7999,9 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
     }
     /* WR 池: 含 32 位值的函数只用 WR8 (不属于任何可分配 DR 对 {0,4,12} 的成员,
      * 不会导致 DR 对耗尽/force spill pinned); 纯 16 位函数用 7 个 WR (排除 WR10 含 A) */
-    static const int wrpool_16[7] = { 0, 2, 4, 6, 8, 12, 14 };
+    /* helper (?C?SIDIV16/?C?LMUL) 主要破坏 WR4/WR6；长期循环值优先放到
+     * WR12/WR14/WR0/WR2，调用点只需把实参搬入 WR4/WR6，避免 PUSH/POP。 */
+    static const int wrpool_16[7] = { 12, 14, 0, 2, 8, 4, 6 };
     static const int wrpool_wide[1] = { 8 };
     const int *wrpool = has_wide_or_call ? wrpool_wide : wrpool_16;
     int npool = has_wide_or_call ? 1 : 7;
