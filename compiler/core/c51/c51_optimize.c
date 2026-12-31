@@ -232,6 +232,129 @@ static int peephole_dptr_inc(List* instrs, int start) {
     return 0;
 }
 
+static void insert_instr(List* instrs, int index, AsmInstr* ins);
+
+/* 识别 "索引 * K + 基址" 的 DPTR 计算序列 (8 条):
+ *   MOV A,X; MOV B,#K; MUL AB; ADD A,#lo; MOV DPL,A; MOV A,B; ADDC A,#hi; MOV DPH,A
+ * 输出 (X 名, K, 地址 hi:lo)。 */
+static bool dptr_mulbase_match(List* instrs, int i, char* xbuf, size_t xn, int* kk, int* addr) {
+    if (!instrs || i < 0 || i + 7 >= instrs->len || !xbuf || xn == 0) return false;
+    AsmInstr* a0 = (AsmInstr*)list_get(instrs, i);
+    AsmInstr* a1 = (AsmInstr*)list_get(instrs, i + 1);
+    AsmInstr* a2 = (AsmInstr*)list_get(instrs, i + 2);
+    AsmInstr* a3 = (AsmInstr*)list_get(instrs, i + 3);
+    AsmInstr* a4 = (AsmInstr*)list_get(instrs, i + 4);
+    AsmInstr* a5 = (AsmInstr*)list_get(instrs, i + 5);
+    AsmInstr* a6 = (AsmInstr*)list_get(instrs, i + 6);
+    AsmInstr* a7 = (AsmInstr*)list_get(instrs, i + 7);
+    if (!a0 || !a1 || !a2 || !a3 || !a4 || !a5 || !a6 || !a7) return false;
+    if (!is_mov(a0) || !is_mov(a1)) return false;
+    if (!a2->op || strcmp(a2->op, "MUL") != 0) return false;
+    if (!a3->op || strcmp(a3->op, "ADD") != 0) return false;
+    if (!is_mov(a4) || !is_mov(a5)) return false;
+    if (!a6->op || strcmp(a6->op, "ADDC") != 0) return false;
+    if (!is_mov(a7)) return false;
+    const char* x = get_operand(a0, 1);
+    if (!x || !operands_equal(get_operand(a0, 0), "A")) return false;
+    if (!operands_equal(get_operand(a1, 0), "B")) return false;
+    const char* kstr = get_operand(a1, 1);
+    if (!kstr || kstr[0] != '#') return false;
+    if (!operands_equal(get_operand(a2, 0), "AB")) return false;
+    if (!operands_equal(get_operand(a3, 0), "A")) return false;
+    const char* lostr = get_operand(a3, 1);
+    if (!lostr || lostr[0] != '#') return false;
+    if (!operands_equal(get_operand(a4, 0), "DPL") || !operands_equal(get_operand(a4, 1), "A")) return false;
+    if (!operands_equal(get_operand(a5, 0), "A") || !operands_equal(get_operand(a5, 1), "B")) return false;
+    if (!operands_equal(get_operand(a6, 0), "A")) return false;
+    const char* histr = get_operand(a6, 1);
+    if (!histr || histr[0] != '#') return false;
+    if (!operands_equal(get_operand(a7, 0), "DPH") || !operands_equal(get_operand(a7, 1), "A")) return false;
+    long k = strtol(kstr + 1, NULL, 0);
+    long lo = strtol(lostr + 1, NULL, 0);
+    long hi = strtol(histr + 1, NULL, 0);
+    snprintf(xbuf, xn, "%s", x);
+    *kk = (int)k;
+    *addr = (int)(((hi & 0xFF) << 8) | (lo & 0xFF));
+    return true;
+}
+
+/* 窥孔优化：重复的帧基址 DPTR 计算折叠
+ * 同一基本块内第二次出现相同的 (X,K) 计算, 且地址只差 0..4 → 用 INC DPTR 代替
+ * (16 字节 → 0..4 字节)。递归 swcall 的软件栈帧访问反复算同一个帧基址。 */
+static int peephole_dptr_mulbase(List* instrs, int start) {
+    char xcur[64]; int kcur = 0, acur = 0;
+    if (!dptr_mulbase_match(instrs, start, xcur, sizeof(xcur), &kcur, &acur)) return 0;
+    /* 后续指令不得依赖本序列破坏的标志 (只用非读标志的指令) */
+    {
+        int nxt = start + 8;
+        if (nxt < instrs->len) {
+            AsmInstr* n = (AsmInstr*)list_get(instrs, nxt);
+            if (n && n->op && !is_label_instr(n)) {
+                static const char* const noflag[] = {
+                    "MOV", "MOVX", "MOVC", "MOVZ", "MOVS", "PUSH", "POP", "INC", "DEC", NULL
+                };
+                bool ok = false;
+                for (int q = 0; noflag[q]; q++) if (!strcmp(n->op, noflag[q])) { ok = true; break; }
+                if (!ok) return 0;
+            }
+        }
+    }
+    int delta_inc = 0;
+    for (int j = start - 1; j >= 0 && j >= start - 24; j--) {
+        AsmInstr* ins = (AsmInstr*)list_get(instrs, j);
+        if (!ins || !ins->op) break;
+        if (is_label_instr(ins) || is_control_transfer_instr(ins)) break;
+        if (strcmp(ins->op, "INC") == 0 && get_operand(ins, 0)
+            && strcmp(get_operand(ins, 0), "DPTR") == 0) {
+            delta_inc++;
+            continue;
+        }
+        const char* d0 = get_operand(ins, 0);
+        if (d0 && (strcmp(d0, "DPTR") == 0 || strcmp(d0, "DPH") == 0 || strcmp(d0, "DPL") == 0)) {
+            char xp[64]; int kp = 0, ap = 0;
+            if (j - 7 >= 0 && dptr_mulbase_match(instrs, j - 7, xp, sizeof(xp), &kp, &ap)
+                && strcmp(xp, xcur) == 0 && kp == kcur) {
+                int delta = acur - ap - delta_inc;
+                if (delta == 0) {
+                    /* 完全重复: 整段删掉 (DPTR 已经是要的值) */
+                    for (int q = 0; q < 8; q++) remove_instr(instrs, start);
+                    return 1;
+                }
+                if (delta >= 1 && delta <= 4) {
+                    for (int q = 0; q < 7; q++) remove_instr(instrs, start + 1);
+                    AsmInstr* first = (AsmInstr*)list_get(instrs, start);
+                    if (first) {
+                        free(first->op);
+                        first->op = strdup("INC");
+                        if (first->args) {
+                            for (ListNode* n = first->args->head; n;) {
+                                ListNode* nx = n->next;
+                                free(n->elem);
+                                free(n);
+                                n = nx;
+                            }
+                            free(first->args);
+                        }
+                        first->args = make_list();
+                        list_push(first->args, strdup("DPTR"));
+                    }
+                    for (int q = 1; q < delta; q++) {
+                        AsmInstr* extra = calloc(1, sizeof(AsmInstr));
+                        if (!extra) break;
+                        extra->op = strdup("INC");
+                        extra->args = make_list();
+                        list_push(extra->args, strdup("DPTR"));
+                        insert_instr(instrs, start + q, extra);
+                    }
+                    return 1;
+                }
+            }
+            break;
+        }
+    }
+    return 0;
+}
+
 /* 窥孔优化：MOV A, x; MOV y, A -> MOV y, x (如果之后不立即使用A) */
 static int peephole_mov_chain(List* instrs, int start) {
     if (start + 1 >= instrs->len) return 0;
@@ -4141,6 +4264,8 @@ static void optimize_section(Section* sec) {
             RUN_PEEP(peephole_propagate_reg_imm);
 
             RUN_PEEP(peephole_dptr_inc);
+
+            RUN_PEEP(peephole_dptr_mulbase);
 
             RUN_PEEP(peephole_mov_chain);
 

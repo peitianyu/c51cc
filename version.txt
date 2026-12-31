@@ -1102,6 +1102,11 @@ version: 0.5.0
   - perf(c251): 新增 peephole_dead_ext —— 紧邻的同源重复扩展
     MOVZ/MOVS WRa,Rm; MOVZ/MOVS WRb,Rm 且 WRa 在下次被写前未读 → 删前者
     (c251 suite 15188 → 15180, Keil 占比 86.5% → 86.4%)
+  - perf(c51): 新增 peephole_dptr_mulbase —— 折叠重复的"索引*K+基址" DPTR 计算
+    序列 (MOV A,X; MOV B,#K; MUL AB; ADD A,#lo; MOV DPL,A; MOV A,B; ADDC A,#hi;
+    MOV DPH,A, 16 字节): 同基本块内相同 (X,K) 且地址差 0..4 时改为 INC DPTR
+    (0..4 字节)。递归 swcall 的软件栈帧访问反复算同一帧基址
+    (c51 suite 19439 → 19228, Keil 占比 89.7% → 88.7%)
   - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106; c51 suite 135/135
     (-O1/-O2)、execute 105/105; -O0 c51 131/135 (余 101_fold_offset /
     118_struct_union_bitfield / 82_printf_chain / 86_sbit_expr 为既有 isel
