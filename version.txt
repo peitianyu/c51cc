@@ -871,3 +871,13 @@ version: 0.3.21 (c51 优化汇总: 总体指令数低于 Keil, 2026-12-30)
     代码 17535 / 21012 = 83.5%
   - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
     sim test-all 全绿（251/8051/IR/RISC-V/外设）
+
+version: 0.3.22 (c51 XDATA 动态下标溢出回退直算, 2026-12-30)
+  - emit_offset_spilled_fallback 增加快速路径：base=ADDR(sym)、动态 idx、scale=1
+    且目标溢出槽非 XDATA 时，直接用 DPTR 取符号地址 + idx 写回溢出槽，
+    避免先搬入 __c51_lscr 再搬回
+  - c51 suite 汇编指令总数 21420 → 21400；124_xdata_dyn_index 438→280、
+    130_xdata_spill_ops 418→411
+  - Keil 对比总指令 65767 / 65926 = 99.8%（代码 17481 / 21012 = 83.2%）
+  - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
+    sim test-all 全绿

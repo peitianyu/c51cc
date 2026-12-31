@@ -1481,6 +1481,28 @@ static bool emit_offset_spilled_fallback(ISelContext* isel, Instr* ins,
                                          int scale, const char* dst_sym) {
     if (!isel || !dst_sym) return false;
     if (scale <= 0) scale = 1;
+    /* 快速路径: base=ADDR(sym), 动态 idx, scale=1 且目标溢出槽非 XDATA:
+     * 直接用 DPTR 取符号地址，加 idx 后写回溢出槽，避免 lscr 暂存。 */
+    if (scale == 1 && get_symbol_section_kind(isel, dst_sym) != SEC_XDATA) {
+        const char* bsym = addr_def_symbol(isel, base);
+        if (bsym) {
+            char ilo[192], ihi[192];
+            resolve_value_byte_operand(isel, idx, 0, ilo, sizeof(ilo));
+            resolve_value_byte_operand(isel, idx, 1, ihi, sizeof(ihi));
+            if (ilo[0] && ihi[0] && strcmp(ilo, "A") != 0 && strcmp(ihi, "A") != 0) {
+                char dptr_val[256];
+                snprintf(dptr_val, sizeof(dptr_val), "#%s", bsym);
+                isel_emit(isel, "MOV", "DPTR", dptr_val, NULL);
+                isel_emit(isel, "MOV", "A", "DPL", NULL);
+                isel_emit(isel, "ADD", "A", ilo, NULL);
+                emit_store_symbol_byte(isel, dst_sym, 0, "A", ins);
+                isel_emit(isel, "MOV", "A", "DPH", NULL);
+                isel_emit(isel, "ADDC", "A", ihi, NULL);
+                emit_store_symbol_byte(isel, dst_sym, 1, "A", NULL);
+                return true;
+            }
+        }
+    }
     c51_long_ensure_scratch(isel);
     char r12[64], r13[64], r14[64], r15[64];
     c51_long_scratch_ref(12, r12, sizeof(r12));
