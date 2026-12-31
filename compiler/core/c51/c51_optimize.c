@@ -234,6 +234,91 @@ static int peephole_dptr_inc(List* instrs, int start) {
 
 static void insert_instr(List* instrs, int index, AsmInstr* ins);
 
+/* 解析 "sym" / "(sym + k)" 形式的直接地址操作数 → (符号名, 偏移) */
+static bool c51_parse_direct_off(const char* op, char* name, size_t n, int* off) {
+    if (!op || !name || n == 0) return false;
+    const char* p = op;
+    bool paren = false;
+    if (*p == '(') { paren = true; p++; }
+    while (*p == ' ') p++;
+    const char* q = p;
+    while (*q && ((*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z')
+                  || (*q >= '0' && *q <= '9') || *q == '_' || *q == '?')) q++;
+    if (q == p) return false;
+    size_t len = (size_t)(q - p);
+    if (len >= n) return false;
+    memcpy(name, p, len);
+    name[len] = 0;
+    *off = 0;
+    if (!paren) return *q == ' ';
+    while (*q == ' ') q++;
+    if (*q == ')') return q[1] == ' ';
+    if (*q != '+') return false;
+    q++;
+    while (*q == ' ') q++;
+    if (!(*q >= '0' && *q <= '9')) return false;
+    int v = 0;
+    while (*q >= '0' && *q <= '9') { v = v * 10 + (*q - '0'); q++; }
+    while (*q == ' ') q++;
+    if (*q != ')' || q[1] != ' ') return false;
+    *off = v;
+    return true;
+}
+
+/* 窥孔优化：连续清零同一对象的相邻字节
+ *   MOV sym,#0; MOV (sym+1),#0; ...  (n >= 2)
+ *   → CLR A; MOV sym,A; MOV (sym+1),A; ...   (3n 字节 → 1+2n 字节)
+ * 只在前一条是"常量写直接地址"时应用 (此时 A 不在使用中, 见 CLR A 安全性)。 */
+static int peephole_zero_store_run(List* instrs, int start) {
+    if (!instrs || start < 1 || start + 1 >= instrs->len) return 0;
+    /* 前一条必须是 MOV <direct>, #imm —— 常量初始化序列的尾部, A 空闲 */
+    AsmInstr* prev = (AsmInstr*)list_get(instrs, start - 1);
+    if (!prev || !is_mov(prev)) return 0;
+    {
+        const char* pd = get_operand(prev, 0);
+        const char* ps = get_operand(prev, 1);
+        if (!pd || !ps || ps[0] != '#') return 0;
+        if (operands_equal(pd, "A") || pd[0] == '@') return 0;
+    }
+    char sym[64]; int off = 0;
+    AsmInstr* first = (AsmInstr*)list_get(instrs, start);
+    if (!first || !is_mov(first)) return 0;
+    const char* d0 = get_operand(first, 0);
+    const char* s0 = get_operand(first, 1);
+    if (!d0 || !s0 || strcmp(s0, "#0") != 0) return 0;
+    if (!c51_parse_direct_off(d0, sym, sizeof(sym), &off)) return 0;
+    int n = 1;
+    while (start + n < instrs->len) {
+        AsmInstr* in = (AsmInstr*)list_get(instrs, start + n);
+        if (!in || !is_mov(in)) break;
+        const char* dd = get_operand(in, 0);
+        const char* ss = get_operand(in, 1);
+        if (!dd || !ss || strcmp(ss, "#0") != 0) break;
+        char s2[64]; int o2 = 0;
+        if (!c51_parse_direct_off(dd, s2, sizeof(s2), &o2)) break;
+        if (strcmp(s2, sym) != 0 || o2 != off + n) break;
+        n++;
+    }
+    if (n < 2) return 0;
+    /* 插入 CLR A, 然后把 n 条零存储改成 MOV <dest>, A */
+    AsmInstr* clr = calloc(1, sizeof(AsmInstr));
+    if (!clr) return 0;
+    clr->op = strdup("CLR");
+    clr->args = make_list();
+    list_push(clr->args, strdup("A"));
+    insert_instr(instrs, start, clr);
+    for (int k = 0; k < n; k++) {
+        AsmInstr* st = (AsmInstr*)list_get(instrs, start + 1 + k);
+        if (!st || !st->args) continue;
+        ListNode* second = st->args->head ? st->args->head->next : NULL;
+        if (second) {
+            free(second->elem);
+            second->elem = strdup("A");
+        }
+    }
+    return 1;
+}
+
 /* 识别 "索引 * K + 基址" 的 DPTR 计算序列 (8 条):
  *   MOV A,X; MOV B,#K; MUL AB; ADD A,#lo; MOV DPL,A; MOV A,B; ADDC A,#hi; MOV DPH,A
  * 输出 (X 名, K, 地址 hi:lo)。 */
@@ -4264,6 +4349,8 @@ static void optimize_section(Section* sec) {
             RUN_PEEP(peephole_propagate_reg_imm);
 
             RUN_PEEP(peephole_dptr_inc);
+
+            RUN_PEEP(peephole_zero_store_run);
 
             RUN_PEEP(peephole_dptr_mulbase);
 

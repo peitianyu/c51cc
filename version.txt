@@ -1110,6 +1110,9 @@ version: 0.5.0
   - perf(c51): 递归返回路径改为共享例程 _swret —— 每个 return 点的 16 条
     "软件返回栈弹回"指令 (28B) 换成一条 LJMP _swret (3B), 例程在 needs_swcall 时
     生成 (?PR?SWRET? 段)。c51 suite 19228 → 19078, Keil 占比 88.7% → 88.0%
+  - perf(c51): 新增 peephole_zero_store_run —— 连续清零同一对象相邻字节
+    (MOV sym,#0; MOV (sym+1),#0; ...) 合并为 CLR A + MOV dest,A (3n → 1+2n 字节);
+    仅在前一条是"常量写直接地址"时应用 (A 空闲)。c51 suite 19078 → 19040
   - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106; c51 suite 135/135
     (-O1/-O2)、execute 105/105; -O0 c51 131/135 (余 101_fold_offset /
     118_struct_union_bitfield / 82_printf_chain / 86_sbit_expr 为既有 isel
