@@ -52,6 +52,7 @@ typedef struct {
 	char *op;
 	List *args; /* List<char*> */
 	char *ssa;  /* SSA comment (optional) */
+	int ret_width; /* RET 返回值字节数 (0=未知, 保守按 4) */
 } AsmInstr;
 
 typedef struct {

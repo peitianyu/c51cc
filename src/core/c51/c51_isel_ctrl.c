@@ -2252,12 +2252,16 @@ void emit_call_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 int phys_reg = reg < 0 ? 0 : reg;
                 if (size == 1) emit_mov(isel, isel_reg_name(phys_reg + 1), "R7", ins);
                 else if (size == 2) {
-                    emit_mov(isel, isel_reg_name(phys_reg + 1), "R7", ins);
-                    emit_mov(isel, isel_reg_name(phys_reg), "R6", ins);
+                    RegMove rmov[2] = {{.dst = phys_reg, .src = 6},
+                                       {.dst = phys_reg + 1, .src = 7}};
+                    emit_parallel_reg_moves(isel, rmov, 2, ins);
                 } else if (size == 4) {
-                    for (int bi = 0; bi < 4; bi++)
-                        emit_mov(isel, isel_reg_name(phys_reg + bi), isel_reg_name(4 + bi),
-                                 (bi == 0) ? ins : NULL);
+                    RegMove rmov[4];
+                    for (int bi = 0; bi < 4; bi++) {
+                        rmov[bi].dst = phys_reg + bi;
+                        rmov[bi].src = 4 + bi;
+                    }
+                    emit_parallel_reg_moves(isel, rmov, 4, ins);
                 }
                 isel_store_spill_from_reg(isel, ins->dest, phys_reg, size, ins);
             }
@@ -2269,19 +2273,17 @@ void emit_call_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 const char* lo = isel_reg_name(phys_reg + (size == 2 ? 1 : 0));
                 if (strcmp("R7", lo) != 0) emit_mov(isel, lo, "R7", ins);
             } else if (size == 2) {
-                const char* lo = isel_reg_name(phys_reg + 1);
-                const char* hi = isel_reg_name(phys_reg);
-                if (strcmp("R7", lo) != 0) emit_mov(isel, lo, "R7", ins);
-                if (strcmp("R6", hi) != 0) emit_mov(isel, hi, "R6", ins);
+                RegMove rmov[2] = {{.dst = phys_reg, .src = 6},
+                                   {.dst = phys_reg + 1, .src = 7}};
+                emit_parallel_reg_moves(isel, rmov, 2, ins);
             } else if (size == 4) {
-                if (phys_reg == 4) {
-                    /* 结果已在 R4..R7 */
-                } else {
-                    for (int bi = 0; bi < 4 && phys_reg + bi < 8; bi++) {
-                        if (phys_reg + bi == 4 + bi) continue;
-                        emit_mov(isel, isel_reg_name(phys_reg + bi),
-                                 isel_reg_name(4 + bi), (bi == 0) ? ins : NULL);
+                if (phys_reg != 4) {
+                    RegMove rmov[4];
+                    for (int bi = 0; bi < 4; bi++) {
+                        rmov[bi].dst = phys_reg + bi;
+                        rmov[bi].src = 4 + bi;
                     }
+                    emit_parallel_reg_moves(isel, rmov, 4, ins);
                 }
             }
         }
@@ -2309,6 +2311,13 @@ static void emit_sw_return(ISelContext* isel, Instr* ins) {
     isel_emit(isel, "MOV", "DPL", "A", NULL);
     isel_emit(isel, "CLR", "A", NULL, NULL);
     isel_emit(isel, "JMP", "@A+DPTR", NULL, NULL);
+}
+
+static void c51_mark_last_ret_width(ISelContext* isel, int width) {
+    if (!isel || !isel->sec || !isel->sec->asminstrs || isel->sec->asminstrs->len <= 0) return;
+    AsmInstr* a = (AsmInstr*)list_get(isel->sec->asminstrs, isel->sec->asminstrs->len - 1);
+    if (a && a->op && (strcmp(a->op, "RET") == 0 || strcmp(a->op, "RETI") == 0))
+        a->ret_width = width;
 }
 
 static void emit_function_ret(ISelContext* isel, Instr* ins) {
@@ -2363,8 +2372,10 @@ void emit_ret(ISelContext* isel, Instr* ins) {
         if (isel && isel->ctx && isel->ctx->current_func &&
             c51_func_is_recursive(isel, isel->ctx->current_func))
             emit_sw_return(isel, ins);
-        else
+        else {
             isel_emit(isel, "RET", NULL, NULL, ssa);
+            c51_mark_last_ret_width(isel, ret_size);
+        }
         if (ssa) free(ssa);
         return;
     }
@@ -2385,6 +2396,7 @@ void emit_ret(ISelContext* isel, Instr* ins) {
                 isel_emit(isel, "MOV", isel_reg_name(4 + i), "A", NULL);
             }
             emit_function_ret(isel, ins);
+            c51_mark_last_ret_width(isel, 4);
             return;
         }
         const char* ret_lo = isel_get_extended_lo_reg(isel, ret_val, ret_size);
@@ -2417,4 +2429,5 @@ void emit_ret(ISelContext* isel, Instr* ins) {
     }
 
     emit_function_ret(isel, ins);
+    c51_mark_last_ret_width(isel, (ins->type ? c51_abi_type_size(ins->type) : 0));
 }

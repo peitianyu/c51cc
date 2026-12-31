@@ -1099,6 +1099,59 @@ static void c51_mangle_local_labels(C51GenContext* ctx, Func* func) {
     }
 }
 
+static unsigned int c51_asm_clobber_mask(C51GenContext* ctx, List* instrs, int start, int end) {
+    unsigned int mask = 0;
+    if (!instrs) return 0;
+    for (int i = start; i < end && i < instrs->len; i++) {
+        AsmInstr* ins = (AsmInstr*)list_get(instrs, i);
+        if (!ins || !ins->op) continue;
+        const char* op = ins->op;
+        if (op[strlen(op) ? strlen(op)-1 : 0] == ':') continue;
+        const char* a0 = (ins->args && ins->args->len > 0) ? (const char*)list_get(ins->args, 0) : NULL;
+        const char* a1 = (ins->args && ins->args->len > 1) ? (const char*)list_get(ins->args, 1) : NULL;
+        if (strcmp(op, "LCALL") == 0 || strcmp(op, "ACALL") == 0 || strcmp(op, "CALL") == 0) {
+            unsigned int cm = 0xFF;
+            if (a0 && a0[0] != '?' && a0[0] != '_') {
+                int* p = ctx && ctx->func_clobber ? (int*)dict_get(ctx->func_clobber, a0) : NULL;
+                if (p) cm = (unsigned int)(*p);
+            } else if (a0 && a0[0] == '_') {
+                int* p = ctx && ctx->func_clobber ? (int*)dict_get(ctx->func_clobber, a0 + 1) : NULL;
+                if (p) cm = (unsigned int)(*p);
+            }
+            mask |= cm;
+            continue;
+        }
+        if (strcmp(op, "POP") == 0 && a0 && a0[0] >= '0' && a0[0] <= '7' && a0[1] == ' ') {
+            mask |= 1u << (a0[0] - '0');
+            continue;
+        }
+        if (strcmp(op, "MOV") == 0 || strcmp(op, "INC") == 0 || strcmp(op, "DEC") == 0 ||
+            strcmp(op, "DJNZ") == 0) {
+            if (a0 && a0[0] == 'R' && a0[1] >= '0' && a0[1] <= '7' && a0[2] == ' ')
+                mask |= 1u << (a0[1] - '0');
+            continue;
+        }
+        if (strcmp(op, "ADD") == 0 || strcmp(op, "ADDC") == 0 || strcmp(op, "SUBB") == 0 ||
+            strcmp(op, "ANL") == 0 || strcmp(op, "ORL") == 0 || strcmp(op, "XRL") == 0 ||
+            strcmp(op, "CLR") == 0 || strcmp(op, "SETB") == 0 || strcmp(op, "CPL") == 0) {
+            if (a0 && a0[0] == 'R' && a0[1] >= '0' && a0[1] <= '7' && a0[2] == ' ')
+                mask |= 1u << (a0[1] - '0');
+            continue;
+        }
+        if (strcmp(op, "MOVX") == 0 || strcmp(op, "MOVC") == 0 || strcmp(op, "MUL") == 0 ||
+            strcmp(op, "DIV") == 0 || strcmp(op, "RET") == 0 || strcmp(op, "RETI") == 0 ||
+            strcmp(op, "SJMP") == 0 || strcmp(op, "LJMP") == 0 || strcmp(op, "AJMP") == 0 ||
+            strcmp(op, "JZ") == 0 || strcmp(op, "JNZ") == 0 || strcmp(op, "JC") == 0 ||
+            strcmp(op, "JNC") == 0 || strcmp(op, "JB") == 0 || strcmp(op, "JNB") == 0 ||
+            strcmp(op, "JBC") == 0 || strcmp(op, "CJNE") == 0 || strcmp(op, "PUSH") == 0 ||
+            strcmp(op, "NOP") == 0 || strcmp(op, "RLC") == 0 || strcmp(op, "RRC") == 0 ||
+            strcmp(op, "RL") == 0 || strcmp(op, "RR") == 0 || strcmp(op, "SWAP") == 0)
+            continue;
+        (void)a1;
+    }
+    return mask;
+}
+
 void isel_function(C51GenContext* ctx, Func* func) {
     if (!ctx || !func) return;
 
@@ -1109,6 +1162,7 @@ void isel_function(C51GenContext* ctx, Func* func) {
 
     int sec_idx = obj_add_section(ctx->obj, "?PR?", SEC_CODE, 0, 1);
     Section* sec = obj_get_section(ctx->obj, sec_idx);
+    int func_asm_start = (sec && sec->asminstrs) ? sec->asminstrs->len : 0;
 
     int flags = SYM_FLAG_GLOBAL;
     obj_add_symbol(ctx->obj, func->name, SYM_FUNC, sec_idx, sec->size, 0, flags);
@@ -1198,6 +1252,10 @@ void isel_function(C51GenContext* ctx, Func* func) {
     if (isel.sfr_rmw_stores) {
         dict_free(isel.sfr_rmw_stores, free);
         isel.sfr_rmw_stores = NULL;
+    }
+
+    if (ctx && sec && sec->asminstrs) {
+        ctx->last_func_clobber = (int)c51_asm_clobber_mask(ctx, sec->asminstrs, func_asm_start, sec->asminstrs->len);
     }
 
     linscan_destroy(lsc);

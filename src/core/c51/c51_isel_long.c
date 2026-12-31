@@ -979,7 +979,8 @@ static bool long_helper_parse_move(const char* op, int dst, RegMove* m) {
 /* 快速装载 long helper 参数: R4..R7 = lhs(MSB..LSB), R0..R3 = rhs(MSB..LSB) */
 static bool long_helper_load_operands_fast(ISelContext* isel, Instr* ins,
                                            ValueName lhs, ValueName rhs,
-                                           bool rhs_const, int64_t rhs_imm) {
+                                           bool rhs_const, int64_t rhs_imm,
+                                           bool lsb_first) {
     char lb[4][192], rb[4][192];
     if (!long_fill_operand_bytes_fast(isel, ins, lhs, false, lb)) return false;
     for (int i = 0; i < 4; i++)
@@ -996,14 +997,25 @@ static bool long_helper_load_operands_fast(ISelContext* isel, Instr* ins,
     }
     RegMove moves[8];
     int nmv = 0;
-    if (!long_helper_parse_move(lb[3], 4, &moves[nmv++])) return false;
-    if (!long_helper_parse_move(lb[2], 5, &moves[nmv++])) return false;
-    if (!long_helper_parse_move(lb[1], 6, &moves[nmv++])) return false;
-    if (!long_helper_parse_move(lb[0], 7, &moves[nmv++])) return false;
-    if (!long_helper_parse_move(rb[3], 0, &moves[nmv++])) return false;
-    if (!long_helper_parse_move(rb[2], 1, &moves[nmv++])) return false;
-    if (!long_helper_parse_move(rb[1], 2, &moves[nmv++])) return false;
-    if (!long_helper_parse_move(rb[0], 3, &moves[nmv++])) return false;
+    if (lsb_first) {
+        if (!long_helper_parse_move(lb[0], 4, &moves[nmv++])) return false;
+        if (!long_helper_parse_move(lb[1], 5, &moves[nmv++])) return false;
+        if (!long_helper_parse_move(lb[2], 6, &moves[nmv++])) return false;
+        if (!long_helper_parse_move(lb[3], 7, &moves[nmv++])) return false;
+        if (!long_helper_parse_move(rb[0], 0, &moves[nmv++])) return false;
+        if (!long_helper_parse_move(rb[1], 1, &moves[nmv++])) return false;
+        if (!long_helper_parse_move(rb[2], 2, &moves[nmv++])) return false;
+        if (!long_helper_parse_move(rb[3], 3, &moves[nmv++])) return false;
+    } else {
+        if (!long_helper_parse_move(lb[3], 4, &moves[nmv++])) return false;
+        if (!long_helper_parse_move(lb[2], 5, &moves[nmv++])) return false;
+        if (!long_helper_parse_move(lb[1], 6, &moves[nmv++])) return false;
+        if (!long_helper_parse_move(lb[0], 7, &moves[nmv++])) return false;
+        if (!long_helper_parse_move(rb[3], 0, &moves[nmv++])) return false;
+        if (!long_helper_parse_move(rb[2], 1, &moves[nmv++])) return false;
+        if (!long_helper_parse_move(rb[1], 2, &moves[nmv++])) return false;
+        if (!long_helper_parse_move(rb[0], 3, &moves[nmv++])) return false;
+    }
     emit_parallel_reg_moves(isel, moves, nmv, ins);
     return true;
 }
@@ -1021,19 +1033,15 @@ static void long_store_helper_result(ISelContext* isel, Instr* ins, int dreg,
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++)
             if (dreg + i == src_regs[j]) overlap = true;
-    if (!overlap) {
-        for (int i = 0; i < 4; i++)
-            emit_mov(isel, isel_reg_name(dreg + i), isel_reg_name(src_regs[i]),
-                     (i == 0) ? ins : NULL);
-    } else {
-        c51_long_ensure_scratch(isel);
-        char refs[4][64];
+    (void)overlap;
+    {
+        RegMove mv[4];
         for (int i = 0; i < 4; i++) {
-            c51_long_scratch_ref(8 + i, refs[i], sizeof(refs[i]));
-            emit_mov(isel, refs[i], isel_reg_name(src_regs[i]), (i == 0) ? ins : NULL);
+            mv[i].dst = dreg + i;
+            mv[i].src = src_regs[i];
+            mv[i].imm = 0;
         }
-        for (int i = 0; i < 4; i++)
-            emit_mov(isel, isel_reg_name(dreg + i), refs[i], NULL);
+        emit_parallel_reg_moves(isel, mv, 4, ins);
     }
     for (int j = 0; j < 4; j++) isel->reg_val[dreg + j] = ins->dest;
 }
@@ -1051,11 +1059,11 @@ static bool long_emit_mul_fast(ISelContext* isel, Instr* ins, Instr* next) {
         dsym = lookup_value_addr_symbol(isel, ins->dest);
         if (!dsym) return false;
     }
-    if (!long_helper_load_operands_fast(isel, ins, a, b, b_const, imm)) return false;
+    if (!long_helper_load_operands_fast(isel, ins, a, b, b_const, imm, true)) return false;
     char* ssa = instr_to_ssa_str(ins);
     isel_emit(isel, "LCALL", "?C?LMUL", NULL, ssa);
     free(ssa);
-    static const int map[4] = { 7, 6, 5, 4 };
+    static const int map[4] = { 4, 5, 6, 7 };
     long_store_helper_result(isel, ins, dreg, dsym, map);
     return true;
 }
@@ -1068,22 +1076,22 @@ void c51_long_emit_mul(ISelContext* isel, Instr* ins, Instr* next) {
     c51_long_stage_value(isel, a, 4, 0, ins);
     c51_long_stage_rhs(isel, ins, b, 4, 4, NULL);
 
-    /* helper 约定: R4:R5:R6:R7 = a (R4=MSB..R7=LSB), R0:R1:R2:R3 = b */
-    long_load_helper_reg_from_scratch(isel, "R4", 3);
-    long_load_helper_reg_from_scratch(isel, "R5", 2);
-    long_load_helper_reg_from_scratch(isel, "R6", 1);
-    long_load_helper_reg_from_scratch(isel, "R7", 0);
-    long_load_helper_reg_from_scratch(isel, "R0", 7);
-    long_load_helper_reg_from_scratch(isel, "R1", 6);
-    long_load_helper_reg_from_scratch(isel, "R2", 5);
-    long_load_helper_reg_from_scratch(isel, "R3", 4);
+    /* helper 约定 (新): R4:R5:R6:R7 = a (R4=LSB..R7=MSB), R0:R1:R2:R3 = b (LSB..MSB) */
+    long_load_helper_reg_from_scratch(isel, "R4", 0);
+    long_load_helper_reg_from_scratch(isel, "R5", 1);
+    long_load_helper_reg_from_scratch(isel, "R6", 2);
+    long_load_helper_reg_from_scratch(isel, "R7", 3);
+    long_load_helper_reg_from_scratch(isel, "R0", 4);
+    long_load_helper_reg_from_scratch(isel, "R1", 5);
+    long_load_helper_reg_from_scratch(isel, "R2", 6);
+    long_load_helper_reg_from_scratch(isel, "R3", 7);
     isel_emit(isel, "LCALL", "?C?LMUL", NULL, instr_to_ssa_str(ins));
 
-    /* 结果 R4:R5:R6:R7 (R4=MSB..R7=LSB) -> scratch 8..11 (LE byte0..3) */
-    long_snapshot_reg_to_scratch(isel, "R7", 8);
-    long_snapshot_reg_to_scratch(isel, "R6", 9);
-    long_snapshot_reg_to_scratch(isel, "R5", 10);
-    long_snapshot_reg_to_scratch(isel, "R4", 11);
+    /* 结果 R4:R5:R6:R7 (R4=LSB..R7=MSB) -> scratch 8..11 (LE byte0..3) */
+    long_snapshot_reg_to_scratch(isel, "R4", 8);
+    long_snapshot_reg_to_scratch(isel, "R5", 9);
+    long_snapshot_reg_to_scratch(isel, "R6", 10);
+    long_snapshot_reg_to_scratch(isel, "R7", 11);
 
     c51_long_prepare_dest(isel, ins, next);
     c51_long_store_scratch_to_dest(isel, ins->dest, 4, 8, ins);
@@ -1103,7 +1111,7 @@ static bool long_emit_divmod_fast(ISelContext* isel, Instr* ins, Instr* next,
         dsym = lookup_value_addr_symbol(isel, ins->dest);
         if (!dsym) return false;
     }
-    if (!long_helper_load_operands_fast(isel, ins, num, den, den_const, imm)) return false;
+    if (!long_helper_load_operands_fast(isel, ins, num, den, den_const, imm, false)) return false;
     char* ssa = instr_to_ssa_str(ins);
     isel_emit(isel, "LCALL", is_unsigned ? "?C?ULDIV" : "?C?SLDIV", NULL, ssa);
     free(ssa);

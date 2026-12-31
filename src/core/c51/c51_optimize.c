@@ -1298,6 +1298,16 @@ static int peephole_idata_store_load_forward(List* instrs, int start) {
         /* Other MOV (not writing A): skip over it */
     }
 
+    /* 如果 Rhi/Rlo 与待读取的源寄存器互为交换 (如 MOV lscr,A; ...; MOV Rlo,sym;
+     * MOV Rhi,sym+1 用于交换 Rlo/Rhi), 直接转发会破坏源值, 保留原序列。 */
+    bool need_hi = !operands_equal(rhi, hi_src);
+    bool need_lo = lo_src && !operands_equal(rlo, lo_src);
+    bool hi_clobbers_lo = need_hi && need_lo && is_register_operand(lo_src) &&
+                          operands_equal(rhi, lo_src);
+    bool lo_clobbers_hi = need_hi && need_lo && is_register_operand(hi_src) &&
+                          operands_equal(rlo, hi_src);
+    if (hi_clobbers_lo && lo_clobbers_hi) return 0;
+
     /* Remove [3..6] and replace with MOV Rlo, lo_src + MOV Rhi, hi_src */
     remove_instr(instrs, start + 6);
     remove_instr(instrs, start + 5);
@@ -1307,26 +1317,27 @@ static int peephole_idata_store_load_forward(List* instrs, int start) {
     int added = 0;
     int insert_pos = start + 3;
 
-    /* MOV Rhi, hi_src */
-    if (!operands_equal(rhi, hi_src)) {
+    /* 先发射不会被对方覆盖的那条: 若 Rlo 会覆盖 hi_src, 先发 Rhi。 */
+    bool emit_hi_first = lo_clobbers_hi && !hi_clobbers_lo;
+    if (emit_hi_first && need_hi) {
         AsmInstr* new_hi = calloc(1, sizeof(AsmInstr));
         new_hi->op = strdup("MOV");
         new_hi->args = make_list();
         list_push(new_hi->args, strdup(rhi));
         list_push(new_hi->args, strdup(hi_src));
-        insert_instr(instrs, insert_pos, new_hi);
+        insert_instr(instrs, insert_pos + added, new_hi);
         added++;
     }
 
     if (lo_src) {
         /* MOV Rlo, lo_src (insert first so order is: Rlo then Rhi) */
-        if (!operands_equal(rlo, lo_src)) {
+        if (need_lo) {
             AsmInstr* new_lo = calloc(1, sizeof(AsmInstr));
             new_lo->op = strdup("MOV");
             new_lo->args = make_list();
             list_push(new_lo->args, strdup(rlo));
             list_push(new_lo->args, strdup(lo_src));
-            insert_instr(instrs, insert_pos, new_lo);
+            insert_instr(instrs, insert_pos + added, new_lo);
             added++;
         }
     } else {
@@ -1337,7 +1348,17 @@ static int peephole_idata_store_load_forward(List* instrs, int start) {
         new_lo_dst->args = make_list();
         list_push(new_lo_dst->args, strdup(rlo));
         list_push(new_lo_dst->args, strdup(dst0)); /* MOV Rlo, sym (direct) */
-        insert_instr(instrs, insert_pos, new_lo_dst);
+        insert_instr(instrs, insert_pos + added, new_lo_dst);
+        added++;
+    }
+
+    if (!emit_hi_first && need_hi) {
+        AsmInstr* new_hi = calloc(1, sizeof(AsmInstr));
+        new_hi->op = strdup("MOV");
+        new_hi->args = make_list();
+        list_push(new_hi->args, strdup(rhi));
+        list_push(new_hi->args, strdup(hi_src));
+        insert_instr(instrs, insert_pos + added, new_hi);
         added++;
     }
 
@@ -1925,9 +1946,13 @@ static bool reg_read_before_write_or_end(List* instrs, int start, const char* re
         AsmInstr* ins = (AsmInstr*)list_get(instrs, i);
         if (!ins) continue;
 
-        if (ins->op && strcmp(ins->op, "RET") == 0)
-            return operands_equal(reg, "R7") || operands_equal(reg, "R6") ||
-                   operands_equal(reg, "R5") || operands_equal(reg, "R4");
+        if (ins->op && strcmp(ins->op, "RET") == 0) {
+            int rw = ins->ret_width > 0 ? ins->ret_width : 4;
+            if (operands_equal(reg, "R7")) return true;
+            if (rw >= 2 && operands_equal(reg, "R6")) return true;
+            if (rw >= 3 && (operands_equal(reg, "R5") || operands_equal(reg, "R4"))) return true;
+            return false;
+        }
 
         if (is_basic_block_barrier(ins)) return true;
         
@@ -2523,6 +2548,78 @@ static int peephole_sbit_bool_materialize(List* instrs, int start) {
  *   JZ  Rx: 跳转如果 Rx==0, 即 sbit==0 → JNB sbit, target
  *   JNZ Rx: 跳转如果 Rx!=0, 即 sbit!=0 → JB  sbit, target
  */
+
+static int peephole_sbit_bool_cjne(List* instrs, int start) {
+    if (!instrs || start + 4 >= instrs->len) return 0;
+    AsmInstr* i0 = (AsmInstr*)list_get(instrs, start);
+    AsmInstr* i1 = (AsmInstr*)list_get(instrs, start + 1);
+    AsmInstr* i2 = (AsmInstr*)list_get(instrs, start + 2);
+    AsmInstr* i3 = (AsmInstr*)list_get(instrs, start + 3);
+    AsmInstr* i4 = (AsmInstr*)list_get(instrs, start + 4);
+    if (!i0 || !i1 || !i2 || !i3 || !i4) return 0;
+    /* [0]: MOV Rx, #0 或 CLR Rx */
+    const char* rx = NULL;
+    if (is_mov(i0) && operands_equal(get_operand(i0, 0), get_operand(i0, 0)) &&
+        get_operand(i0, 1) && strcmp(get_operand(i0, 1), "#0") == 0) {
+        rx = get_operand(i0, 0);
+    } else if (i0->op && strcmp(i0->op, "CLR") == 0) {
+        rx = get_operand(i0, 0);
+    }
+    if (!rx || !IS_RX(rx)) return 0;
+    /* [1]: JNB sbit, skip */
+    if (!i1->op || strcmp(i1->op, "JNB") != 0) return 0;
+    const char* sbit = get_operand(i1, 0);
+    const char* skip = get_operand(i1, 1);
+    if (!sbit || !skip) return 0;
+    if (is_register_operand(sbit) || is_immediate_operand(sbit)) return 0;
+    /* [2]: INC Rx */
+    if (!i2->op || strcmp(i2->op, "INC") != 0) return 0;
+    if (!operands_equal(get_operand(i2, 0), rx)) return 0;
+    /* [3]: skip: */
+    char lname[64];
+    if (!get_label_name(i3, lname, sizeof(lname)) || strcmp(lname, skip) != 0) return 0;
+    /* [4]: CJNE Rx, #K, target */
+    if (!i4->op || strcmp(i4->op, "CJNE") != 0) return 0;
+    if (!i4->args || i4->args->len < 2) return 0;
+    if (!operands_equal(get_operand(i4, 0), rx)) return 0;
+    const char* cjarg = get_operand(i4, 1);
+    if (!cjarg || cjarg[0] != '#') return 0;
+    int K = -1; char target[64];
+    if (sscanf(cjarg, "#%d, %63s", &K, target) != 2) return 0;
+    if (K != 0 && K != 1) return 0;
+    /* skip 标签除 [1] 外不能有其他引用 */
+    for (int j = 0; j < instrs->len; j++) {
+        if (j >= start && j <= start + 4) continue;
+        AsmInstr* aj = (AsmInstr*)list_get(instrs, j);
+        if (!aj || !aj->args) continue;
+        for (int k = 0; k < aj->args->len; k++) {
+            const char* arg = (const char*)list_get(aj->args, k);
+            if (arg && operand_references_label(arg, skip)) return 0;
+        }
+    }
+    /* Rx 在模式之外不能有读 (结果值只用于该比较) */
+    for (int j = 0; j < instrs->len; j++) {
+        if (j >= start && j <= start + 4) continue;
+        AsmInstr* aj = (AsmInstr*)list_get(instrs, j);
+        if (!aj || !aj->args) continue;
+        for (int k = 0; k < aj->args->len; k++) {
+            const char* arg = (const char*)list_get(aj->args, k);
+            if (!arg || !operand_reads_reg(arg, rx)) continue;
+            if (is_mov(aj) && k == 0) continue; /* 写 Rx */
+            return 0;
+        }
+    }
+    const char* new_op = (K == 1) ? "JNB" : "JB";
+    AsmInstr* nj = calloc(1, sizeof(AsmInstr));
+    nj->op = strdup(new_op);
+    nj->args = make_list();
+    list_push(nj->args, strdup(sbit));
+    list_push(nj->args, strdup(target));
+    for (int d = start + 4; d >= start; d--) remove_instr(instrs, d);
+    insert_instr(instrs, start, nj);
+    return 1;
+}
+
 static int peephole_sbit_bool_jz(List* instrs, int start) {
     if (start + 5 >= instrs->len) return 0;
 
@@ -2901,12 +2998,30 @@ static int peephole_thread_cond_jump(List* instrs, int start) {
     bool is_single_cond = (strcmp(op,"JZ")==0 || strcmp(op,"JNZ")==0 ||
                            strcmp(op,"JC")==0 || strcmp(op,"JNC")==0);
     bool is_bit_cond    = (strcmp(op,"JB")==0 || strcmp(op,"JNB")==0 || strcmp(op,"JBC")==0);
-    if (!is_single_cond && !is_bit_cond) return 0;
+    bool is_cjne        = (strcmp(op,"CJNE")==0);
+    if (!is_single_cond && !is_bit_cond && !is_cjne) return 0;
     if (!ins->args || ins->args->len < 1) return 0;
 
-    /* 目标 label 是最后一个操作数 */
-    const char* target = (const char*)list_get(ins->args, ins->args->len - 1);
-    if (!target) return 0;
+    /* 目标 label 是最后一个操作数 (CJNE 的最后一个参数形如 "#imm, label") */
+    char cjne_target_buf[96];
+    const char* target = NULL;
+    if (is_cjne) {
+        if (ins->args->len < 2) return 0;
+        const char* last = (const char*)list_get(ins->args, ins->args->len - 1);
+        if (!last) return 0;
+        const char* comma = strrchr(last, ',');
+        if (!comma) return 0;
+        const char* t = comma + 1;
+        while (*t == ' ' || *t == '	') t++;
+        snprintf(cjne_target_buf, sizeof(cjne_target_buf), "%s", t);
+        size_t tl = strlen(cjne_target_buf);
+        while (tl > 0 && (cjne_target_buf[tl-1] == ' ' || cjne_target_buf[tl-1] == '	'))
+            cjne_target_buf[--tl] = ' ';
+        target = cjne_target_buf;
+    } else {
+        target = (const char*)list_get(ins->args, ins->args->len - 1);
+    }
+    if (!target || !*target) return 0;
 
     /* 向前找 target 标签，紧跟一条无条件跳转 */
     for (int i = start + 1; i + 1 < instrs->len; i++) {
@@ -2922,14 +3037,39 @@ static int peephole_thread_cond_jump(List* instrs, int start) {
         if (!jump_ins->args || jump_ins->args->len < 1) return 0;
         const char* chained_target = (const char*)list_get(jump_ins->args, 0);
         if (!chained_target || strcmp(chained_target, target) == 0) return 0;
+        if (is_cjne) {
+            /* CJNE 只有 rel8 范围; 链式目标太远会编码失败, 跳过线程化 */
+            int ci = -1;
+            for (int k = 0; k < instrs->len; k++) {
+                AsmInstr* li = (AsmInstr*)list_get(instrs, k);
+                char ln[64];
+                if (get_label_name(li, ln, sizeof(ln)) && strcmp(ln, chained_target) == 0) { ci = k; break; }
+            }
+            if (ci < 0) return 0;
+            int dist = ci - start;
+            if (dist < 0) dist = -dist;
+            if (dist > 20) return 0;
+        }
 
         /* 更新条件跳转的目标 */
         char old_target[64];
         snprintf(old_target, sizeof(old_target), "%s", target);
         ListNode* n = ins->args->head;
         for (int k = 0; k < ins->args->len - 1; k++) n = n->next;
-        free(n->elem);
-        n->elem = strdup(chained_target);
+        if (is_cjne) {
+            const char* last = (const char*)n->elem;
+            const char* comma = last ? strrchr(last, ',') : NULL;
+            if (comma) {
+                char newarg[256];
+                size_t pre = (size_t)(comma - last + 1);
+                snprintf(newarg, sizeof(newarg), "%.*s %s", (int)pre, last, chained_target);
+                free(n->elem);
+                n->elem = strdup(newarg);
+            }
+        } else {
+            free(n->elem);
+            n->elem = strdup(chained_target);
+        }
 
         /* 旧目标标签若已无引用，删除标签及其后的无条件跳转 */
         if (!label_is_referenced(instrs, old_target)) {
@@ -3178,46 +3318,72 @@ static int peephole_hoist_common_code_over_branch(List* instrs, int start) {
  * but never loaded or used as a source operand.
  * Returns total number of instructions removed.
  */
+static bool opt_parse_local_ref(const char* arg, char* sym, size_t symn, int* off) {
+    if (!arg || !sym || symn == 0 || !off) return false;
+    *sym = '\0'; *off = 0;
+    const char* s = arg;
+    while (*s == ' ' || *s == '\t') s++;
+    bool paren = false;
+    if (*s == '(') { paren = true; s++; while (*s==' '||*s=='\t') s++; }
+    if (!(strncmp(s, "__spill_", 8) == 0 || strncmp(s, "__phi_", 6) == 0 ||
+          strncmp(s, "__arg_", 6) == 0)) return false;
+    const char* e = s;
+    while (*e && *e != ' ' && *e != '\t' && *e != '+' && *e != ')') e++;
+    size_t len = (size_t)(e - s);
+    if (len == 0 || len >= symn) return false;
+    memcpy(sym, s, len); sym[len] = '\0';
+    int o = 0;
+    if (paren) {
+        const char* p = e;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '+') {
+            p++;
+            while (*p == ' ' || *p == '\t') p++;
+            char* endp = NULL;
+            long v = strtol(p, &endp, 0);
+            if (endp != p) o = (int)v;
+        }
+    } else {
+        const char* p = e;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '+') {
+            p++;
+            while (*p == ' ' || *p == '\t') p++;
+            char* endp = NULL;
+            long v = strtol(p, &endp, 0);
+            if (endp != p) o = (int)v;
+        }
+    }
+    *off = o;
+    return true;
+}
+
 static int eliminate_dead_idata_spills(List* instrs) {
     if (!instrs) return 0;
-
-    /* Step 1: collect all spill symbols that are USED (appear as src) */
-    char used_spills[128][64];
+    char used_syms[192][64];
+    int used_offs[192];
     int used_cnt = 0;
-
     for (int i = 0; i < instrs->len; i++) {
         AsmInstr* ins = (AsmInstr*)list_get(instrs, i);
         if (!ins || !ins->args) continue;
         int start_arg = 0;
-        if (ins->op && strcmp(ins->op, "MOV") == 0 && ins->args->len >= 2) {
-            start_arg = 1; /* skip dst */
-        }
+        if (ins->op && strcmp(ins->op, "MOV") == 0 && ins->args->len >= 2) start_arg = 1;
         for (int a = start_arg; a < ins->args->len; a++) {
             const char* arg = (const char*)list_get(ins->args, a);
             if (!arg) continue;
-            const char* s = arg;
-            if (*s == '(') s++;
-            if (strncmp(s, "__spill_", 8) != 0) continue;
-            const char* end = s;
-            while (*end && *end != ' ' && *end != '+' && *end != ')') end++;
-            size_t sym_len = end - s;
-            if (sym_len == 0 || sym_len >= 64) continue;
-            char sym[64];
-            strncpy(sym, s, sym_len);
-            sym[sym_len] = '\0';
+            char sym[64]; int off = 0;
+            if (!opt_parse_local_ref(arg, sym, sizeof(sym), &off)) continue;
             bool dup = false;
             for (int j = 0; j < used_cnt; j++) {
-                if (strcmp(used_spills[j], sym) == 0) { dup = true; break; }
+                if (used_offs[j] == off && strcmp(used_syms[j], sym) == 0) { dup = true; break; }
             }
-            if (!dup && used_cnt < 128) {
-                strncpy(used_spills[used_cnt], sym, 63);
-                used_spills[used_cnt][63] = '\0';
+            if (!dup && used_cnt < 192) {
+                strncpy(used_syms[used_cnt], sym, 63); used_syms[used_cnt][63] = '\0';
+                used_offs[used_cnt] = off;
                 used_cnt++;
             }
         }
     }
-
-    /* Step 2: remove dead stores */
     int total_removed = 0;
     int dead_removed = 1;
     while (dead_removed) {
@@ -3228,21 +3394,12 @@ static int eliminate_dead_idata_spills(List* instrs) {
             const char* dst = get_operand(ins, 0);
             const char* src = get_operand(ins, 1);
             if (!dst || !src) continue;
-            if (!operands_equal(src, "A")) continue;
             if (is_indirect_operand(dst)) continue;
-            const char* s = dst;
-            if (*s == '(') s++;
-            if (strncmp(s, "__spill_", 8) != 0) continue;
-            const char* end = s;
-            while (*end && *end != ' ' && *end != '+' && *end != ')') end++;
-            size_t sym_len = end - s;
-            if (sym_len == 0 || sym_len >= 64) continue;
-            char sym[64];
-            strncpy(sym, s, sym_len);
-            sym[sym_len] = '\0';
+            char sym[64]; int off = 0;
+            if (!opt_parse_local_ref(dst, sym, sizeof(sym), &off)) continue;
             bool is_used = false;
             for (int j = 0; j < used_cnt; j++) {
-                if (strcmp(used_spills[j], sym) == 0) { is_used = true; break; }
+                if (used_offs[j] == off && strcmp(used_syms[j], sym) == 0) { is_used = true; break; }
             }
             if (is_used) continue;
             remove_instr(instrs, i);
@@ -3254,7 +3411,6 @@ static int eliminate_dead_idata_spills(List* instrs) {
     return total_removed;
 }
 
-/* XDATA 死存储消除：6条 store 序列且对应地址从不被加载时删除 */
 static void eliminate_dead_xdata_stores(List* instrs) {
     /* 收集所有被加载的 XDATA 地址基名 */
     char loaded[64][128];
@@ -3328,6 +3484,466 @@ static void eliminate_dead_xdata_stores(List* instrs) {
     } while (dead_removed);
 }
 
+
+/* 窥孔: 常量上界数组填充循环 -> 指针 + DJNZ 紧循环
+ * 模式:
+ *   MOV Ridx, #init
+ * Lhead:
+ *   CJNE Ridx, #N, Lbody
+ *   MOV Ridx, #next   (退出路径首条覆盖 Ridx, 之后任意 <=8 条退出指令)
+ *   ...
+ *   SJMP Lexit
+ * Lbody:
+ *   MOV A, #sym
+ *   ADD A, Ridx
+ *   MOV Rptr, A
+ *   MOV @Rptr, #imm
+ *   INC Ridx
+ *   SJMP Lhead
+ * 变换:
+ *   MOV Rptr, #sym
+ *   MOV Ridx, #(N-init)
+ * Lhead:
+ *   MOV @Rptr, #imm
+ *   INC Rptr
+ *   DJNZ Ridx, Lhead
+ *   退出指令...
+ *   SJMP Lexit
+ */
+static AsmInstr* fill_new_instr(const char* op, const char* a1, const char* a2) {
+    AsmInstr* ins = calloc(1, sizeof(AsmInstr));
+    if (!ins) return NULL;
+    ins->op = strdup(op);
+    ins->args = make_list();
+    if (a1) list_push(ins->args, strdup(a1));
+    if (a2) list_push(ins->args, strdup(a2));
+    return ins;
+}
+
+static int peephole_fill_loop_djnz(List* instrs, int start) {
+    if (!instrs || start < 1 || start + 1 >= instrs->len) return 0;
+    AsmInstr* lbl_head = (AsmInstr*)list_get(instrs, start);
+    char lhead[64];
+    if (!get_label_name(lbl_head, lhead, sizeof(lhead))) return 0;
+    if (!is_local_label(lbl_head->op)) return 0;
+
+    AsmInstr* cj = (AsmInstr*)list_get(instrs, start + 1);
+    if (!cj || !cj->op || strcmp(cj->op, "CJNE") != 0) return 0;
+    if (!cj->args || cj->args->len < 2) return 0;
+    const char* ridx = get_operand(cj, 0);
+    const char* cjarg = get_operand(cj, 1);
+    if (!ridx || !(ridx[0]=='R' && ridx[1]>='0' && ridx[1]<='7' && ridx[2]=='\0')) return 0;
+    if (!cjarg || cjarg[0] != '#') return 0;
+    int N = -1; char lbody[64];
+    if (sscanf(cjarg, "#%d, %63s", &N, lbody) != 2) return 0;
+    if (N < 0 || N > 255) return 0;
+    if (!lbody[0]) return 0;
+
+    /* 找到 Lbody 标签 */
+    int bidx = -1;
+    for (int i = start + 2; i < instrs->len; i++) {
+        AsmInstr* ins = (AsmInstr*)list_get(instrs, i);
+        char ln[64];
+        if (get_label_name(ins, ln, sizeof(ln)) && strcmp(ln, lbody) == 0) { bidx = i; break; }
+        if (ins && ins->op && (strcmp(ins->op,"RET")==0 || strcmp(ins->op,"RETI")==0)) return 0;
+    }
+    if (bidx < 0 || bidx - (start + 1) > 16) return 0;
+    /* Lbody 标签只被 CJNE 引用 */
+    {
+        int refs = 0;
+        for (int i = 0; i < instrs->len; i++) {
+            AsmInstr* ins = (AsmInstr*)list_get(instrs, i);
+            if (!ins || !ins->args) continue;
+            for (int j = 0; j < ins->args->len; j++) {
+                const char* arg = (const char*)list_get(ins->args, j);
+                if (operand_references_label(arg, lbody)) refs++;
+            }
+        }
+        if (refs != 1) return 0;
+    }
+    /* Lhead 标签只被循环体末尾 SJMP 引用 */
+    {
+        int refs = 0;
+        for (int i = 0; i < instrs->len; i++) {
+            AsmInstr* ins = (AsmInstr*)list_get(instrs, i);
+            if (!ins || !ins->args) continue;
+            for (int j = 0; j < ins->args->len; j++) {
+                const char* arg = (const char*)list_get(ins->args, j);
+                if (operand_references_label(arg, lhead)) refs++;
+            }
+        }
+        if (refs != 1) return 0;
+    }
+
+    /* 退出路径: start+2 .. bidx-2, 最后一条 (bidx-1) 必须是 SJMP Lexit */
+    int jidx = bidx - 1;
+    if (jidx < start + 2) return 0;
+    AsmInstr* jins = (AsmInstr*)list_get(instrs, jidx);
+    if (!jins || !jins->op || !(strcmp(jins->op, "SJMP") == 0 || strcmp(jins->op, "LJMP") == 0 || strcmp(jins->op, "AJMP") == 0)) return 0;
+    if (!jins->args || jins->args->len < 1) return 0;
+    const char* lexit = get_operand(jins, 0);
+    if (!lexit || strcmp(lexit, lbody) == 0 || strcmp(lexit, lhead) == 0) return 0;
+    int exit_count = jidx - (start + 2);
+    if (exit_count < 1 || exit_count > 8) return 0;
+
+    /* 循环体: bidx+1 .. bidx+6 */
+    if (bidx + 6 >= instrs->len) return 0;
+    AsmInstr* b0 = (AsmInstr*)list_get(instrs, bidx + 1);
+    AsmInstr* b1 = (AsmInstr*)list_get(instrs, bidx + 2);
+    AsmInstr* b2 = (AsmInstr*)list_get(instrs, bidx + 3);
+    AsmInstr* b3 = (AsmInstr*)list_get(instrs, bidx + 4);
+    AsmInstr* b4 = (AsmInstr*)list_get(instrs, bidx + 5);
+    AsmInstr* b5 = (AsmInstr*)list_get(instrs, bidx + 6);
+    if (!is_mov(b0) || !operands_equal(get_operand(b0,0), "A")) return 0;
+    const char* sym = get_operand(b0, 1);
+    if (!sym || sym[0] != '#') return 0;
+    if (!b1 || !b1->op || strcmp(b1->op, "ADD") != 0) return 0;
+    if (!operands_equal(get_operand(b1,0), "A") || !operands_equal(get_operand(b1,1), ridx)) return 0;
+    if (!is_mov(b2) || !operands_equal(get_operand(b2,1), "A")) return 0;
+    const char* rptr = get_operand(b2, 0);
+    if (!rptr || !(strcmp(rptr,"R0")==0 || strcmp(rptr,"R1")==0)) return 0;
+    if (strcmp(rptr, ridx) == 0) return 0;
+    if (!is_mov(b3)) return 0;
+    char ind[8]; snprintf(ind, sizeof(ind), "@%s", rptr);
+    if (!operands_equal(get_operand(b3,0), ind)) return 0;
+    const char* immv = get_operand(b3, 1);
+    if (!immv || immv[0] != '#') return 0;
+    if (!b4 || !b4->op || strcmp(b4->op, "INC") != 0) return 0;
+    if (!operands_equal(get_operand(b4,0), ridx)) return 0;
+    if (!b5 || !b5->op || !(strcmp(b5->op, "SJMP") == 0 || strcmp(b5->op, "LJMP") == 0 || strcmp(b5->op, "AJMP") == 0)) return 0;
+    if (!operands_equal(get_operand(b5,0), lhead)) return 0;
+
+    /* 前一条: MOV Ridx, #init */
+    AsmInstr* pre = (AsmInstr*)list_get(instrs, start - 1);
+    if (!is_mov(pre)) return 0;
+    if (!operands_equal(get_operand(pre,0), ridx)) return 0;
+    const char* initop = get_operand(pre, 1);
+    if (!initop || initop[0] != '#') return 0;
+    int initv = (int)strtol(initop + 1, NULL, 0);
+    if (initv != 0) return 0;
+    int count = N;
+    if (count <= 0 || count > 255) return 0;
+
+    /* 保存退出指令与 SJMP Lexit 指针 */
+    AsmInstr* saved[10];
+    int nsave = 0;
+    for (int i = start + 2; i <= jidx && nsave < 10; i++)
+        saved[nsave++] = (AsmInstr*)list_get(instrs, i);
+
+    /* 删除 sidx..bidx+6 */
+    for (int i = bidx + 6; i >= start - 1; i--)
+        remove_instr(instrs, i);
+
+    char cntbuf[32];
+    snprintf(cntbuf, sizeof(cntbuf), "#%d", count);
+    char headdef[70];
+    snprintf(headdef, sizeof(headdef), "%s:", lhead);
+
+    int pos = start - 1;
+    insert_instr(instrs, pos++, fill_new_instr("MOV", rptr, sym));
+    insert_instr(instrs, pos++, fill_new_instr("MOV", ridx, cntbuf));
+    insert_instr(instrs, pos++, fill_new_instr(headdef, NULL, NULL));
+    insert_instr(instrs, pos++, fill_new_instr("MOV", ind, immv));
+    insert_instr(instrs, pos++, fill_new_instr("INC", rptr, NULL));
+    insert_instr(instrs, pos++, fill_new_instr("DJNZ", ridx, lhead));
+    insert_instr(instrs, pos++, fill_new_instr("DEC", rptr, NULL));
+    char restore_buf[32];
+    snprintf(restore_buf, sizeof(restore_buf), "#%d", N);
+    insert_instr(instrs, pos++, fill_new_instr("MOV", ridx, restore_buf));
+    for (int i = 0; i < nsave; i++)
+        insert_instr(instrs, pos++, saved[i]);
+    return 1;
+}
+
+
+/* 窥孔: MOV Rx, direct; ...; <ALU/MOV A, Rx> -> 直接用 direct 操作数, 删除加载
+ * 条件: 中间指令不写 Rx / 不写该 direct 内存 / 不读 Rx; Rx 在目标指令后不再被读。 */
+static bool c51_alu_uses_a_second_reg(AsmInstr* ins, const char* rx) {
+    if (!ins || !ins->op) return false;
+    const char* op = ins->op;
+    if (!(strcmp(op,"ADD")==0 || strcmp(op,"ADDC")==0 || strcmp(op,"SUBB")==0 ||
+          strcmp(op,"ANL")==0 || strcmp(op,"ORL")==0 || strcmp(op,"XRL")==0))
+        return false;
+    if (!operands_equal(get_operand(ins,0), "A")) return false;
+    return operands_equal(get_operand(ins,1), rx);
+}
+
+static int peephole_fold_mov_direct_to_alu(List* instrs, int start) {
+    if (!instrs || start + 1 >= instrs->len) return 0;
+    AsmInstr* ld = (AsmInstr*)list_get(instrs, start);
+    if (!is_mov(ld) || is_basic_block_barrier(ld)) return 0;
+    const char* rx = get_operand(ld, 0);
+    const char* src = get_operand(ld, 1);
+    if (!rx || !src || !IS_RX(rx)) return 0;
+    if (!is_memory_operand(src)) return 0;
+    if (is_indirect_operand(src)) return 0;
+    if (src[0] == '#') return 0;
+
+    for (int off = 1; off <= 8 && start + off < instrs->len; off++) {
+        AsmInstr* ins = (AsmInstr*)list_get(instrs, start + off);
+        if (!ins || !ins->op) return 0;
+        if (is_basic_block_barrier(ins)) return 0;
+        /* 目标指令? */
+        bool is_target_mov_a = is_mov(ins) && operands_equal(get_operand(ins,0), "A") &&
+                               operands_equal(get_operand(ins,1), rx);
+        bool is_target_alu = c51_alu_uses_a_second_reg(ins, rx);
+        if (is_target_mov_a || is_target_alu) {
+            if (reg_read_before_write_or_end(instrs, start + off + 1, rx)) return 0;
+            if (is_target_mov_a) {
+                free(ins->args->head->next->elem);
+                ins->args->head->next->elem = strdup(src);
+            } else {
+                free(ins->args->head->next->elem);
+                ins->args->head->next->elem = strdup(src);
+            }
+            remove_instr(instrs, start);
+            return 1;
+        }
+        /* 安全中间指令检查: 不读/写 Rx, 不写内存, 不是 PUSH/POP */
+        if (ins->args) {
+            for (int ai = 0; ai < ins->args->len; ai++) {
+                const char* arg = (const char*)list_get(ins->args, ai);
+                if (arg && operand_reads_reg(arg, rx)) return 0;
+            }
+        }
+        if (strcmp(ins->op, "PUSH") == 0 || strcmp(ins->op, "POP") == 0 ||
+            strcmp(ins->op, "LCALL") == 0 || strcmp(ins->op, "ACALL") == 0)
+            return 0;
+        if (is_mov(ins)) {
+            const char* d = get_operand(ins, 0);
+            if (!d) return 0;
+            if (operands_equal(d, rx)) return 0;
+            if (is_memory_operand(d) && !operands_equal(d, "A")) return 0;
+        } else {
+            /* 其它指令: 若写内存/改变 direct 则保守停止 */
+            const char* d = get_operand(ins, 0);
+            if (d && is_memory_operand(d) && !operands_equal(d, "A")) return 0;
+            if (strcmp(ins->op, "CLR") != 0 && strcmp(ins->op, "SETB") != 0 &&
+                strcmp(ins->op, "CPL") != 0 && strcmp(ins->op, "INC") != 0 &&
+                strcmp(ins->op, "DEC") != 0 && !c51_alu_uses_a_second_reg(ins, "") ) {
+                /* 只允许 A 算术/逻辑类指令; 对未知指令保守停止 */
+                if (!(strcmp(ins->op,"ADD")==0 || strcmp(ins->op,"ADDC")==0 ||
+                      strcmp(ins->op,"SUBB")==0 || strcmp(ins->op,"ANL")==0 ||
+                      strcmp(ins->op,"ORL")==0 || strcmp(ins->op,"XRL")==0 ||
+                      strcmp(ins->op,"CLR")==0))
+                    return 0;
+            }
+        }
+    }
+    return 0;
+}
+
+
+static C51GenContext* g_c51_opt_ctx = NULL;
+static int opt_known[8] = {0};
+
+static unsigned int opt_call_clobber_mask(C51GenContext* ctx, const char* target) {
+    if (!target || !*target) return 0xFF;
+    if (target[0] == '?') {
+        if (strstr(target, "IMUL") || strstr(target, "UIDIV") || strstr(target, "SIDIV"))
+            return 0xF3;
+        return 0xFF;
+    }
+    const char* key = target;
+    while (*key == '_') key++;
+    unsigned int mask = 0xC0; /* R6/R7 return/args 总是视为破坏 */
+    if (ctx && ctx->func_clobber) {
+        int* p = (int*)dict_get(ctx->func_clobber, key);
+        if (!p) return 0xFF;
+        mask |= (unsigned int)(*p);
+    } else {
+        return 0xFF;
+    }
+    return mask;
+}
+
+/* 删除跨调用/直线代码中重复的 MOV Rn,#imm (利用已知被调用者保留的寄存器) */
+static int eliminate_redundant_mov_const(List* instrs) {
+    if (!instrs) return 0;
+    int changed = 0;
+    for (int i = 0; i < instrs->len; ) {
+        AsmInstr* ins = (AsmInstr*)list_get(instrs, i);
+        if (!ins || !ins->op) { i++; continue; }
+        const char* op = ins->op;
+        /* 标签/控制转移清空所有已知值 */
+        int oplen = (int)strlen(op);
+        if (oplen > 0 && op[oplen-1] == ':') {
+            memset(opt_known, 0, sizeof(opt_known));
+            i++;
+            continue;
+        }
+        if (strcmp(op,"SJMP")==0 || strcmp(op,"LJMP")==0 || strcmp(op,"AJMP")==0 ||
+            strcmp(op,"JZ")==0 || strcmp(op,"JNZ")==0 || strcmp(op,"JC")==0 ||
+            strcmp(op,"JNC")==0 || strcmp(op,"JB")==0 || strcmp(op,"JNB")==0 ||
+            strcmp(op,"JBC")==0 || strcmp(op,"CJNE")==0 || strcmp(op,"DJNZ")==0 ||
+            strcmp(op,"RET")==0 || strcmp(op,"RETI")==0 || strcmp(op,"JMP")==0) {
+            memset(opt_known, 0, sizeof(opt_known));
+            i++;
+            continue;
+        }
+        if (strcmp(op,"LCALL")==0 || strcmp(op,"ACALL")==0 || strcmp(op,"CALL")==0) {
+            const char* target = (ins->args && ins->args->len > 0) ? (const char*)list_get(ins->args, 0) : NULL;
+            unsigned int cm = opt_call_clobber_mask(g_c51_opt_ctx, target);
+            for (int r = 0; r < 8; r++) if (cm & (1u << r)) opt_known[r] = 0;
+            i++;
+            continue;
+        }
+        if (is_mov(ins)) {
+            const char* d = get_operand(ins, 0);
+            const char* src = get_operand(ins, 1);
+            int rd = -1;
+            if (d && d[0] == 'R' && d[1] >= '0' && d[1] <= '7' && d[2] == '\0') rd = d[1]-'0';
+            if (rd >= 0 && src && src[0] == '#') {
+                long v = strtol(src + 1, NULL, 0);
+                if (opt_known[rd] && opt_known[rd] == v + 1) {
+                    remove_instr(instrs, i);
+                    changed++;
+                    continue;
+                }
+                opt_known[rd] = (int)v + 1;
+                i++;
+                continue;
+            }
+            if (rd >= 0) opt_known[rd] = 0;
+            else if (d && d[0] == '@') { /* write memory */ }
+            i++;
+            continue;
+        }
+        if (strcmp(op,"POP")==0) {
+            const char* a = get_operand(ins,0);
+            if (a && a[0] >= '0' && a[0] <= '7' && a[1] == '\0') opt_known[a[0]-'0'] = 0;
+            i++; continue;
+        }
+        if (strcmp(op,"INC")==0 || strcmp(op,"DEC")==0) {
+            const char* a = get_operand(ins,0);
+            if (a && a[0] == 'R' && a[1] >= '0' && a[1] <= '7' && a[2] == '\0') opt_known[a[1]-'0'] = 0;
+            i++; continue;
+        }
+        /* 其它指令可能写 direct 地址的 bank 寄存器 */
+        if (ins->args) {
+            const char* a0 = (const char*)list_get(ins->args, 0);
+            if (a0 && a0[0] >= '0' && a0[0] <= '7' && a0[1] == '\0') opt_known[a0[0]-'0'] = 0;
+        }
+        i++;
+    }
+    return changed;
+}
+
+
+/* 窥孔: gcd 类 mod 循环寄存器角色优化
+ * 原始循环使用 R2/R3 作为 b phi, 每次迭代要:
+ *   比较 R2/R3 判零 -> 搬 b 到 R4/R5 -> 从 spill 读 a -> LCALL SIDIV
+ *   -> 把旧 b 存入 spill -> 把结果余数搬回 R2/R3 -> SJMP
+ * 改为直接用 R4/R5 作为 b phi (mod 余数天然在 R4/R5), 每次迭代只需
+ * 读 a, 存旧 b, 调用, 跳回; 并在序言省略 b 的寄存器搬运。 */
+static int gf3(int l){ if(getenv("C51CC_G3DBG")) fprintf(stderr,"GF%d ",l); return 0; }
+static int go3(int l){ if(getenv("C51CC_G3DBG")) fprintf(stderr,"GO%d ",l); return 1; }
+static int peephole_gcd_mod_loop(List* instrs, int start) {
+    if (!instrs || start < 2 || start + 18 > instrs->len) return gf3(__LINE__);
+    AsmInstr* l0 = (AsmInstr*)list_get(instrs, start);
+    char head[64];
+    if (!get_label_name(l0, head, sizeof(head))) return gf3(__LINE__);
+    AsmInstr* i1 = (AsmInstr*)list_get(instrs, start + 1);
+    AsmInstr* i2 = (AsmInstr*)list_get(instrs, start + 2);
+    AsmInstr* i3 = (AsmInstr*)list_get(instrs, start + 3);
+    AsmInstr* i4 = (AsmInstr*)list_get(instrs, start + 4);
+    AsmInstr* i5 = (AsmInstr*)list_get(instrs, start + 5);
+    AsmInstr* i6 = (AsmInstr*)list_get(instrs, start + 6);
+    AsmInstr* i7 = (AsmInstr*)list_get(instrs, start + 7);
+    AsmInstr* i8 = (AsmInstr*)list_get(instrs, start + 8);
+    AsmInstr* i9 = (AsmInstr*)list_get(instrs, start + 9);
+    AsmInstr* i10 = (AsmInstr*)list_get(instrs, start + 10);
+    AsmInstr* i11 = (AsmInstr*)list_get(instrs, start + 11);
+    AsmInstr* i12 = (AsmInstr*)list_get(instrs, start + 12);
+    AsmInstr* i13 = (AsmInstr*)list_get(instrs, start + 13);
+
+    if (!i1 || !i2 || !i3 || !is_mov(i1) || !i2->op || !i3->op) return gf3(__LINE__);
+    if (strcmp(i2->op, "ORL") != 0 || strcmp(i3->op, "JZ") != 0) return gf3(__LINE__);
+    if (!operands_equal(get_operand(i1,0), "A") || !operands_equal(get_operand(i1,1), "R3")) return gf3(__LINE__);
+    if (!operands_equal(get_operand(i2,0), "A") || !operands_equal(get_operand(i2,1), "R2")) return gf3(__LINE__);
+    const char* lexit = get_operand(i3,0);
+    if (!lexit) return gf3(__LINE__);
+    int exit_idx = -1;
+    for (int k = start + 14; k < start + 22 && k < instrs->len; k++) {
+        AsmInstr* lx = (AsmInstr*)list_get(instrs, k);
+        char ln[64];
+        if (get_label_name(lx, ln, sizeof(ln)) && strcmp(ln, lexit) == 0) { exit_idx = k; break; }
+    }
+    if (exit_idx < 0 || exit_idx - start > 19) return gf3(__LINE__);
+    AsmInstr* l14 = (AsmInstr*)list_get(instrs, exit_idx);
+    AsmInstr* i15 = (exit_idx + 1 < instrs->len) ? (AsmInstr*)list_get(instrs, exit_idx + 1) : NULL;
+    AsmInstr* i16 = (exit_idx + 2 < instrs->len) ? (AsmInstr*)list_get(instrs, exit_idx + 2) : NULL;
+    AsmInstr* i17 = (exit_idx + 3 < instrs->len) ? (AsmInstr*)list_get(instrs, exit_idx + 3) : NULL;
+    if (!is_mov(i4) || !is_mov(i5)) return gf3(__LINE__);
+    if (!operands_equal(get_operand(i4,0), "R4") || !operands_equal(get_operand(i4,1), "R2")) return gf3(__LINE__);
+    if (!operands_equal(get_operand(i5,0), "R5") || !operands_equal(get_operand(i5,1), "R3")) return gf3(__LINE__);
+    if (!is_mov(i6) || !is_mov(i7)) return gf3(__LINE__);
+    if (!operands_equal(get_operand(i6,0), "R6") || !operands_equal(get_operand(i7,0), "R7")) return gf3(__LINE__);
+    const char* spel_hi = get_operand(i6,1);
+    const char* spel_lo = get_operand(i7,1);
+    if (!spel_hi || !spel_lo) return gf3(__LINE__);
+    if (!i8->op || strcmp(i8->op, "LCALL") != 0 || !operands_equal(get_operand(i8,0), "?C?SIDIV")) return gf3(__LINE__);
+    if (!is_mov(i9) || !is_mov(i10) || !is_mov(i11) || !is_mov(i12)) return gf3(__LINE__);
+    if (!operands_equal(get_operand(i9,0), spel_lo) || !operands_equal(get_operand(i9,1), "R3")) {
+                        return gf3(__LINE__);
+    }
+    if (!operands_equal(get_operand(i10,0), spel_hi) || !operands_equal(get_operand(i10,1), "R2")) return gf3(__LINE__);
+    if (!operands_equal(get_operand(i11,0), "R3") || !operands_equal(get_operand(i11,1), "R5")) return gf3(__LINE__);
+    if (!operands_equal(get_operand(i12,0), "R2") || !operands_equal(get_operand(i12,1), "R4")) return gf3(__LINE__);
+    if (!i13->op || !(strcmp(i13->op, "SJMP") == 0 || strcmp(i13->op, "LJMP") == 0 || strcmp(i13->op, "AJMP") == 0) || !operands_equal(get_operand(i13,0), head)) return gf3(__LINE__);
+    if (!is_mov(i15) || !is_mov(i16) || !i17->op || strcmp(i17->op, "RET") != 0) return gf3(__LINE__);
+    if (!operands_equal(get_operand(i15,0), "R7") || !operands_equal(get_operand(i15,1), spel_lo)) return gf3(__LINE__);
+    if (!operands_equal(get_operand(i16,0), "R6") || !operands_equal(get_operand(i16,1), spel_hi)) return gf3(__LINE__);
+    /* 序言: MOV R3,R5; MOV R2,R4 */
+    AsmInstr* p1 = (AsmInstr*)list_get(instrs, start - 1);
+    AsmInstr* p2 = (AsmInstr*)list_get(instrs, start - 2);
+    if (!is_mov(p1) || !is_mov(p2)) return gf3(__LINE__);
+    if (!operands_equal(get_operand(p1,0), "R2") || !operands_equal(get_operand(p1,1), "R4")) return gf3(__LINE__);
+    if (!operands_equal(get_operand(p2,0), "R3") || !operands_equal(get_operand(p2,1), "R5")) return gf3(__LINE__);
+    /* 函数区域内 R2/R3 除本模式外不得被引用 */
+    int fstart = 0, fend = instrs->len;
+    for (int i = start - 3; i >= 0; i--) {
+        AsmInstr* a = (AsmInstr*)list_get(instrs, i);
+        char ln[64];
+        if (get_label_name(a, ln, sizeof(ln)) && (ln[0]=='_' || ln[0]=='?') && !is_local_label(a->op)) { fstart = i; break; }
+    }
+    for (int i = start + 18; i < instrs->len; i++) {
+        AsmInstr* a = (AsmInstr*)list_get(instrs, i);
+        char ln[64];
+        if (get_label_name(a, ln, sizeof(ln)) && (ln[0]=='_' || ln[0]=='?') && !is_local_label(a->op)) { fend = i; break; }
+    }
+    for (int i = fstart; i < fend; i++) {
+        if (i >= start - 2 && i <= start + 17) continue;
+        AsmInstr* a = (AsmInstr*)list_get(instrs, i);
+        if (!a || !a->args) continue;
+        for (int k = 0; k < a->args->len; k++) {
+            const char* arg = (const char*)list_get(a->args, k);
+            if (arg && (operand_reads_reg(arg, "R2") || operand_reads_reg(arg, "R3") ||
+                        operand_names_reg(arg, "R2") || operand_names_reg(arg, "R3")))
+                return gf3(__LINE__);
+        }
+        if (a->op && (strcmp(a->op, "MOV")==0)) {
+            const char* d = get_operand(a, 0);
+            if (d && (operand_names_reg(d, "R2") || operand_names_reg(d, "R3"))) return gf3(__LINE__);
+        }
+    }
+    /* 删除旧循环体 + 序言 copies (高索引先删) */
+    for (int i = exit_idx - 1; i >= start + 1; i--) remove_instr(instrs, i);
+    remove_instr(instrs, start - 1);
+    remove_instr(instrs, start - 2);
+    int pos = (start - 2) + 1; /* label 因删除前面 2 条而左移 */
+    insert_instr(instrs, pos++, fill_new_instr("MOV", "A", "R5"));
+    insert_instr(instrs, pos++, fill_new_instr("ORL", "A", "R4"));
+    insert_instr(instrs, pos++, fill_new_instr("JZ", lexit, NULL));
+    insert_instr(instrs, pos++, fill_new_instr("MOV", "R6", spel_hi));
+    insert_instr(instrs, pos++, fill_new_instr("MOV", "R7", spel_lo));
+    insert_instr(instrs, pos++, fill_new_instr("MOV", spel_lo, "R5"));
+    insert_instr(instrs, pos++, fill_new_instr("MOV", spel_hi, "R4"));
+    insert_instr(instrs, pos++, fill_new_instr("LCALL", "?C?SIDIV", NULL));
+    insert_instr(instrs, pos++, fill_new_instr("SJMP", head, NULL));
+    return go3(__LINE__);
+}
+
 /* 对单个section执行窥孔优化 */
 static void optimize_section(Section* sec) {
     if (!sec || !sec->asminstrs) return;
@@ -3381,6 +3997,7 @@ static void optimize_section(Section* sec) {
             RUN_PEEP(peephole_eliminate_temp_reg);
 
             RUN_PEEP(peephole_copy_propagate);
+            RUN_PEEP(peephole_fold_mov_direct_to_alu);
 
             RUN_PEEP(peephole_forward_copy_to_dest);
 
@@ -3395,8 +4012,11 @@ static void optimize_section(Section* sec) {
             RUN_PEEP(peephole_dec_reg_branch);
 
             RUN_PEEP(peephole_mov_dec_djnz);
+            RUN_PEEP(peephole_fill_loop_djnz);
 
             RUN_PEEP(peephole_sbit_bool_materialize);
+
+            RUN_PEEP(peephole_sbit_bool_cjne);
 
             RUN_PEEP(peephole_sbit_bool_jz);
 
@@ -3431,6 +4051,18 @@ static void optimize_section(Section* sec) {
         }
 
         if (eliminate_dead_idata_spills(sec->asminstrs) > 0) changed = 1;
+        if (eliminate_redundant_mov_const(sec->asminstrs) > 0) changed = 1;
+    }
+
+    /* 在优化收敛后处理 gcd 类 mod 循环 (依赖已消除的 phi/spill 转发) */
+    {
+        int pass_changed = 1, pass_count = 0;
+        while (pass_changed && pass_count++ < 4) {
+            pass_changed = 0;
+            for (int i = 0; i < sec->asminstrs->len; i++) {
+                if (peephole_gcd_mod_loop(sec->asminstrs, i)) { pass_changed = 1; break; }
+            }
+        }
     }
 
     eliminate_dead_xdata_stores(sec->asminstrs);
@@ -3440,6 +4072,7 @@ void c51_optimize(C51GenContext* ctx, ObjFile* obj)
 {
     (void)ctx;
     (void)obj;
+    g_c51_opt_ctx = ctx;
     if (!obj || !obj->sections) return;
     if (getenv("C51CC_REGDEBUG"))
         fprintf(stderr, "[c51_optimize] called (C51CC_NO_OPT=%s)\n", getenv("C51CC_NO_OPT") ? getenv("C51CC_NO_OPT") : "NULL");

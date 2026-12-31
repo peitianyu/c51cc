@@ -40,10 +40,12 @@ typedef struct C51GenContext {
 
     /* 线性扫描活跃区间快照 (linscan_allocate 后填充),
      * 供临时寄存器分配 (alloc_temp_reg) 避开持久分配的活跃值 */
-    int *linscan_iv_start, *linscan_iv_end, *linscan_iv_reg, *linscan_iv_size;
+    int *linscan_iv_start, *linscan_iv_end, *linscan_iv_reg, *linscan_iv_size, *linscan_iv_val;
     int linscan_iv_count, linscan_iv_cap;
     int needs_icall_tramp;  /* 使用过间接调用: 末尾生成 _icall_tramp */
     int needs_swcall;       /* 使用过递归函数软件返回栈调用: 末尾生成 _swcall */
+    Dict* func_clobber;     /* 函数名 -> int* 被破坏寄存器位图 */
+    int last_func_clobber;
 } C51GenContext;
 
 /* 主入口 */

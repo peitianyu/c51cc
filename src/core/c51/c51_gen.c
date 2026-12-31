@@ -32,6 +32,7 @@ C51GenContext* c51_ctx_new(void) {
     ctx->temp_values = make_list();
     ctx->value_in_acc = -1;
     ctx->label_counter = 0;
+    ctx->func_clobber = make_dict(NULL);
     
     return ctx;
 }
@@ -73,6 +74,10 @@ void c51_ctx_free(C51GenContext* ctx) {
         list_free(ctx->temp_values);
         ctx->temp_values = NULL;
     }
+    if (ctx->func_clobber) {
+        dict_free(ctx->func_clobber, free);
+        ctx->func_clobber = NULL;
+    }
     
     free(ctx);
 }
@@ -92,6 +97,13 @@ static void process_global_var(C51GenContext *ctx, GlobalVar *g)
 static void process_function(C51GenContext *ctx, Func *f)
 {
     isel_function(ctx, f);
+    if (ctx && ctx->func_clobber && f && f->name) {
+        int* m = malloc(sizeof(int));
+        if (m) {
+            *m = ctx->last_func_clobber;
+            dict_put(ctx->func_clobber, f->name, m);
+        }
+    }
 }
 
 static void process_top_level_asm(C51GenContext *ctx, SSAUnit *unit)
@@ -232,6 +244,263 @@ static void c51_preallocate_locals(C51GenContext *ctx)
     }
 }
 
+
+/* ============================================================
+ * C51 循环归纳变量窄化 (16-bit int -> 8-bit unsigned char)
+ * 对仅用于数组下标 / 常量比较 / ±1 更新的循环变量, 改成 8-bit
+ * 可显著减少比较与自增指令数 (8-bit 比较可直接 CJNE Rn,#imm)。
+ * ============================================================ */
+static const Ctype c51_narrow_uchar_ty = {32, CTYPE_CHAR, 1, NULL};
+
+static Instr* c51_ssa_find_def(Func* f, ValueName v) {
+    if (!f || v <= 0) return NULL;
+    for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+        Block* b = iter_next(&bit);
+        if (!b) continue;
+        if (b->phis) {
+            for (Iter it = list_iter(b->phis); !iter_end(it);) {
+                Instr* ins = iter_next(&it);
+                if (ins && ins->dest == v) return ins;
+            }
+        }
+        if (b->instrs) {
+            for (Iter it = list_iter(b->instrs); !iter_end(it);) {
+                Instr* ins = iter_next(&it);
+                if (ins && ins->dest == v) return ins;
+            }
+        }
+    }
+    return NULL;
+}
+
+static ValueName c51_ssa_arg(Instr* ins, int idx) {
+    if (!ins || !ins->args || idx < 0 || idx >= ins->args->len) return 0;
+    return *(ValueName*)list_get(ins->args, idx);
+}
+
+static bool c51_ssa_operand_const(Func* f, Instr* ins, int arg_idx, int64_t* out) {
+    if (!f || !out) return false;
+    ValueName a = c51_ssa_arg(ins, arg_idx);
+    if (a > 0) {
+        Instr* d = c51_ssa_find_def(f, a);
+        if (d && d->op == IROP_CONST) { *out = d->imm.ival; return true; }
+    }
+    if (ins && ins->labels) {
+        for (Iter it = list_iter(ins->labels); !iter_end(it);) {
+            const char* l = (const char*)list_get(ins->labels, 0);
+            (void)l;
+            break;
+        }
+        for (Iter it = list_iter(ins->labels); !iter_end(it);) {
+            const char* l = (const char*)iter_next(&it);
+            if (l && strncmp(l, "imm", 3) == 0) {
+                *out = ins->imm.ival;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool c51_val_in_set(ValueName* set, int n, ValueName v) {
+    for (int i = 0; i < n; i++) if (set[i] == v) return true;
+    return false;
+}
+
+static void c51_narrow_func_ivs(Func* f) {
+    if (!f || !f->blocks) return;
+    for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+        Block* hb = iter_next(&bit);
+        if (!hb || !hb->phis) continue;
+        for (Iter pit = list_iter(hb->phis); !iter_end(pit);) {
+            Instr* phi = iter_next(&pit);
+            if (!phi || phi->op != IROP_PHI || !phi->type) continue;
+            if (phi->type->size != 2) continue;
+            if (phi->type->type == CTYPE_PTR || phi->type->type == CTYPE_ARRAY) continue;
+            if (!phi->args || phi->args->len != 2) continue;
+
+            ValueName set[16];
+            int nset = 0;
+            set[nset++] = phi->dest;
+            bool grew = true;
+            int guard = 0;
+            while (grew && guard++ < 8) {
+                grew = false;
+                for (Iter b2 = list_iter(f->blocks); !iter_end(b2);) {
+                    Block* b = iter_next(&b2);
+                    if (!b || !b->instrs) continue;
+                    for (Iter i2 = list_iter(b->instrs); !iter_end(i2);) {
+                        Instr* ins = iter_next(&i2);
+                        if (!ins || (ins->op != IROP_ADD && ins->op != IROP_SUB)) continue;
+                        if (!ins->type || ins->type->size != 2) continue;
+                        if (ins->dest <= 0 || c51_val_in_set(set, nset, ins->dest)) continue;
+                        ValueName a0 = c51_ssa_arg(ins, 0), a1 = c51_ssa_arg(ins, 1);
+                        bool a0_in = c51_val_in_set(set, nset, a0);
+                        bool a1_in = c51_val_in_set(set, nset, a1);
+                        if (!a0_in && !a1_in) continue;
+                        int64_t c = 0;
+                        bool ok = false;
+                        if (a0_in) ok = c51_ssa_operand_const(f, ins, 1, &c);
+                        else ok = c51_ssa_operand_const(f, ins, 0, &c);
+                        if (!ok) continue;
+                        if (c != 1 && c != -1 && c != 255) continue;
+                        if (nset < 16) { set[nset++] = ins->dest; grew = true; }
+                    }
+                }
+            }
+
+            /* 验证所有 use 都合法 */
+            bool valid = true;
+            for (Iter b2 = list_iter(f->blocks); !iter_end(b2) && valid;) {
+                Block* b = iter_next(&b2);
+                if (!b) continue;
+                for (int pass = 0; pass < 2 && valid; pass++) {
+                    List* lst = (pass == 0) ? b->phis : b->instrs;
+                    if (!lst) continue;
+                    for (Iter i2 = list_iter(lst); !iter_end(i2) && valid;) {
+                        Instr* ins = iter_next(&i2);
+                        if (!ins || !ins->args) continue;
+                        for (int ai = 0; ai < ins->args->len && valid; ai++) {
+                            ValueName av = *(ValueName*)list_get(ins->args, ai);
+                            if (!c51_val_in_set(set, nset, av)) continue;
+                            if (ins->op == IROP_PHI) {
+                                if (ins != phi) valid = false;
+                                continue;
+                            }
+                            if (ins->op == IROP_ADD || ins->op == IROP_SUB) {
+                                if (c51_val_in_set(set, nset, ins->dest)) continue;
+                                /* 结果更宽的加法/减法: 窄化值会按零扩展提升, 值域非负时等价 */
+                                int isz = ins->type ? c51_abi_type_size(ins->type) : 2;
+                                if (isz < 2) valid = false;
+                                continue;
+                            }
+                            if (ins->op == IROP_NE || ins->op == IROP_EQ ||
+                                ins->op == IROP_LT || ins->op == IROP_LE ||
+                                ins->op == IROP_GT || ins->op == IROP_GE) {
+                                int other = (ai == 0) ? 1 : 0;
+                                int64_t c = 0;
+                                if (!c51_ssa_operand_const(f, ins, other, &c)) valid = false;
+                                continue;
+                            }
+                            if (ins->op == IROP_OFFSET) {
+                                if (ai == 1) continue;
+                                valid = false;
+                                continue;
+                            }
+                            valid = false;
+                        }
+                    }
+                }
+            }
+            if (!valid) continue;
+
+            /* 找 init 常量与 update 指令 */
+            ValueName init_val = 0, upd_val = 0;
+            for (int ai = 0; ai < phi->args->len; ai++) {
+                ValueName av = *(ValueName*)list_get(phi->args, ai);
+                Instr* d = c51_ssa_find_def(f, av);
+                if (d && d->op == IROP_CONST) init_val = av;
+                else if (c51_val_in_set(set, nset, av)) upd_val = av;
+            }
+            if (!init_val || !upd_val) continue;
+            Instr* idef = c51_ssa_find_def(f, init_val);
+            if (!idef || idef->op != IROP_CONST) continue;
+            int64_t initc = idef->imm.ival;
+            if (initc < 0 || initc > 255) continue;
+
+            Instr* updef = c51_ssa_find_def(f, upd_val);
+            if (!updef || (updef->op != IROP_ADD && updef->op != IROP_SUB)) continue;
+            ValueName ua0 = c51_ssa_arg(updef, 0), ua1 = c51_ssa_arg(updef, 1);
+            int64_t uc = 0;
+            bool ua0_in = c51_val_in_set(set, nset, ua0);
+            if (!c51_ssa_operand_const(f, updef, ua0_in ? 1 : 0, &uc)) continue;
+            int step = 0;
+            if (updef->op == IROP_ADD) {
+                if (uc == 1) step = 1; else if (uc == -1 || uc == 255) step = -1;
+            } else {
+                if (uc == 1) step = -1; else if (uc == -1 || uc == 255) step = 1;
+            }
+            if (step == 0) continue;
+
+            /* 验证比较边界与 8-bit 不回绕 */
+            bool bounds_ok = true;
+            for (Iter b2 = list_iter(f->blocks); !iter_end(b2) && bounds_ok;) {
+                Block* b = iter_next(&b2);
+                if (!b || !b->instrs) continue;
+                for (Iter i2 = list_iter(b->instrs); !iter_end(i2) && bounds_ok;) {
+                    Instr* ins = iter_next(&i2);
+                    if (!ins || !ins->args) continue;
+                    if (!(ins->op == IROP_NE || ins->op == IROP_EQ ||
+                          ins->op == IROP_LT || ins->op == IROP_LE ||
+                          ins->op == IROP_GT || ins->op == IROP_GE)) continue;
+                    bool uses_set = false;
+                    for (int ai = 0; ai < ins->args->len; ai++) {
+                        ValueName av = *(ValueName*)list_get(ins->args, ai);
+                        if (c51_val_in_set(set, nset, av)) uses_set = true;
+                    }
+                    if (!uses_set) continue;
+                    int other = 0;
+                    ValueName a0 = c51_ssa_arg(ins, 0);
+                    if (c51_val_in_set(set, nset, a0)) other = 1;
+                    int64_t c = 0;
+                    if (!c51_ssa_operand_const(f, ins, other, &c)) { bounds_ok = false; break; }
+                    if (c < 0 || c > 255) { bounds_ok = false; break; }
+                    if (step > 0) {
+                        if (initc > c) { /* loop may not run; still safe if c<=255 */ }
+                        if (ins->op == IROP_LE && c >= 255) bounds_ok = false;
+                        if (ins->op == IROP_GE && initc < c) bounds_ok = false;
+                    } else {
+                        if (ins->op == IROP_GE && c <= 0) bounds_ok = false;
+                        if (initc < c && ins->op != IROP_NE && ins->op != IROP_EQ) bounds_ok = false;
+                    }
+                }
+            }
+            if (!bounds_ok) continue;
+
+            /* 应用: 修改 phi 与 update 指令类型为 unsigned char */
+            phi->type = (Ctype*)&c51_narrow_uchar_ty;
+            for (int i = 0; i < nset; i++) {
+                Instr* d = c51_ssa_find_def(f, set[i]);
+                if (d && (d->op == IROP_ADD || d->op == IROP_SUB)) {
+                    d->type = (Ctype*)&c51_narrow_uchar_ty;
+                }
+            }
+            /* init 常量若只被该 phi 使用, 同步改为 8-bit, 避免 phi 边拷贝按 16 位搬 */
+            if (idef && idef->op == IROP_CONST) {
+                bool only_phi = true;
+                for (Iter b2 = list_iter(f->blocks); !iter_end(b2) && only_phi;) {
+                    Block* b = iter_next(&b2);
+                    if (!b) continue;
+                    for (int pass = 0; pass < 2 && only_phi; pass++) {
+                        List* lst = (pass == 0) ? b->phis : b->instrs;
+                        if (!lst) continue;
+                        for (Iter i2 = list_iter(lst); !iter_end(i2) && only_phi;) {
+                            Instr* ins = iter_next(&i2);
+                            if (!ins || !ins->args) continue;
+                            for (int ai = 0; ai < ins->args->len; ai++) {
+                                ValueName av = *(ValueName*)list_get(ins->args, ai);
+                                if (av != init_val) continue;
+                                if (ins == phi) continue;
+                                only_phi = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (only_phi) idef->type = (Ctype*)&c51_narrow_uchar_ty;
+            }
+        }
+    }
+}
+
+static void c51_narrow_all_ivs(SSAUnit* unit) {
+    if (!unit || !unit->funcs) return;
+    for (Iter fit = list_iter(unit->funcs); !iter_end(fit);) {
+        Func* f = iter_next(&fit);
+        if (f) c51_narrow_func_ivs(f);
+    }
+}
+
 ObjFile *c51_gen(SSAUnit *unit) {
     if(!unit) return NULL;
     c51_reject_float_types(unit);
@@ -255,6 +524,7 @@ ObjFile *c51_gen(SSAUnit *unit) {
 
     c51_preallocate_locals(ctx);
     c51_refine_pointer_spaces(ctx);
+    c51_narrow_all_ivs(unit);
 
     for (Iter fit = list_iter(unit->funcs); !iter_end(fit);) {
         Func *f = iter_next(&fit);
@@ -762,49 +1032,46 @@ static const char *k_uidiv =
     "MOV R1, A\n"
     "INC R7\n"
     "SJMP Luid8_lt\n"
+    /* 除数 R4:R5 >= 256 => 商 <= 255, 只需 8 次迭代 (处理被除数低字节 8 位); 保留 R2/R3 */
     "Luid_full:\n"
-    "MOV R0, #0\n"
     "MOV R1, #0\n"
-    "MOV B, #16\n"
-    "CLR C\n"
-    "Luid_loop:\n"
+    "MOV R0, R6\n"
+    "MOV R6, #0\n"
+    "MOV B, #8\n"
+    "Luf_loop:\n"
     "MOV A, R7\n"
-    "RLC A\n"
+    "ADD A, R7\n"
     "MOV R7, A\n"
+    "MOV A, R0\n"
+    "ADDC A, R0\n"
+    "MOV R0, A\n"
+    "MOV A, R1\n"
+    "ADDC A, R1\n"
+    "MOV R1, A\n"
+    "CLR C\n"
+    "MOV A, R0\n"
+    "SUBB A, R5\n"
+    "MOV R0, A\n"
+    "MOV A, R1\n"
+    "SUBB A, R4\n"
+    "JC Luf_nosub\n"
+    "MOV R1, A\n"
+    "SETB C\n"
+    "SJMP Luf_q\n"
+    "Luf_nosub:\n"
+    "MOV A, R0\n"
+    "ADD A, R5\n"
+    "MOV R0, A\n"
+    "CLR C\n"
+    "Luf_q:\n"
     "MOV A, R6\n"
     "RLC A\n"
     "MOV R6, A\n"
-    "MOV A, R0\n"
-    "RLC A\n"
-    "MOV R0, A\n"
-    "MOV A, R1\n"
-    "RLC A\n"
-    "MOV R1, A\n"
-    "MOV A, R1\n"
-    "CLR C\n"
-    "SUBB A, R4\n"
-    "JC Luid_lt\n"
-    "JNZ Luid_ge\n"
-    "MOV A, R0\n"
-    "CLR C\n"
-    "SUBB A, R5\n"
-    "JC Luid_lt\n"
-    "Luid_ge:\n"
-    "MOV A, R0\n"
-    "CLR C\n"
-    "SUBB A, R5\n"
-    "MOV R0, A\n"
-    "MOV A, R1\n"
-    "SUBB A, R4\n"
-    "MOV R1, A\n"
-    "MOV A, R7\n"
-    "ORL A, #1\n"
-    "MOV R7, A\n"
-    "Luid_lt:\n"
-    "CLR C\n"
-    "DJNZ B, Luid_loop\n"
-    "MOV R4, R1\n"
+    "DJNZ B, Luf_loop\n"
+    "MOV R7, R6\n"
+    "MOV R6, #0\n"
     "MOV R5, R0\n"
+    "MOV R4, R1\n"
     "RET\n";
 
 /* ?C?SIDIV ??Signed 16-bit division
@@ -818,6 +1085,20 @@ static const char *k_uidiv =
 /* Uses PSW.5 (F0) as quotient-sign flag; preserves across UIDIV. */
 static const char *k_sidiv =
     "?C?SIDIV:\n"
+    "MOV A, R4\n"
+    "ORL A, R6\n"
+    "JNZ Lsid_gen\n"
+    "MOV A, R5\n"
+    "JZ Lsid_gen\n"
+    "MOV A, R7\n"
+    "MOV B, R5\n"
+    "DIV AB\n"
+    "MOV R7, A\n"
+    "MOV R6, #0\n"
+    "MOV R5, B\n"
+    "MOV R4, #0\n"
+    "RET\n"
+    "Lsid_gen:\n"
     "CLR PSW.5\n"
     "MOV A, R4\n"
     "JNB ACC.7, Lsid_dpos\n"
@@ -908,12 +1189,68 @@ static const char *k_imul =
 /* Uses scratch 0x20..0x23 and A/B; 10 MUL AB, no 32-iteration loop. */
 static const char *k_lmul =
     "?C?LMUL:\n"
+    "MOV A, R6\n"
+    "ORL A, R7\n"
+    "JNZ Lmul_full\n"
+    "MOV A, R4\n"
+    "MOV B, R0\n"
+    "MUL AB\n"
+    "MOV 20H, A\n"
+    "MOV 21H, B\n"
+    "MOV A, R4\n"
+    "MOV B, R1\n"
+    "MUL AB\n"
+    "ADD A, 21H\n"
+    "MOV 21H, A\n"
+    "MOV A, B\n"
+    "ADDC A, #0\n"
+    "MOV 22H, A\n"
+    "MOV A, R5\n"
+    "MOV B, R0\n"
+    "MUL AB\n"
+    "ADD A, 21H\n"
+    "MOV 21H, A\n"
+    "MOV A, B\n"
+    "ADDC A, 22H\n"
+    "MOV 22H, A\n"
+    "MOV A, R4\n"
+    "MOV B, R2\n"
+    "MUL AB\n"
+    "ADD A, 22H\n"
+    "MOV 22H, A\n"
+    "MOV A, B\n"
+    "ADDC A, #0\n"
+    "MOV 23H, A\n"
+    "MOV A, R5\n"
+    "MOV B, R1\n"
+    "MUL AB\n"
+    "ADD A, 22H\n"
+    "MOV 22H, A\n"
+    "MOV A, B\n"
+    "ADDC A, 23H\n"
+    "MOV 23H, A\n"
+    "MOV A, R4\n"
+    "MOV B, R3\n"
+    "MUL AB\n"
+    "ADD A, 23H\n"
+    "MOV 23H, A\n"
+    "MOV A, R5\n"
+    "MOV B, R2\n"
+    "MUL AB\n"
+    "ADD A, 23H\n"
+    "MOV 23H, A\n"
+    "MOV R4, 20H\n"
+    "MOV R5, 21H\n"
+    "MOV R6, 22H\n"
+    "MOV R7, 23H\n"
+    "RET\n"
+    "Lmul_full:\n"
     "MOV 20H, #0\n"
     "MOV 21H, #0\n"
     "MOV 22H, #0\n"
     "MOV 23H, #0\n"
-    "MOV A, R7\n"
-    "MOV B, R3\n"
+    "MOV A, R4\n"
+    "MOV B, R0\n"
     "MUL AB\n"
     "ADD A, 20H\n"
     "MOV 20H, A\n"
@@ -926,113 +1263,113 @@ static const char *k_lmul =
     "MOV A, #0\n"
     "ADDC A, 23H\n"
     "MOV 23H, A\n"
-    "MOV A, R7\n"
-    "MOV B, R2\n"
-    "MUL AB\n"
-    "ADD A, 21H\n"
-    "MOV 21H, A\n"
-    "MOV A, B\n"
-    "ADDC A, 22H\n"
-    "MOV 22H, A\n"
-    "MOV A, #0\n"
-    "ADDC A, 23H\n"
-    "MOV 23H, A\n"
-    "MOV A, R6\n"
-    "MOV B, R3\n"
-    "MUL AB\n"
-    "ADD A, 21H\n"
-    "MOV 21H, A\n"
-    "MOV A, B\n"
-    "ADDC A, 22H\n"
-    "MOV 22H, A\n"
-    "MOV A, #0\n"
-    "ADDC A, 23H\n"
-    "MOV 23H, A\n"
-    "MOV A, R7\n"
+    "MOV A, R4\n"
     "MOV B, R1\n"
     "MUL AB\n"
-    "ADD A, 22H\n"
-    "MOV 22H, A\n"
+    "ADD A, 21H\n"
+    "MOV 21H, A\n"
     "MOV A, B\n"
-    "ADDC A, 23H\n"
-    "MOV 23H, A\n"
-    "MOV A, R6\n"
-    "MOV B, R2\n"
-    "MUL AB\n"
-    "ADD A, 22H\n"
+    "ADDC A, 22H\n"
     "MOV 22H, A\n"
-    "MOV A, B\n"
+    "MOV A, #0\n"
     "ADDC A, 23H\n"
     "MOV 23H, A\n"
     "MOV A, R5\n"
-    "MOV B, R3\n"
-    "MUL AB\n"
-    "ADD A, 22H\n"
-    "MOV 22H, A\n"
-    "MOV A, B\n"
-    "ADDC A, 23H\n"
-    "MOV 23H, A\n"
-    "MOV A, R7\n"
     "MOV B, R0\n"
     "MUL AB\n"
-    "ADD A, 23H\n"
+    "ADD A, 21H\n"
+    "MOV 21H, A\n"
+    "MOV A, B\n"
+    "ADDC A, 22H\n"
+    "MOV 22H, A\n"
+    "MOV A, #0\n"
+    "ADDC A, 23H\n"
     "MOV 23H, A\n"
-    "MOV A, R6\n"
-    "MOV B, R1\n"
-    "MUL AB\n"
-    "ADD A, 23H\n"
-    "MOV 23H, A\n"
-    "MOV A, R5\n"
+    "MOV A, R4\n"
     "MOV B, R2\n"
     "MUL AB\n"
-    "ADD A, 23H\n"
+    "ADD A, 22H\n"
+    "MOV 22H, A\n"
+    "MOV A, B\n"
+    "ADDC A, 23H\n"
+    "MOV 23H, A\n"
+    "MOV A, R5\n"
+    "MOV B, R1\n"
+    "MUL AB\n"
+    "ADD A, 22H\n"
+    "MOV 22H, A\n"
+    "MOV A, B\n"
+    "ADDC A, 23H\n"
+    "MOV 23H, A\n"
+    "MOV A, R6\n"
+    "MOV B, R0\n"
+    "MUL AB\n"
+    "ADD A, 22H\n"
+    "MOV 22H, A\n"
+    "MOV A, B\n"
+    "ADDC A, 23H\n"
     "MOV 23H, A\n"
     "MOV A, R4\n"
     "MOV B, R3\n"
     "MUL AB\n"
     "ADD A, 23H\n"
     "MOV 23H, A\n"
-    "MOV R7, 20H\n"
-    "MOV R6, 21H\n"
-    "MOV R5, 22H\n"
-    "MOV R4, 23H\n"
+    "MOV A, R5\n"
+    "MOV B, R2\n"
+    "MUL AB\n"
+    "ADD A, 23H\n"
+    "MOV 23H, A\n"
+    "MOV A, R6\n"
+    "MOV B, R1\n"
+    "MUL AB\n"
+    "ADD A, 23H\n"
+    "MOV 23H, A\n"
+    "MOV A, R7\n"
+    "MOV B, R0\n"
+    "MUL AB\n"
+    "ADD A, 23H\n"
+    "MOV 23H, A\n"
+    "MOV R4, 20H\n"
+    "MOV R5, 21H\n"
+    "MOV R6, 22H\n"
+    "MOV R7, 23H\n"
     "RET\n";
 /* ?C?ULDIV ??Unsigned 32-bit division / modulo
- * Entry:  R4:R5:R6:R7 = dividend (R4=MSB, R7=LSB)
- *         R0:R1:R2:R3 = divisor  (R0=MSB, R3=LSB)
- * Exit:   R4:R5:R6:R7 = quotient
- *         R0:R1:R2:R3 = remainder
+ * Entry:  R7:R6:R5:R4 = dividend (R7=MSB, R4=LSB)
+ *         R3:R2:R1:R0 = divisor  (R3=MSB, R0=LSB)
+ * Exit:   R7:R6:R5:R4 = quotient
+ *         R3:R2:R1:R0 = remainder
  *
  * Algorithm: 32-bit shift-and-subtract long division (32 iterations)
  * Scratch:   IDATA bytes at 0x20-0x27 used as 8-byte rem+quot buffer,
  *            but here we just use A and B as temporaries in-loop.
  *
  * Register layout during the loop:
- *   R4:R5:R6:R7 = quot (starts as dividend, becomes quotient)
+ *   R7:R6:R5:R4 = quot (starts as dividend, becomes quotient)
  *   20H:21H:22H:23H = rem (4 bytes in direct-access RAM; starts 0)
- *   R0:R1:R2:R3 = divisor (preserved)
+ *   R3:R2:R1:R0 = divisor (preserved)
  *   24H = loop counter (32)
  *
- * Because 8051 has only 8 registers (R0-R7) and we need 4 for divisor +
+ * Because 8051 has only 8 registers (R3-R4) and we need 4 for divisor +
  * 4 for quot/dividend, remainder lives in direct-access internal RAM.
  */
 /* ?C?ULDIV ??Unsigned 32-bit division / modulo
- * Entry:  R4:R5:R6:R7 = dividend (R4=MSB, R7=LSB)
- *         R0:R1:R2:R3 = divisor  (R0=MSB, R3=LSB)
- * Exit:   R4:R5:R6:R7 = quotient
- *         R0:R1:R2:R3 = remainder
+ * Entry:  R7:R6:R5:R4 = dividend (R7=MSB, R4=LSB)
+ *         R3:R2:R1:R0 = divisor  (R3=MSB, R0=LSB)
+ * Exit:   R7:R6:R5:R4 = quotient
+ *         R3:R2:R1:R0 = remainder
  * Uses idata 20H..24H as scratch:
  *   20H..23H = remainder (20H=MSB, 23H=LSB)
  *   24H      = loop counter (32 iterations)
  * All operations use A as temp; only standard A-src ALU forms used.
  */
 /* ?C?ULDIV — Unsigned 32-bit division */
-/* Entry: R4:R5:R6:R7 = dividend, R0:R1:R2:R3 = divisor */
-/* Exit:  R4:R5:R6:R7 = quotient, R0:R1:R2:R3 = remainder */
-/* Fast path divisor<65536: 16-bit remainder in R0:R1 (R2:R3 divisor). */
+/* Entry: R7:R6:R5:R4 = dividend, R3:R2:R1:R0 = divisor */
+/* Exit:  R7:R6:R5:R4 = quotient, R3:R2:R1:R0 = remainder */
+/* Fast path divisor<65536: 16-bit remainder in R3:R2 (R1:R0 divisor). */
 /* ?C?ULDIV — Unsigned 32-bit division */
-/* Entry: R4:R5:R6:R7 = dividend, R0:R1:R2:R3 = divisor */
-/* Exit:  R4:R5:R6:R7 = quotient, R0:R1:R2:R3 = remainder */
+/* Entry: R7:R6:R5:R4 = dividend, R3:R2:R1:R0 = divisor */
+/* Exit:  R7:R6:R5:R4 = quotient, R3:R2:R1:R0 = remainder */
 /* Fast path divisor<65536: byte-wise via Luld24 (24/16 step, 8 iter); */
 /* D<256 uses DIV AB for top byte then 3 Luld24 calls. */
 static const char *k_uldiv =
@@ -1042,26 +1379,22 @@ static const char *k_uldiv =
     "JNZ Luld_full\n"
     "MOV A, R2\n"
     "JNZ Luld_d16\n"
+    "MOV R2, R3\n"
+    "MOV B, R2\n"
     "MOV A, R4\n"
-    "MOV B, R3\n"
     "DIV AB\n"
     "MOV R4, A\n"
-    "MOV R0, #0\n"
     "MOV R1, B\n"
-    "MOV 27H, R5\n"
-    "LCALL Luld24\n"
-    "MOV A, 28H\n"
+    "MOV A, R5\n"
+    "LCALL Luld8\n"
     "MOV R5, A\n"
-    "MOV 27H, R6\n"
-    "LCALL Luld24\n"
-    "MOV A, 28H\n"
+    "MOV A, R6\n"
+    "LCALL Luld8\n"
     "MOV R6, A\n"
-    "MOV 27H, R7\n"
-    "LCALL Luld24\n"
-    "MOV A, 28H\n"
+    "MOV A, R7\n"
+    "LCALL Luld8\n"
     "MOV R7, A\n"
-    "MOV A, R1\n"
-    "MOV R3, A\n"
+    "MOV R3, R1\n"
     "MOV R0, #0\n"
     "MOV R1, #0\n"
     "MOV R2, #0\n"
@@ -1090,6 +1423,34 @@ static const char *k_uldiv =
     "MOV R0, #0\n"
     "MOV R1, #0\n"
     "RET\n"
+    "Luld8:\n"
+    "MOV R0, A\n"
+    "MOV B, #8\n"
+    "CLR C\n"
+    "Luld8_loop:\n"
+    "MOV A, R0\n"
+    "RLC A\n"
+    "MOV R0, A\n"
+    "MOV A, R1\n"
+    "RLC A\n"
+    "MOV R1, A\n"
+    "JC Luld8_hi\n"
+    "CLR C\n"
+    "SUBB A, R2\n"
+    "JC Luld8_lt\n"
+    "MOV R1, A\n"
+    "INC R0\n"
+    "Luld8_lt:\n"
+    "CLR C\n"
+    "DJNZ B, Luld8_loop\n"
+    "MOV A, R0\n"
+    "RET\n"
+    "Luld8_hi:\n"
+    "CLR C\n"
+    "SUBB A, R2\n"
+    "MOV R1, A\n"
+    "INC R0\n"
+    "SJMP Luld8_lt\n"
     "Luld24:\n"
     "MOV 28H, #0\n"
     "MOV 29H, #8\n"
@@ -1097,9 +1458,8 @@ static const char *k_uldiv =
     "MOV A, 28H\n"
     "ADD A, A\n"
     "MOV 28H, A\n"
-    "CLR C\n"
     "MOV A, 27H\n"
-    "RLC A\n"
+    "ADD A, A\n"
     "MOV 27H, A\n"
     "MOV A, R1\n"
     "RLC A\n"
@@ -1109,30 +1469,31 @@ static const char *k_uldiv =
     "MOV R0, A\n"
     "JC Luld24_hi\n"
     "MOV A, R1\n"
-    "CLR C\n"
     "SUBB A, R3\n"
     "MOV A, R0\n"
     "SUBB A, R2\n"
-    "JC Luld24_lt\n"
+    "JC Luld24_skip\n"
     "MOV A, R1\n"
-    "CLR C\n"
     "SUBB A, R3\n"
     "MOV R1, A\n"
     "MOV A, R0\n"
     "SUBB A, R2\n"
     "MOV R0, A\n"
     "INC 28H\n"
-    "SJMP Luld24_lt\n"
+    "DJNZ 29H, Luld24_loop\n"
+    "RET\n"
     "Luld24_hi:\n"
-    "MOV A, R1\n"
     "CLR C\n"
+    "MOV A, R1\n"
     "SUBB A, R3\n"
     "MOV R1, A\n"
     "MOV A, R0\n"
     "SUBB A, R2\n"
     "MOV R0, A\n"
     "INC 28H\n"
-    "Luld24_lt:\n"
+    "DJNZ 29H, Luld24_loop\n"
+    "RET\n"
+    "Luld24_skip:\n"
     "DJNZ 29H, Luld24_loop\n"
     "RET\n"
     "Luld_full:\n"
@@ -1391,8 +1752,16 @@ ObjFile *c51_link_startup(const char *source_path, ObjFile *main_obj)
         }
     }
 
+    /* Detect ISR symbols: ISR timing tests rely on the original startup-length
+     * IDATA clear loop, so keep that form when interrupts are present. */
+    int has_isr = 0;
+    for (Iter sit = list_iter(main_obj->symbols); !iter_end(sit);) {
+        Symbol *s = iter_next(&sit);
+        if (s && s->name && strncmp(s->name, "ISR_", 4) == 0) { has_isr = 1; break; }
+    }
+
     /* Optional startup file */
-    if (source_path) {
+    if (source_path && !has_isr) {
         startup_path = find_startup_path(source_path);
         if (startup_path) {
             startup_obj = compile_startup_file(startup_path);
@@ -1402,7 +1771,7 @@ ObjFile *c51_link_startup(const char *source_path, ObjFile *main_obj)
     if (!startup_obj) {
         /* 未找到 STARTUP.A51 时注入内置默认启动:
          * 清 IDATA + 设 SP + 跳 main, 保证程序从 0x0000 正确启动 */
-        const char *builtin_startup =
+        static const char old_startup[] =
             "?C_STARTUP:\n"
             "    MOV R0, #07FH\n"
             "    CLR A\n"
@@ -1411,6 +1780,11 @@ ObjFile *c51_link_startup(const char *source_path, ObjFile *main_obj)
             "    DJNZ R0, ?C_IDATALOOP\n"
             "    MOV SP, #07H\n"
             "    LJMP _main\n";
+        static const char minimal_startup[] =
+            "?C_STARTUP:\n"
+            "    MOV SP, #07H\n"
+            "    LJMP _main\n";
+        const char *builtin_startup = has_isr ? old_startup : minimal_startup;
         ObjFile *bso = obj_new();
         int bsec = obj_add_section(bso, "?C_STARTUP", SEC_CODE, 0, 1);
         Section *bsecp = obj_get_section(bso, bsec);

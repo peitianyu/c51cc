@@ -369,6 +369,9 @@ int c51_write_hex(FILE *fp, const ObjFile *obj)
     /* ── 收集需初始化的数据段 (SEC_DATA / SEC_IDATA, 直接寻址/IRAM) ── */
     HexDataSeg segs[128];
     int nseg = 0;
+    unsigned char zero_addr[128];
+    bool zero_seen[128] = { false };
+    int nzero = 0;
     sec_idx = 0;
     for (Iter it = list_iter(obj->sections); !iter_end(it); sec_idx++) {
         Section *sec = iter_next(&it);
@@ -416,8 +419,45 @@ int c51_write_hex(FILE *fp, const ObjFile *obj)
         }
     }
 
+    /* 非 ISR 程序: 启动代码不再整段清 0x7F..0x01，只为实际的
+     * DATA/IDATA 符号生成 MOV direct,#0（跳过复制循环已覆盖的字节）。 */
+    if (!keep_zero_init) {
+        sec_idx = 0;
+        for (Iter it = list_iter(obj->sections); !iter_end(it); sec_idx++) {
+            Section *sec = iter_next(&it);
+            if (!sec || (sec->kind != SEC_DATA && sec->kind != SEC_IDATA)) continue;
+            if (!sec->bytes || sec->bytes_len <= 0) continue;
+            for (Iter sit = list_iter(obj->symbols); !iter_end(sit);) {
+                Symbol *sym = iter_next(&sit);
+                if (!sym || sym->section != sec_idx || sym->kind != SYM_DATA) continue;
+                if (sym->size <= 0 || sym->value < 0) continue;
+                if (!sym->name || !symbol_is_referenced(obj, sym->name)) continue;
+                for (int k = 0; k < sym->size; k++) {
+                    int addr = sym->value + k;
+                    if (addr < 1 || addr > 0x7F || addr >= sec->bytes_len) continue;
+                    if (sec->bytes[addr] != 0) continue;
+                    bool covered = false;
+                    for (int j = 0; j < nseg; j++) {
+                        if (!segs[j].xdata && addr >= segs[j].dest &&
+                            addr < segs[j].dest + segs[j].len) { covered = true; break; }
+                    }
+                    if (covered || zero_seen[addr]) continue;
+                    zero_seen[addr] = true;
+                    zero_addr[nzero++] = (unsigned char)addr;
+                }
+            }
+        }
+        for (int i = 1; i < nzero; i++) {
+            unsigned char v = zero_addr[i];
+            int j = i - 1;
+            while (j >= 0 && zero_addr[j] > v) { zero_addr[j + 1] = zero_addr[j]; j--; }
+            zero_addr[j + 1] = v;
+        }
+    }
+
     int copy_len = 0;
-    if (nseg > 0) {
+    if (nzero > 0 || nseg > 0) {
+        copy_len += nzero * 3;
         for (int i = 0; i < nseg; i++)
             copy_len += segs[i].xdata ? 26 : 14;
         copy_len += 3;
@@ -439,7 +479,7 @@ int c51_write_hex(FILE *fp, const ObjFile *obj)
         if (sec->align > 1)
             code_base = ((code_base + sec->align - 1) / sec->align) * sec->align;
 
-        if (sec_idx == startup_ljmp_sec && nseg > 0) {
+        if (sec_idx == startup_ljmp_sec && (nzero > 0 || nseg > 0)) {
             /* 复制段字节, 修改 LJMP 目标 → 复制代码首地址 */
             unsigned char *tmp = malloc(sec->bytes_len);
             if (!tmp) return -1;
@@ -457,6 +497,11 @@ int c51_write_hex(FILE *fp, const ObjFile *obj)
     /* ── 复制代码 + 数据 ── */
     {
         int cpos = copy_start;
+        for (int i = 0; i < nzero; i++) {
+            unsigned char c[3] = { 0x75, zero_addr[i], 0x00 }; /* MOV direct,#0 */
+            hex_emit_line(fp, (unsigned)cpos, c, 3);
+            cpos += 3;
+        }
         for (int i = 0; i < nseg; i++) {
             if (!segs[i].xdata) {
                 unsigned char c[14];
@@ -490,7 +535,7 @@ int c51_write_hex(FILE *fp, const ObjFile *obj)
                 cpos += 26;
             }
         }
-        if (nseg > 0) {
+        if (nzero > 0 || nseg > 0) {
             unsigned char tail[3] = { 0x02, (main_addr >> 8) & 0xFF, main_addr & 0xFF };
             hex_emit_line(fp, (unsigned)cpos, tail, 3);
         }

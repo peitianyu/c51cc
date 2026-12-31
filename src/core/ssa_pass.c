@@ -4939,7 +4939,8 @@ static bool pass_induction_cmp(Func *f, Stats *s) {
                 }
             }
             if (!phi || !phi->args || !phi->labels || phi->args->len < 2) continue;
-            if (!phi->type || phi->type->size != 2) continue;
+            if (!phi->type || (phi->type->size != 2 && phi->type->size != 1)) continue;
+            int phi_size = phi->type->size;
 
             ValueName init_val = 0, step_val = 0;
             for (int k = 0; k < phi->args->len; k++) {
@@ -4979,7 +4980,8 @@ static bool pass_induction_cmp(Func *f, Stats *s) {
 
             int64_t C = ins->imm.ival;
             bool uns = is_unsigned_type(phi->type);
-            int64_t maxc = uns ? 65535 : 32767;
+            int64_t maxc = uns ? (phi_size == 1 ? 255 : 65535)
+                               : (phi_size == 1 ? 127 : 32767);
             int64_t target;
             if (ins->op == IROP_LT) {
                 if (C < 1 || C > maxc) continue;

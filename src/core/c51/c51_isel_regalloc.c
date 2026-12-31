@@ -52,6 +52,15 @@ typedef struct {
  * 这些动态值在linscan_allocate中按需计算。 */
 static const int k_temp_reg_min = C51_ALLOCATABLE_REG_MIN;
 static const int k_temp_reg_max = C51_ALLOCATABLE_REG_MAX;
+/* 优先使用 R2-R7 分配长期活跃值, 把 R0/R1 留给 @R0/@R1 间接寻址,
+ * 避免循环中为借用指针寄存器插入 PUSH/POP。 */
+static const int k_alloc_order[8] = {2, 3, 4, 5, 6, 7, 0, 1};
+/* 短生命周期临时值优先用 R0/R1, 把 R2-R7 留给跨循环/跨块长期值 */
+static const int k_alloc_order_short[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+static const int* alloc_order_for_interval(const LiveInterval* iv) {
+    if (iv && (iv->end - iv->start) <= 3) return k_alloc_order_short;
+    return k_alloc_order;
+}
 
 /* 比较函数：按start时间排序活跃区间 */
 static int compare_intervals(const void* a, const void* b) {
@@ -399,7 +408,7 @@ void linscan_compute_intervals(LinearScanContext* lsc, Func* func, C51GenContext
                         /* 扩展: 在 header 之前定义、或被 header 的 phi 定义的值,
                          * 都必须存活到回边前驱末尾。phi 的 start == hdr_start,
                          * 因此用 <= 而非 < 。 */
-                        if (iv->start <= hdr_start && iv->end < backedge_end)
+                        if (iv->start < hdr_start && iv->end < backedge_end)
                             iv->end = backedge_end;
                     }
                 }
@@ -411,11 +420,76 @@ void linscan_compute_intervals(LinearScanContext* lsc, Func* func, C51GenContext
             for (int ii = 0; ii < lsc->interval_count; ii++) {
                 LiveInterval* iv = &lsc->intervals[ii];
                 if (iv->val <= 0) continue;
-                if (iv->start <= hdr_start && iv->end >= hdr_start && iv->end < backedge_end)
+                if (iv->start < hdr_start && iv->end >= hdr_start && iv->end < backedge_end)
                     iv->end = backedge_end;
             }
         }
         free(block_start_idx_arr);
+    }
+
+
+    /* 常量 OFFSET 指针若只用于 LOAD/STORE, isel 会跳过指针值物化并在访存处
+     * 直接使用 base_lo+off; 这里延长 base 值生命周期到该访存指令, 保证其寄存器
+     * 在 store/load 时仍有效。 */
+    {
+        int total = 0;
+        for (Iter b = list_iter(func->blocks); !iter_end(b);) {
+            Block* blk = iter_next(&b);
+            if (blk) total += (blk->phis ? blk->phis->len : 0) + (blk->instrs ? blk->instrs->len : 0);
+        }
+        Instr** all = total > 0 ? malloc(sizeof(Instr*) * total) : NULL;
+        int an = 0;
+        for (Iter b = list_iter(func->blocks); !iter_end(b);) {
+            Block* blk = iter_next(&b);
+            if (!blk) continue;
+            for (int pass = 0; pass < 2; pass++) {
+                List* lst = (pass == 0) ? blk->phis : blk->instrs;
+                if (!lst) continue;
+                for (Iter it = list_iter(lst); !iter_end(it);) {
+                    Instr* ins = iter_next(&it);
+                    if (ins && an < total) all[an++] = ins;
+                }
+            }
+        }
+        for (int i = 0; i < an; i++) {
+            Instr* ins = all[i];
+            if (!ins || ins->op != IROP_OFFSET || !ins->args || ins->args->len < 2) continue;
+            ValueName base = *(ValueName*)list_get(ins->args, 0);
+            ValueName idx = *(ValueName*)list_get(ins->args, 1);
+            if (base <= 0) continue;
+            bool idx_const = false;
+            Instr* id = find_def_instr_in_func(func, idx);
+            if (id && id->op == IROP_CONST) idx_const = true;
+            if (!idx_const && ins->labels) {
+                for (Iter lit = list_iter(ins->labels); !iter_end(lit);) {
+                    const char* l = (const char*)iter_next(&lit);
+                    if (l && strncmp(l, "imm", 3) == 0) { idx_const = true; break; }
+                }
+            }
+            if (!idx_const) continue;
+            int max_use = -1; bool only_mem = true; bool saw = false;
+            for (int j = 0; j < an; j++) {
+                Instr* u = all[j];
+                if (!u || !u->args) continue;
+                for (int k = 0; k < u->args->len; k++) {
+                    ValueName av = *(ValueName*)list_get(u->args, k);
+                    if (av != ins->dest) continue;
+                    if ((u->op == IROP_LOAD || u->op == IROP_STORE) && k == 0) {
+                        saw = true;
+                        if (j > max_use) max_use = j;
+                    } else {
+                        only_mem = false;
+                    }
+                }
+            }
+            if (!saw || !only_mem || max_use < 0) continue;
+            Instr* bdef = find_def_instr_in_func(func, base);
+            if (bdef && bdef->op == IROP_ADDR) continue; /* 符号基址无需物化 */
+            int biv = (base < 1000000) ? val_to_iv[base] : -1;
+            if (biv >= 0 && lsc->intervals[biv].end < max_use)
+                lsc->intervals[biv].end = max_use;
+        }
+        free(all);
     }
 
     free(val_to_iv);
@@ -484,7 +558,65 @@ static int find_reusable_spill_slot(SpillSlotInfo* slots, int slot_count,
     return -1;
 }
 
-static unsigned int interval_call_clobber_mask(Func* func, int start, int end) {
+static unsigned int c51_call_instr_clobber(C51GenContext* genctx, Func* current, Instr* ins) {
+    if (!ins || !ins->labels || ins->labels->len < 1) return 0xFF;
+    const char* fname = (const char*)list_get(ins->labels, 0);
+    bool indirect = ins->labels->len > 1 &&
+                    strcmp((const char*)list_get(ins->labels, 1), "indirect") == 0;
+    if (indirect || !fname) return 0xFF;
+    if (fname[0] == '?') {
+        if (strstr(fname, "IMUL") || strstr(fname, "UIDIV") || strstr(fname, "SIDIV"))
+            return 0xF3;
+        return 0xFF;
+    }
+    const char* key = (fname[0] == '@') ? fname + 1 : fname;
+    if (current && current->name && strcmp(current->name, key) == 0) return 0xFF;
+    if (!genctx || !genctx->func_clobber) return 0xFF;
+    int* cm = (int*)dict_get(genctx->func_clobber, key);
+    if (!cm) return 0xFF;
+    unsigned int mask = (unsigned int)(*cm);
+    if (ins->is_variadic) return 0xFF;
+    /* 返回寄存器总是可能被覆盖 */
+    mask |= 0xC0; /* R6/R7 */
+    Func* callee = NULL;
+    if (genctx->unit && genctx->unit->funcs) {
+        for (Iter it = list_iter(genctx->unit->funcs); !iter_end(it);) {
+            Func* f = iter_next(&it);
+            if (f && f->name && strcmp(f->name, key) == 0) { callee = f; break; }
+        }
+    }
+    if (callee && callee->param_types) {
+        int s1 = 0, s2 = 0, s3 = 0, s4 = 0;
+        for (Iter pit = list_iter(callee->param_types); !iter_end(pit);) {
+            Ctype* pt = iter_next(&pit);
+            int sz = pt ? c51_abi_type_size(pt) : 2;
+            if (sz == 1) {
+                static const int r1[] = {7, 5, 3};
+                if (s1 < 3) mask |= 1u << r1[s1];
+                else return 0xFF;
+                s1++;
+            } else if (sz == 2) {
+                static const int rh[] = {6, 4, 2};
+                static const int rl[] = {7, 5, 3};
+                if (s2 < 3) mask |= (1u << rh[s2]) | (1u << rl[s2]);
+                else return 0xFF;
+                s2++;
+            } else {
+                return 0xFF;
+            }
+        }
+    } else {
+        /* 无 param_types 信息: 按参数个数保守占用 R4-R7/R2-R3 */
+        int nargs = ins->args ? ins->args->len : 0;
+        if (nargs > 0) mask |= 0xC0;
+        if (nargs > 1) mask |= 0x30;
+        if (nargs > 2) mask |= 0x0C;
+        if (nargs > 3) return 0xFF;
+    }
+    return mask;
+}
+
+static unsigned int interval_call_clobber_mask(Func* func, C51GenContext* genctx, int start, int end) {
     unsigned int mask = 0;
     if (!func || end <= start) return 0;
 
@@ -502,7 +634,7 @@ static unsigned int interval_call_clobber_mask(Func* func, int start, int end) {
 
                 if (instr_idx > start && instr_idx < end) {
                     if (ins->op == IROP_CALL) {
-                        mask |= 0xFF;
+                        mask |= c51_call_instr_clobber(genctx, func, ins);
                     } else if (ins->op == IROP_MUL) {
                         int op_size = ins->type ? c51_abi_type_size(ins->type) : 1;
                         if (op_size >= 3) mask |= 0xFF;
@@ -522,8 +654,8 @@ static unsigned int interval_call_clobber_mask(Func* func, int start, int end) {
     return mask;
 }
 
-static bool interval_crosses_call(Func* func, int start, int end) {
-    return interval_call_clobber_mask(func, start, end) != 0;
+static bool interval_crosses_call(Func* func, C51GenContext* genctx, int start, int end) {
+    return interval_call_clobber_mask(func, genctx, start, end) != 0;
 }
 
 static bool interval_reg_range_clobbered(unsigned int clobber, int reg, int size) {
@@ -648,7 +780,10 @@ static bool relocate_interval_for_coalesce(LinearScanContext* lsc, C51GenContext
         for (int ri = 0; ri < other->size && other->reg + ri < 8; ri++)
             busy[other->reg + ri] = true;
     }
-    for (int r = k_temp_reg_min; r + o->size - 1 <= k_temp_reg_max; r++) {
+    const int* rorder = alloc_order_for_interval(o);
+    for (int oi = 0; oi < 8; oi++) {
+        int r = rorder[oi];
+        if (r < k_temp_reg_min || r + o->size - 1 > k_temp_reg_max) continue;
         bool ok = true;
         for (int ri = 0; ri < o->size; ri++) {
             if (r + ri < 0 || r + ri >= 8 || busy[r + ri]) { ok = false; break; }
@@ -856,7 +991,7 @@ static void second_pass_allocate_spills(LinearScanContext* lsc, C51GenContext* g
         if (iv->is_param) continue;
         unsigned int clobber_mask = 0;
         if (genctx && genctx->current_func)
-            clobber_mask = interval_call_clobber_mask(genctx->current_func, iv->start, iv->end);
+            clobber_mask = interval_call_clobber_mask(genctx->current_func, genctx, iv->start, iv->end);
         if (iv->size <= 0 || iv->size > 8) continue;
 
         /* Build a bitmask of registers that conflict with this interval */
@@ -877,8 +1012,11 @@ static void second_pass_allocate_spills(LinearScanContext* lsc, C51GenContext* g
         }
 
         /* Try to find a free register slot */
-        for (int r = k_temp_reg_min; r <= k_temp_reg_max; r++) {
-            if (r + iv->size - 1 > k_temp_reg_max) break;
+        const int* sorder = alloc_order_for_interval(iv);
+        for (int oi = 0; oi < 8; oi++) {
+            int r = sorder[oi];
+            if (r < k_temp_reg_min) continue;
+            if (r + iv->size - 1 > k_temp_reg_max) continue;
             if (interval_reg_range_clobbered(clobber_mask, r, iv->size)) continue;
             bool ok = true;
             for (int ri = 0; ri < iv->size; ri++) {
@@ -950,7 +1088,7 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
         if (interval->is_param) {
             unsigned int clobber_mask = 0;
             if (genctx && genctx->current_func) {
-                clobber_mask = interval_call_clobber_mask(genctx->current_func, interval->start, interval->end);
+                clobber_mask = interval_call_clobber_mask(genctx->current_func, genctx, interval->start, interval->end);
             }
 
             char* key = int_to_key(interval->val);
@@ -1004,7 +1142,7 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
 
         unsigned int clobber_mask = 0;
         if (genctx && genctx->current_func) {
-            clobber_mask = interval_call_clobber_mask(genctx->current_func, interval->start, interval->end);
+            clobber_mask = interval_call_clobber_mask(genctx->current_func, genctx, interval->start, interval->end);
         }
 
         /* Attempt register allocation.
@@ -1024,7 +1162,38 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
                         fprintf(stderr, "    active_regs[R%d]=v%d end=%d\n", rr, lsc->active_regs[rr], lsc->active_reg_end[rr]);
                 }
             }
-            for (int r = k_temp_reg_min; r <= max_r; r++) {
+            /* 调用返回值优先分配 R6:R7 (或 R7), 避免调用后 MOV 拷贝 */
+            bool prefer_ret = false;
+            int prefer_r = -1;
+            if (genctx && genctx->current_func) {
+                Instr* d = find_def_instr_in_func(genctx->current_func, interval->val);
+                if (d && d->op == IROP_CALL) {
+                    if (interval->size == 2) { prefer_ret = true; prefer_r = 6; }
+                    else if (interval->size == 1) { prefer_ret = true; prefer_r = 7; }
+                } else if (d && (d->op == IROP_MUL || d->op == IROP_DIV || d->op == IROP_MOD) &&
+                           interval->size == 2) {
+                    /* ABI 结果寄存器: MUL/DIV -> R6:R7, MOD -> R4:R5 */
+                    prefer_ret = true;
+                    prefer_r = (d->op == IROP_MOD) ? 4 : 6;
+                }
+            }
+            if (prefer_ret && prefer_r >= 0) {
+                int r = prefer_r;
+                if (r >= k_temp_reg_min && r <= max_r &&
+                    !(interval->size == 2 && (r & 1)) &&
+                    !interval_reg_range_clobbered(clobber_mask, r, interval->size) &&
+                    interval_fits_regs(lsc, r, interval->size, interval->start)) {
+                    occupy_interval_regs(lsc, interval, r);
+                    allocated = true;
+                }
+            }
+            const int* aorder = alloc_order_for_interval(interval);
+            for (int oi = 0; !allocated && oi < 8; oi++) {
+                int r = aorder[oi];
+                if (r < k_temp_reg_min || r > max_r) continue;
+                if (interval->size == 2 && (r & 1)) continue;
+                if (interval->size == 3 && (r & 1)) continue;
+                if (interval->size == 4 && r != 0 && r != 4) continue;
                 if (interval_reg_range_clobbered(clobber_mask, r, interval->size)) continue;
                 if (!interval_fits_regs(lsc, r, interval->size, interval->start)) continue;
                 occupy_interval_regs(lsc, interval, r);
@@ -1159,6 +1328,54 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
      * ============================================================ */
     for (int round = 0; round < 3; round++) {
         coalesce_phi_registers(lsc, genctx);
+    /* phi 合并后可能释放了 R2-R7: 把仍在 R0:R1 的长期 16 位值(连同共享该
+     * 寄存器的 phi 归并组)整体迁出, 让 R0/R1 留给 @R0/@R1 间接寻址。 */
+    {
+        static const int pair_cands[3] = {4, 2, 6};
+        for (int ci = 0; ci < 3; ci++) {
+            int new_r = pair_cands[ci];
+            bool any = false;
+            for (int i = 0; i < lsc->interval_count; i++) {
+                LiveInterval* iv = &lsc->intervals[i];
+                if (iv->reg != 0 || iv->size != 2) continue;
+                if ((iv->end - iv->start) <= 3) continue;
+                any = true;
+                break;
+            }
+            if (!any) continue;
+            bool ok = true;
+            for (int i = 0; i < lsc->interval_count && ok; i++) {
+                LiveInterval* iv = &lsc->intervals[i];
+                if (iv->reg != 0 || iv->size != 2) continue;
+                for (int j = 0; j < lsc->interval_count && ok; j++) {
+                    LiveInterval* other = &lsc->intervals[j];
+                    if (j == i || other->val <= 0) continue;
+                    if (other->reg == 0 && other->size == 2) continue;
+                    if (other->reg < 0 || other->reg == SPILL_REG) continue;
+                    bool uses_new = false;
+                    for (int ri = 0; ri < other->size; ri++) {
+                        int rr = other->reg + ri;
+                        if (rr == new_r || rr == new_r + 1) { uses_new = true; break; }
+                    }
+                    if (!uses_new) continue;
+                    if (other->end <= iv->start || other->start >= iv->end) continue;
+                    ok = false; break;
+                }
+            }
+            if (!ok) continue;
+            for (int i = 0; i < lsc->interval_count; i++) {
+                LiveInterval* iv = &lsc->intervals[i];
+                if (iv->reg != 0 || iv->size != 2) continue;
+                iv->reg = new_r;
+                if (genctx && genctx->value_to_reg && iv->val > 0) {
+                    char* k = int_to_key(iv->val);
+                    int* rp = malloc(sizeof(int));
+                    if (rp) { *rp = new_r; dict_put(genctx->value_to_reg, k, rp); }
+                }
+            }
+            break;
+        }
+    }
         second_pass_allocate_spills(lsc, genctx);
     }
 
@@ -1189,6 +1406,8 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
             sizeof(int) * genctx->linscan_iv_cap);
         genctx->linscan_iv_size = realloc(genctx->linscan_iv_size,
             sizeof(int) * genctx->linscan_iv_cap);
+        genctx->linscan_iv_val = realloc(genctx->linscan_iv_val,
+            sizeof(int) * genctx->linscan_iv_cap);
     }
     genctx->linscan_iv_count = lsc->interval_count;
     for (int i = 0; i < lsc->interval_count; i++) {
@@ -1196,6 +1415,7 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
         genctx->linscan_iv_end[i] = lsc->intervals[i].end;
         genctx->linscan_iv_reg[i] = lsc->intervals[i].reg;
         genctx->linscan_iv_size[i] = lsc->intervals[i].size;
+        genctx->linscan_iv_val[i] = lsc->intervals[i].val;
     }
 }
 int alloc_reg_for_value(ISelContext* isel, ValueName val, int size) {

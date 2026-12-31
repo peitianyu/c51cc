@@ -1357,8 +1357,9 @@ static int encode_mov(EncodeState *state, const InstrView *view, unsigned char *
 			return view->size;
 		}
 		if (src_reg >= 0) {
-			out[view->pc - state->start_offset] = 0xE8 + src_reg;
-			out[view->pc - state->start_offset + 1] = 0xF8 + reg;
+			/* MOV Rn, Rm -> MOV direct(n), Rm (单条 2 字节指令, 而非两条 1 字节) */
+			out[view->pc - state->start_offset] = 0x88 + src_reg;
+			out[view->pc - state->start_offset + 1] = (unsigned char)reg;
 			return view->size;
 		}
 		if (is_immediate(view->arg2)) {

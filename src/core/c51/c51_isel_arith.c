@@ -149,6 +149,33 @@ void emit_const(ISelContext* isel, Instr* ins, Instr* next) {
     }
 }
 
+static bool c51_add_only_byte_store(ISelContext* isel, Instr* ins, Instr* next) {
+    if (!isel || !isel->ctx || !isel->ctx->current_func || !ins || !next) return false;
+    if (next->op != IROP_STORE || !next->args || next->args->len < 2) return false;
+    if (!next->mem_type || c51_abi_type_size(next->mem_type) != 1) return false;
+    ValueName sv = *(ValueName*)list_get(next->args, 1);
+    if (sv != ins->dest) return false;
+    Func* f = isel->ctx->current_func;
+    int uses = 0;
+    for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+        Block* b = iter_next(&bit);
+        if (!b) continue;
+        for (int pass = 0; pass < 2; pass++) {
+            List* lst = (pass == 0) ? b->phis : b->instrs;
+            if (!lst) continue;
+            for (Iter it = list_iter(lst); !iter_end(it);) {
+                Instr* u = iter_next(&it);
+                if (!u || !u->args) continue;
+                for (int ai = 0; ai < u->args->len; ai++) {
+                    ValueName av = *(ValueName*)list_get(u->args, ai);
+                    if (av == ins->dest) uses++;
+                }
+            }
+        }
+    }
+    return uses == 1;
+}
+
 void emit_add(ISelContext* isel, Instr* ins, Instr* next) {
     ValueName src1 = get_src1_value(ins);
     Ctype* src1_type = get_value_type(isel, src1);
@@ -384,6 +411,20 @@ void emit_add(ISelContext* isel, Instr* ins, Instr* next) {
         }
     }
 
+    /* 8-bit +/-1 常量: 直接用 INC/DEC Rn, 避免 MOV A,Rn; INC A; MOV Rn,A 三步 */
+    if (!direct_spill_write && !(next && next->op == IROP_RET) &&
+        size == 1 && src2_is_imm && phys_dst_reg >= 0 &&
+        (((int)(imm_val & 0xFF)) == 1 || ((int)(imm_val & 0xFF)) == 255)) {
+        int imm_low = (int)(imm_val & 0xFF);
+        const char* d = isel_reg_name(phys_dst_reg);
+        const char* s1 = isel_get_lo_reg(isel, src1);
+        if (!s1 || strcmp(s1, d) != 0) emit_mov(isel, d, s1, ins);
+        isel_emit(isel, imm_low == 1 ? "INC" : "DEC", d, NULL, NULL);
+        store_spilled_dest_if_needed(isel, ins->dest, phys_dst_reg, size, ins);
+        if (temp_result) free_temp_reg(isel, phys_dst_reg, size);
+        return;
+    }
+
     /* 延迟解析 src1_lo: 若 src1 是 XDATA 溢出槽, isel_get_lo_reg 会发射 MOVX
      * 载入 A; 必须在 src2->B 预载之后执行, 否则 A 会被覆盖。 */
     const char* src1_lo = isel_get_lo_reg(isel, src1);
@@ -427,7 +468,8 @@ void emit_add(ISelContext* isel, Instr* ins, Instr* next) {
         emit_mov(isel, dst_lo, "A", NULL);
     }
 
-    if (size == 2) {
+    bool add_low_only = (size == 2) && c51_add_only_byte_store(isel, ins, next);
+    if (size == 2 && !add_low_only) {
         const char* dst_hi = direct_spill_write ? NULL : isel_reg_name(phys_dst_reg);
 
         if (src1_size == 2) {
@@ -477,7 +519,7 @@ void emit_add(ISelContext* isel, Instr* ins, Instr* next) {
     }
 
     if (!direct_spill_write) {
-        store_spilled_dest_if_needed(isel, ins->dest, phys_dst_reg, size, ins);
+        store_spilled_dest_if_needed(isel, ins->dest, phys_dst_reg, add_low_only ? 1 : size, ins);
     }
 
     if (src1_hi_tmp >= 0) free_temp_reg(isel, src1_hi_tmp, 1);
@@ -1078,30 +1120,46 @@ void emit_mul(ISelContext* isel, Instr* ins, Instr* next) {
         // alloc_dest_reg may return a single-byte reg index; ensure it's the hi byte of a pair
         if (dst_reg > 6) dst_reg = 6;  // clamp to valid 16-bit pair start
 
-        /* 两个参数源统一并行搬运到 ABI 寄存器 (R6:R7 / R4:R5),
-         * 避免先搬一个覆盖另一个的源 (62_power b 重载到 R6 后被 a 覆盖)。 */
+        /* 16 位乘法满足交换律: 可选择把 a 或 b 放到 R6:R7, 另一个放 R4:R5,
+         * 以最少搬运次数为准 (例如乘积 phi 已在 R4:R5 时保留原地)。 */
+        bool swap_ab = false;
+        if (!a_is_const && !b_is_const) {
+            int cost_a6 = ((a_reg != 6) ? 2 : 0) + ((b_reg != 4) ? 2 : 0);
+            int cost_b6 = ((b_reg != 6) ? 2 : 0) + ((a_reg != 4) ? 2 : 0);
+            if (cost_b6 < cost_a6) swap_ab = true;
+        }
+        ValueName op_hi = swap_ab ? b : a;
+        ValueName op_lo = swap_ab ? a : b;
+        bool hi_is_const = swap_ab ? b_is_const : a_is_const;
+        bool lo_is_const = swap_ab ? a_is_const : b_is_const;
+        int hi_reg = swap_ab ? b_reg : a_reg;
+        int lo_reg = swap_ab ? a_reg : b_reg;
+        int64_t hi_imm = swap_ab ? b_imm : a_imm;
+        int64_t lo_imm = swap_ab ? a_imm : b_imm;
+        (void)op_hi; (void)op_lo;
+
         RegMove mulmoves[4];
         int nmv = 0;
-        if (!a_is_const) {
-            mulmoves[nmv++] = (RegMove){.dst = 6, .src = a_reg};
-            mulmoves[nmv++] = (RegMove){.dst = 7, .src = a_reg + 1};
+        if (!hi_is_const) {
+            mulmoves[nmv++] = (RegMove){.dst = 6, .src = hi_reg};
+            mulmoves[nmv++] = (RegMove){.dst = 7, .src = hi_reg + 1};
         }
-        if (!b_is_const) {
-            mulmoves[nmv++] = (RegMove){.dst = 4, .src = b_reg};
-            mulmoves[nmv++] = (RegMove){.dst = 5, .src = b_reg + 1};
+        if (!lo_is_const) {
+            mulmoves[nmv++] = (RegMove){.dst = 4, .src = lo_reg};
+            mulmoves[nmv++] = (RegMove){.dst = 5, .src = lo_reg + 1};
         }
         if (nmv > 0) emit_parallel_reg_moves(isel, mulmoves, nmv, ins);
-        if (a_is_const) {
+        if (hi_is_const) {
             char imm_hi[20], imm_lo[20];
-            snprintf(imm_hi, sizeof(imm_hi), "#%d", (int)((a_imm >> 8) & 0xFF));
-            snprintf(imm_lo, sizeof(imm_lo), "#%d", (int)(a_imm & 0xFF));
+            snprintf(imm_hi, sizeof(imm_hi), "#%d", (int)((hi_imm >> 8) & 0xFF));
+            snprintf(imm_lo, sizeof(imm_lo), "#%d", (int)(hi_imm & 0xFF));
             emit_mov(isel, "R6", imm_hi, ins);
             emit_mov(isel, "R7", imm_lo, NULL);
         }
-        if (b_is_const) {
+        if (lo_is_const) {
             char imm_hi[20], imm_lo[20];
-            snprintf(imm_hi, sizeof(imm_hi), "#%d", (int)((b_imm >> 8) & 0xFF));
-            snprintf(imm_lo, sizeof(imm_lo), "#%d", (int)(b_imm & 0xFF));
+            snprintf(imm_hi, sizeof(imm_hi), "#%d", (int)((lo_imm >> 8) & 0xFF));
+            snprintf(imm_lo, sizeof(imm_lo), "#%d", (int)(lo_imm & 0xFF));
             emit_mov(isel, "R4", imm_hi, NULL);
             emit_mov(isel, "R5", imm_lo, NULL);
         }
@@ -1123,6 +1181,56 @@ void emit_mul(ISelContext* isel, Instr* ins, Instr* next) {
         store_spilled_dest_if_needed(isel, ins->dest, dst_reg, size, ins);
         return;
     }
+}
+
+
+/* 收集把一个 16 位值装入目标寄存器对 (hi_dst, lo_dst) 的搬运。
+ * 供 div/mul 等 ABI 调用把多个操作数合并为一次并行搬运, 避免
+ * 一个操作数的目标寄存器覆盖另一个操作数尚待读取的源寄存器。 */
+static void div_collect_load16(ISelContext* isel, ValueName val, int hi_dst, int lo_dst,
+                               bool force_imm, int64_t force_imm_val,
+                               RegMove* mv, int* nmv, Instr* ins) {
+    int64_t imm = 0;
+    bool is_const = force_imm || (val > 0 && try_get_value_const(isel, val, &imm));
+    if (force_imm) imm = force_imm_val;
+    if (is_const) {
+        mv[*nmv].dst = hi_dst; mv[*nmv].src = IMM_REG;
+        mv[*nmv].imm = (int)((imm >> 8) & 0xFF);
+        (*nmv)++;
+        mv[*nmv].dst = lo_dst; mv[*nmv].src = IMM_REG;
+        mv[*nmv].imm = (int)(imm & 0xFF);
+        (*nmv)++;
+        return;
+    }
+    if (val > 0 && isel_value_is_spilled(isel, val) && isel->ctx) {
+        char* key = int_to_key(val);
+        const char* sym = NULL;
+        if (isel->ctx->value_to_spill)
+            sym = (const char*)dict_get(isel->ctx->value_to_spill, key);
+        if (!sym && isel->ctx->value_to_addr)
+            sym = (const char*)dict_get(isel->ctx->value_to_addr, key);
+        free(key);
+        if (sym) {
+            mv[*nmv].dst = hi_dst; mv[*nmv].src = XSYM_REG;
+            mv[*nmv].imm = 1;
+            snprintf(mv[*nmv].opnd, sizeof(mv[*nmv].opnd), "%s", sym);
+            (*nmv)++;
+            mv[*nmv].dst = lo_dst; mv[*nmv].src = XSYM_REG;
+            mv[*nmv].imm = 0;
+            snprintf(mv[*nmv].opnd, sizeof(mv[*nmv].opnd), "%s", sym);
+            (*nmv)++;
+            return;
+        }
+    }
+    int reg = (val > 0) ? isel_get_value_reg(isel, val) : -1;
+    if (reg < 0) {
+        reg = isel_reload_spill(isel, val, 2, ins);
+        if (reg < 0) reg = 0;
+    }
+    mv[*nmv].dst = hi_dst; mv[*nmv].src = reg; mv[*nmv].imm = 0;
+    (*nmv)++;
+    mv[*nmv].dst = lo_dst; mv[*nmv].src = reg + 1; mv[*nmv].imm = 0;
+    (*nmv)++;
 }
 
 void emit_div_mod(ISelContext* isel, Instr* ins, bool want_mod) {
@@ -1297,118 +1405,34 @@ void emit_div_mod(ISelContext* isel, Instr* ins, bool want_mod) {
         store_spilled_dest_if_needed(isel, ins->dest, dst_reg, size, ins);
         return;
     } else if (size == 2) {
-        // Helper: load a 16-bit value (const or register) into a target reg pair (hi_reg, lo_reg).
-        // Uses MOV Rn,#imm for constants or parallel reg moves for registers.
-        // Note: emit_comment is just the ins annotation; pass NULL if not needed.
-        #define LOAD16_INTO_REGS(val_name, hi_dst, lo_dst, annotation)  \
-        do { \
-            int64_t _imm = 0; \
-            if (try_get_value_const(isel, (val_name), &_imm)) { \
-                char _buf_hi[20], _buf_lo[20]; \
-                snprintf(_buf_hi, sizeof(_buf_hi), "#%d", (int)((_imm >> 8) & 0xFF)); \
-                snprintf(_buf_lo, sizeof(_buf_lo), "#%d", (int)(_imm & 0xFF)); \
-                isel_emit(isel, "MOV", isel_reg_name(hi_dst), _buf_hi, (annotation)); \
-                isel_emit(isel, "MOV", isel_reg_name(lo_dst), _buf_lo, NULL); \
-            } else { \
-                bool _loaded = false; \
-                if (isel_value_is_spilled(isel, (val_name)) && isel->ctx) { \
-                    char* _key = int_to_key((val_name)); \
-                    const char* _sym = NULL; \
-                    if (isel->ctx->value_to_spill) _sym = (const char*)dict_get(isel->ctx->value_to_spill, _key); \
-                    if (!_sym && isel->ctx->value_to_addr) _sym = (const char*)dict_get(isel->ctx->value_to_addr, _key); \
-                    free(_key); \
-                    if (_sym) { \
-                        emit_load_symbol_byte(isel, _sym, 0, isel_reg_name(lo_dst), (annotation) ? ins : NULL); \
-                        emit_load_symbol_byte(isel, _sym, 1, isel_reg_name(hi_dst), NULL); \
-                        _loaded = true; \
-                    } \
-                } \
-                if (!_loaded) { \
-                    int _reg = isel_get_value_reg(isel, (val_name)); \
-                    if (_reg < 0) { \
-                        _reg = isel_reload_spill(isel, (val_name), 2, ins); \
-                        if (_reg < 0) _reg = 0; \
-                    } \
-                    RegMove _mv[2] = {{.dst = (hi_dst), .src = _reg}, {.dst = (lo_dst), .src = _reg + 1}}; \
-                    emit_parallel_reg_moves(isel, _mv, 2, (annotation) ? ins : NULL); \
-                } \
-            } \
-        } while(0)
-
-        if (!is_unsigned) {
-            // signed 16-bit div/mod: use Keil runtime ?C?SIDIV
-            // num -> R6:R7, den -> R4:R5; quotient R6:R7, remainder R4:R5
-
-            int64_t den_imm = 0;
-            // den can be a constant as IROP_CONST (try_get_value_const) OR
-            // as an inline immediate on the div instruction (is_imm_operand).
-            bool den_is_const = try_get_value_const(isel, den, &den_imm)
-                             || is_imm_operand(ins, &den_imm);
-            LOAD16_INTO_REGS(num, 6, 7, instr_to_ssa_str(ins));
-
-            if (den_is_const) {
-                char buf_hi[20], buf_lo[20];
-                snprintf(buf_hi, sizeof(buf_hi), "#%d", (int)((den_imm >> 8) & 0xFF));
-                snprintf(buf_lo, sizeof(buf_lo), "#%d", (int)(den_imm & 0xFF));
-                isel_emit(isel, "MOV", "R4", buf_hi, NULL);
-                isel_emit(isel, "MOV", "R5", buf_lo, NULL);
-            } else {
-                LOAD16_INTO_REGS(den, 4, 5, NULL);
-            }
-
-            isel_emit(isel, "LCALL", "?C?SIDIV", NULL, instr_to_ssa_str(ins));
-
-            // quotient in R6:R7, remainder in R4:R5
-            int result_base = want_mod ? 4 : 6;
-            if (dst_reg == SPILL_REG || dst_reg < 0) {
-                // Result is spilled: store directly from result regs to spill slot
-                isel_store_spill_from_reg(isel, ins->dest, result_base, size, ins);
-            } else {
-                if (dst_reg != result_base) {
-                    RegMove rmov[2] = {{.dst = dst_reg, .src = result_base}, {.dst = dst_reg + 1, .src = result_base + 1}};
-                    emit_parallel_reg_moves(isel, rmov, 2, ins);
-                }
-                store_spilled_dest_if_needed(isel, ins->dest, dst_reg, size, ins);
-            }
-            return;
-        }
-
-        // unsigned 16-bit division/mod: use Keil runtime ?C?UIDIV
-        // Convention: num -> R6:R7, den -> R4:R5
-        //   -> LCALL ?C?UIDIV -> quotient in R6:R7, remainder in R4:R5
+        // 16-bit div/mod: num -> R6:R7, den -> R4:R5 (一次并行搬运)
         {
             int64_t den_imm = 0;
             bool den_is_const = try_get_value_const(isel, den, &den_imm)
                              || is_imm_operand(ins, &den_imm);
-            LOAD16_INTO_REGS(num, 6, 7, instr_to_ssa_str(ins));
+            RegMove dmv[8];
+            int dnmv = 0;
+            div_collect_load16(isel, num, 6, 7, false, 0, dmv, &dnmv, ins);
+            div_collect_load16(isel, den, 4, 5, den_is_const, den_imm, dmv, &dnmv, ins);
+            emit_parallel_reg_moves(isel, dmv, dnmv, ins);
 
-            if (den_is_const) {
-                char buf_hi[20], buf_lo[20];
-                snprintf(buf_hi, sizeof(buf_hi), "#%d", (int)((den_imm >> 8) & 0xFF));
-                snprintf(buf_lo, sizeof(buf_lo), "#%d", (int)(den_imm & 0xFF));
-                isel_emit(isel, "MOV", "R4", buf_hi, NULL);
-                isel_emit(isel, "MOV", "R5", buf_lo, NULL);
-            } else {
-                LOAD16_INTO_REGS(den, 4, 5, NULL);
-            }
-
-            isel_emit(isel, "LCALL", "?C?UIDIV", NULL, instr_to_ssa_str(ins));
+            isel_emit(isel, "LCALL", is_unsigned ? "?C?UIDIV" : "?C?SIDIV",
+                      NULL, instr_to_ssa_str(ins));
 
             // quotient in R6:R7, remainder in R4:R5
             int result_base = want_mod ? 4 : 6;
             if (dst_reg == SPILL_REG || dst_reg < 0) {
-                // Result is spilled: store directly from result regs to spill slot
                 isel_store_spill_from_reg(isel, ins->dest, result_base, size, ins);
             } else {
                 if (dst_reg != result_base) {
-                    RegMove rmov[2] = {{.dst = dst_reg, .src = result_base}, {.dst = dst_reg + 1, .src = result_base + 1}};
+                    RegMove rmov[2] = {{.dst = dst_reg, .src = result_base},
+                                       {.dst = dst_reg + 1, .src = result_base + 1}};
                     emit_parallel_reg_moves(isel, rmov, 2, ins);
                 }
                 store_spilled_dest_if_needed(isel, ins->dest, dst_reg, size, ins);
             }
             return;
         }
-        #undef LOAD16_INTO_REGS
     }
 
     /* 32-bit (4-byte) DIV/MOD via Keil runtime:
@@ -1453,10 +1477,13 @@ void emit_div_mod(ISelContext* isel, Instr* ins, bool want_mod) {
 
         if (dst_reg < 0) dst_reg = result_base;
         if (dst_reg != result_base) {
+            RegMove rm[4];
             for (int k = 0; k < out_size; k++) {
-                RegMove rm = {.dst = dst_reg + k, .src = result_base + k};
-                emit_parallel_reg_moves(isel, &rm, 1, ins);
+                rm[k].dst = dst_reg + k;
+                rm[k].src = result_base + k;
+                rm[k].imm = 0;
             }
+            emit_parallel_reg_moves(isel, rm, out_size, ins);
         }
         store_spilled_dest_if_needed(isel, ins->dest, dst_reg, out_size, ins);
         return;
@@ -2218,6 +2245,20 @@ void emit_sub(ISelContext* isel, Instr* ins, Instr* next) {
             isel->reg_val[6] = ins->dest;
             isel->reg_val[7] = ins->dest;
         }
+        if (temp_result) free_temp_reg(isel, phys_dst_reg, size);
+        return;
+    }
+
+    /* 8-bit -1 常量: DEC Rn 直接写回 */
+    if (!direct_spill_write && !direct_to_ret && !(next && next->op == IROP_RET) &&
+        size == 1 && src2_is_imm && phys_dst_reg >= 0 &&
+        (((int)(imm_val & 0xFF)) == 1 || ((int)(imm_val & 0xFF)) == 255)) {
+        int imm_low = (int)(imm_val & 0xFF);
+        const char* d = isel_reg_name(phys_dst_reg);
+        const char* s1 = isel_get_lo_reg(isel, src1);
+        if (!s1 || strcmp(s1, d) != 0) emit_mov(isel, d, s1, ins);
+        isel_emit(isel, imm_low == 1 ? "DEC" : "INC", d, NULL, NULL);
+        store_spilled_dest_if_needed(isel, ins->dest, phys_dst_reg, size, ins);
         if (temp_result) free_temp_reg(isel, phys_dst_reg, size);
         return;
     }

@@ -932,6 +932,12 @@ static void format_ptr_spill_operand_xdata(ISelContext* isel, const char* psym, 
     c51_fmt_ref(out, out_size, psym, idx);
 }
 
+static bool resolve_dyn_offset_sym(ISelContext* isel, ValueName ptr,
+                                   const char** out_sym, ValueName* out_idx, int* out_scale);
+static bool resolve_const_offset_ptr_mem(ISelContext* isel, ValueName ptr,
+                                         ValueName* out_base, int* out_space, int* out_off);
+static void c51_mark_value_no_reg(ISelContext* isel, ValueName dest);
+
 static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueName ptr) {
     Ctype* ptr_type = get_value_type(isel, ptr);
     if (!ptr_type || ptr_type->type != CTYPE_PTR) return false;
@@ -939,11 +945,17 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
     int ptr_abi_size = c51_abi_type_size(ptr_type);
     int load_size = ins->type ? c51_abi_type_size(ins->type) : 1;
     if (load_size == 4) return emit_long_ptr_load(isel, ins, ptr, ptr_type, load_size);
-    int ptr_reg = isel_get_value_reg(isel, ptr);
+    const char* dyn_sym = NULL;
+    ValueName dyn_idx = 0;
+    int dyn_scale = 1;
+    bool dyn_mode = resolve_dyn_offset_sym(isel, ptr, &dyn_sym, &dyn_idx, &dyn_scale);
+    ValueName cbase = 0; int cspace = 0, coff = 0;
+    bool const_mode = !dyn_mode && resolve_const_offset_ptr_mem(isel, ptr, &cbase, &cspace, &coff);
+    int ptr_reg = (dyn_mode || const_mode) ? -2 : isel_get_value_reg(isel, ptr);
     char ptr_spill_lo[192], ptr_spill_hi[192];
     const char* ptr_mem_lo = NULL;
     const char* ptr_mem_hi = NULL;
-    if (ptr_reg == SPILL_REG) {
+    if (!dyn_mode && !const_mode && ptr_reg == SPILL_REG) {
         const char* psym = NULL;
         if (isel->ctx && isel->ctx->value_to_spill) {
             char* k = int_to_key(ptr);
@@ -961,9 +973,13 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
             ptr_reg = isel_reload_spill(isel, ptr, ptr_abi_size, ins);
         }
     }
-    if ((ptr_reg < 0 && !ptr_mem_lo) || load_size < 1 || load_size > 4) return false;
+    if (!dyn_mode && !const_mode && (ptr_reg < 0 && !ptr_mem_lo)) return false;
+    if (load_size < 1 || load_size > 4) return false;
 
-    int ptr_space = resolve_ptr_space(isel, ptr, ptr_type);
+    int ptr_space = dyn_mode
+        ? (get_symbol_section_kind(isel, dyn_sym) == SEC_IDATA ? 2 : 1)
+        : const_mode ? cspace : resolve_ptr_space(isel, ptr, ptr_type);
+    if (const_mode) ptr_abi_size = 2;
     int dst_reg = alloc_reg_for_value(isel, ins->dest, load_size);
     int phys_dst_reg = dst_reg;
     const char* dst_spill_sym = NULL;
@@ -1041,6 +1057,13 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
     if (ptr_abi_size == 1 || ptr_abi_size == 3 || ((ptr_space == 1 || ptr_space == 2 || ptr_space == 3) && ptr_abi_size == 2)) {
         int av_lo = (!dst_spill_sym && phys_dst_reg >= 0) ? phys_dst_reg : -1;
         int av_hi = (av_lo >= 0) ? (av_lo + (load_size > 0 ? load_size : 1) - 1) : -1;
+        if (dyn_mode && av_lo < 0) {
+            char idx_lo_tmp[192];
+            idx_lo_tmp[0] = 0;
+            resolve_value_byte_operand(isel, dyn_idx, 0, idx_lo_tmp, sizeof(idx_lo_tmp));
+            if (strcmp(idx_lo_tmp, "R0") == 0) { av_lo = 0; av_hi = 0; }
+            else if (strcmp(idx_lo_tmp, "R1") == 0) { av_lo = 1; av_hi = 1; }
+        }
         scratch_reg = alloc_indirect_scratch_reg_avoid(isel, &scratch_restore, av_lo, av_hi);
         scratch = (scratch_reg >= 0) ? isel_reg_name(scratch_reg) : "R0";
     }
@@ -1067,7 +1090,31 @@ static bool emit_load_from_pointer_value(ISelContext* isel, Instr* ins, ValueNam
         const char* ptr_hi = ptr_mem_hi ? ptr_mem_hi : isel_get_hi_reg(isel, ptr);
         if (ptr_space == 1 || ptr_space == 2 || ptr_space == 3) {
             char ref[16];
-            isel_emit(isel, "MOV", scratch, ptr_lo, NULL);
+            if (const_mode) {
+                char base_lo_buf[192];
+                base_lo_buf[0] = 0;
+                resolve_value_byte_operand(isel, cbase, 0, base_lo_buf, sizeof(base_lo_buf));
+                if (coff == 0) {
+                    emit_mov(isel, scratch, base_lo_buf, ins);
+                } else {
+                    emit_mov(isel, "A", base_lo_buf, ins);
+                    char imm_buf[16];
+                    snprintf(imm_buf, sizeof(imm_buf), "#%d", coff);
+                    isel_emit(isel, "ADD", "A", imm_buf, NULL);
+                    emit_mov(isel, scratch, "A", NULL);
+                }
+            } else if (dyn_mode) {
+                char idx_lo_buf[192];
+                idx_lo_buf[0] = 0;
+                resolve_value_byte_operand(isel, dyn_idx, 0, idx_lo_buf, sizeof(idx_lo_buf));
+                char imm_buf[256];
+                snprintf(imm_buf, sizeof(imm_buf), "#%s", dyn_sym);
+                emit_mov(isel, "A", imm_buf, ins);
+                isel_emit(isel, "ADD", "A", idx_lo_buf, NULL);
+                emit_mov(isel, scratch, "A", NULL);
+            } else {
+                isel_emit(isel, "MOV", scratch, ptr_lo, NULL);
+            }
             for (int b = 0; b < load_size; b++) {
                 if (b > 0) isel_emit(isel, "INC", scratch, NULL, NULL);
                 snprintf(ref, sizeof(ref), "@%s", scratch);
@@ -1226,6 +1273,12 @@ static void store_ptr_emit_byte(ISelContext* isel, const char* scratch, const ch
 static bool emit_store_to_pointer_value(ISelContext* isel, Instr* ins, ValueName ptr, ValueName val) {
     Ctype* ptr_type = get_value_type(isel, ptr);
     if (!ptr_type || ptr_type->type != CTYPE_PTR) return false;
+    const char* dyn_sym = NULL;
+    ValueName dyn_idx = 0;
+    int dyn_scale = 1;
+    bool dyn_mode = resolve_dyn_offset_sym(isel, ptr, &dyn_sym, &dyn_idx, &dyn_scale);
+    ValueName cbase = 0; int cspace = 0, coff = 0;
+    bool const_mode = !dyn_mode && resolve_const_offset_ptr_mem(isel, ptr, &cbase, &cspace, &coff);
 
     int ptr_abi_size = c51_abi_type_size(ptr_type);
     int store_size = ins->mem_type ? c51_abi_type_size(ins->mem_type)
@@ -1233,11 +1286,11 @@ static bool emit_store_to_pointer_value(ISelContext* isel, Instr* ins, ValueName
     if (store_size < 1) store_size = 1;
     if (store_size > 4) store_size = 4;
 
-    int ptr_reg = isel_get_value_reg(isel, ptr);
+    int ptr_reg = (dyn_mode || const_mode) ? -2 : isel_get_value_reg(isel, ptr);
     char ptr_spill_lo[192], ptr_spill_hi[192];
     const char* ptr_mem_lo = NULL;
     const char* ptr_mem_hi = NULL;
-    if (ptr_reg == SPILL_REG) {
+    if (!dyn_mode && !const_mode && ptr_reg == SPILL_REG) {
         const char* psym = NULL;
         if (isel->ctx && isel->ctx->value_to_spill) {
             char* k = int_to_key(ptr);
@@ -1255,9 +1308,12 @@ static bool emit_store_to_pointer_value(ISelContext* isel, Instr* ins, ValueName
             ptr_reg = isel_reload_spill(isel, ptr, ptr_abi_size, ins);
         }
     }
-    if (ptr_reg < 0 && !ptr_mem_lo) return false;
+    if (!dyn_mode && !const_mode && ptr_reg < 0 && !ptr_mem_lo) return false;
 
-    int ptr_space = resolve_ptr_space(isel, ptr, ptr_type);
+    int ptr_space = dyn_mode
+        ? (get_symbol_section_kind(isel, dyn_sym) == SEC_IDATA ? 2 : 1)
+        : const_mode ? cspace : resolve_ptr_space(isel, ptr, ptr_type);
+    if (const_mode) ptr_abi_size = 2;
 
     char vbytes[4][192];
     bool direct_byte = false;
@@ -1317,7 +1373,15 @@ static bool emit_store_to_pointer_value(ISelContext* isel, Instr* ins, ValueName
     const char* scratch_restore = NULL;
     if (ptr_abi_size == 1 || ptr_abi_size == 3 ||
         ((ptr_space == 1 || ptr_space == 2 || ptr_space == 3) && ptr_abi_size == 2)) {
-        scratch_reg = alloc_indirect_scratch_reg(isel, &scratch_restore);
+        int avoid_lo = -1, avoid_hi = -1;
+        if (dyn_mode) {
+            char idx_lo_tmp[192];
+            idx_lo_tmp[0] = 0;
+            resolve_value_byte_operand(isel, dyn_idx, 0, idx_lo_tmp, sizeof(idx_lo_tmp));
+            if (strcmp(idx_lo_tmp, "R0") == 0) { avoid_lo = 0; avoid_hi = 0; }
+            else if (strcmp(idx_lo_tmp, "R1") == 0) { avoid_lo = 1; avoid_hi = 1; }
+        }
+        scratch_reg = alloc_indirect_scratch_reg_avoid(isel, &scratch_restore, avoid_lo, avoid_hi);
         scratch = (scratch_reg >= 0) ? isel_reg_name(scratch_reg) : "R0";
     }
     char* ssa = instr_to_ssa_str(ins);
@@ -1341,7 +1405,31 @@ static bool emit_store_to_pointer_value(ISelContext* isel, Instr* ins, ValueName
         if (ptr_space == 6) { free(ssa); return false; }
 
         if (ptr_space == 1 || ptr_space == 2 || ptr_space == 3) {
-            isel_emit(isel, "MOV", scratch, ptr_lo, NULL);
+            if (const_mode) {
+                char base_lo_buf[192];
+                base_lo_buf[0] = 0;
+                resolve_value_byte_operand(isel, cbase, 0, base_lo_buf, sizeof(base_lo_buf));
+                if (coff == 0) {
+                    emit_mov(isel, scratch, base_lo_buf, ins);
+                } else {
+                    emit_mov(isel, "A", base_lo_buf, ins);
+                    char imm_buf[16];
+                    snprintf(imm_buf, sizeof(imm_buf), "#%d", coff);
+                    isel_emit(isel, "ADD", "A", imm_buf, NULL);
+                    emit_mov(isel, scratch, "A", NULL);
+                }
+            } else if (dyn_mode) {
+                char idx_lo_buf[192];
+                idx_lo_buf[0] = 0;
+                resolve_value_byte_operand(isel, dyn_idx, 0, idx_lo_buf, sizeof(idx_lo_buf));
+                char imm_buf[256];
+                snprintf(imm_buf, sizeof(imm_buf), "#%s", dyn_sym);
+                emit_mov(isel, "A", imm_buf, ins);
+                isel_emit(isel, "ADD", "A", idx_lo_buf, NULL);
+                emit_mov(isel, scratch, "A", NULL);
+            } else {
+                isel_emit(isel, "MOV", scratch, ptr_lo, NULL);
+            }
             for (int b = 0; b < store_size; b++) {
                 if (b > 0) isel_emit(isel, "INC", scratch, NULL, NULL);
                 store_ptr_emit_byte(isel, scratch, (ptr_space == 3) ? "pdata" : "data",
@@ -1728,6 +1816,28 @@ void emit_offset(ISelContext* isel, Instr* ins) {
         }
     }
 
+    /* 动态下标的 DATA/IDATA 数组指针: 若只用于 LOAD/STORE, 不物化指针值,
+     * 由 emit_load/emit_store 直接用 base+idx 计算低 8 位地址。 */
+    if (isel && isel->ctx && isel->ctx->current_func &&
+        offset_result_only_mem_use(isel, ins->dest)) {
+        const char* dsym = NULL;
+        ValueName didx = 0;
+        int dscale = 0;
+        if (resolve_dyn_offset_sym(isel, ins->dest, &dsym, &didx, &dscale)) {
+            c51_mark_value_no_reg(isel, ins->dest);
+            return;
+        }
+    }
+
+    if (isel && isel->ctx && isel->ctx->current_func &&
+        offset_result_only_mem_use(isel, ins->dest)) {
+        ValueName cbase = 0; int cspace = 0, coff = 0;
+        if (resolve_const_offset_ptr_mem(isel, ins->dest, &cbase, &cspace, &coff)) {
+            c51_mark_value_no_reg(isel, ins->dest);
+            return;
+        }
+    }
+
     int ptr_size = get_value_size(isel, ins->dest);
     if (ptr_size < 2) ptr_size = 2;
 
@@ -2047,6 +2157,152 @@ static bool resolve_direct_mem_symbol(ISelContext* isel, Instr* ins, ValueName p
         }
     }
     return false;
+}
+
+
+static int c51_instr_global_index(Func* f, Instr* target) {
+    if (!f || !f->blocks || !target) return -1;
+    int idx = 0;
+    for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+        Block* b = iter_next(&bit);
+        if (!b) continue;
+        for (int pass = 0; pass < 2; pass++) {
+            List* lst = (pass == 0) ? b->phis : b->instrs;
+            if (!lst) continue;
+            for (Iter it = list_iter(lst); !iter_end(it);) {
+                Instr* ins = iter_next(&it);
+                if (ins == target) return idx;
+                idx++;
+            }
+        }
+    }
+    return -1;
+}
+
+static void c51_mark_value_no_reg(ISelContext* isel, ValueName dest) {
+    if (!isel || !isel->ctx) return;
+    if (isel->ctx->value_to_reg) {
+        int* rp = malloc(sizeof(int));
+        if (rp) { *rp = -4; char* k = int_to_key(dest); dict_put(isel->ctx->value_to_reg, k, rp); }
+    }
+    if (isel->ctx->linscan_iv_val) {
+        for (int k = 0; k < isel->ctx->linscan_iv_count; k++) {
+            if (isel->ctx->linscan_iv_val[k] == dest)
+                isel->ctx->linscan_iv_reg[k] = -1;
+        }
+    }
+    for (int r = 0; r < 8; r++) {
+        if (isel->reg_val[r] == dest) { isel->reg_val[r] = -1; isel->reg_busy[r] = false; }
+    }
+}
+
+static bool resolve_const_offset_ptr_mem(ISelContext* isel, ValueName ptr,
+                                         ValueName* out_base, int* out_space, int* out_off) {
+    if (!isel || !isel->ctx || !isel->ctx->current_func || ptr <= 0) return false;
+    Func* f = isel->ctx->current_func;
+    Instr* def = find_def_instr_in_func(f, ptr);
+    if (!def || def->op != IROP_OFFSET || !def->args || def->args->len < 2) return false;
+    int64_t off = 0;
+    if (!offset_imm_const(isel, def, &off)) return false;
+    if (off < 0 || off > 255) return false;
+    ValueName base = *(ValueName*)list_get(def->args, 0);
+    if (base <= 0) return false;
+    Ctype* bt = get_value_type(isel, base);
+    if (!bt || bt->type != CTYPE_PTR) return false;
+    int bsz = c51_abi_type_size(bt);
+    if (bsz <= 0 || bsz > 2) return false;
+    int space = resolve_ptr_space(isel, base, bt);
+    if (space != 1 && space != 2 && space != 3) return false;
+    int base_reg = isel_get_value_reg(isel, base);
+    if (base_reg == ACC_REG || (base_reg < 0 && base_reg != SPILL_REG)) return false;
+    if (base_reg != SPILL_REG) {
+        C51GenContext* gctx = isel->ctx;
+        if (!gctx->linscan_iv_val || gctx->linscan_iv_count <= 0) return false;
+        int biv = -1;
+        for (int k = 0; k < gctx->linscan_iv_count; k++) {
+            if (gctx->linscan_iv_val[k] == base) { biv = k; break; }
+        }
+        if (biv < 0) return false;
+        bool saw = false;
+        for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+            Block* ub = iter_next(&bit);
+            if (!ub || !ub->instrs) continue;
+            for (Iter uit = list_iter(ub->instrs); !iter_end(uit);) {
+                Instr* u = iter_next(&uit);
+                if (!u || !u->args || u->args->len < 1) continue;
+                if ((u->op != IROP_LOAD && u->op != IROP_STORE)) continue;
+                ValueName a0 = *(ValueName*)list_get(u->args, 0);
+                if (a0 != ptr) continue;
+                saw = true;
+                int uidx = c51_instr_global_index(f, u);
+                if (uidx < 0 || gctx->linscan_iv_end[biv] < uidx) return false;
+            }
+        }
+        if (!saw) return false;
+    }
+    if (out_base) *out_base = base;
+    if (out_space) *out_space = space;
+    if (out_off) *out_off = (int)off;
+    return true;
+}
+
+/* 识别 OFFSET(ADDR(sym), 动态 idx, scale=1), 其中 sym 位于 DATA/IDATA。
+ * 这种指针只用于 LOAD/STORE 时可直接用低 8 位地址计算 (base+idx), 无需
+ * 物化 16 位指针值, 省去 MOV DPTR/MOV reg/ADD 等多条指令。 */
+static bool resolve_dyn_offset_sym(ISelContext* isel, ValueName ptr,
+                                   const char** out_sym, ValueName* out_idx, int* out_scale) {
+    if (!isel || !isel->ctx || !isel->ctx->current_func || ptr <= 0) return false;
+    Func* f = isel->ctx->current_func;
+    Instr* def = find_def_instr_in_func(f, ptr);
+    if (!def || def->op != IROP_OFFSET || !def->args || def->args->len < 2) return false;
+    int64_t idx_imm = 0;
+    if (offset_imm_const(isel, def, &idx_imm)) return false;
+    ValueName base = *(ValueName*)list_get(def->args, 0);
+    ValueName idx = *(ValueName*)list_get(def->args, 1);
+    if (idx <= 0) return false;
+    int idx_reg = isel_get_value_reg(isel, idx);
+    if (idx_reg == ACC_REG) return false;
+    int64_t idx_const = 0;
+    if (try_get_value_const(isel, idx, &idx_const)) return false;
+    if (idx_reg != SPILL_REG) {
+        if (idx_reg < 0) return false;
+        C51GenContext* gctx = isel->ctx;
+        if (!gctx->linscan_iv_val || gctx->linscan_iv_count <= 0) return false;
+        int idx_iv = -1;
+        for (int k = 0; k < gctx->linscan_iv_count; k++) {
+            if (gctx->linscan_iv_val[k] == idx) { idx_iv = k; break; }
+        }
+        if (idx_iv < 0) return false;
+        bool saw_user = false;
+        for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+            Block* ub = iter_next(&bit);
+            if (!ub || !ub->instrs) continue;
+            for (Iter uit = list_iter(ub->instrs); !iter_end(uit);) {
+                Instr* u = iter_next(&uit);
+                if (!u || !u->args || u->args->len < 1) continue;
+                if ((u->op != IROP_LOAD && u->op != IROP_STORE)) continue;
+                ValueName a0 = *(ValueName*)list_get(u->args, 0);
+                if (a0 != ptr) continue;
+                saw_user = true;
+                int uidx = c51_instr_global_index(f, u);
+                if (uidx < 0 || gctx->linscan_iv_end[idx_iv] < uidx) return false;
+            }
+        }
+        if (!saw_user) return false;
+    }
+    const char* sym = NULL;
+    int off = 0;
+    Instr* addr = NULL;
+    if (!c51_addr_value_to_sym(isel->ctx, f, base, &sym, &off, &addr, 0)) return false;
+    if (!sym || off != 0) return false;
+    SectionKind sec = get_symbol_section_kind(isel, sym);
+    if (sec != SEC_DATA && sec != SEC_IDATA) return false;
+    int scale = (int)(def->imm.ival ? def->imm.ival : 1);
+    if (scale != 1) return false;
+    if (out_sym) *out_sym = sym;
+    if (out_idx) *out_idx = idx;
+    if (out_scale) *out_scale = scale;
+    return true;
 }
 
 void emit_store(ISelContext* isel, Instr* ins) {

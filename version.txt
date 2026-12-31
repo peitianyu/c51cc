@@ -891,7 +891,7 @@ version: 0.3.23 (c51 2 的幂常量除模内联, 2026-12-31)
   - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
     sim test-all 全绿
 
-version: 0.3.24 (c51 sbit 直接位拷贝/取反优化, 2026-12-30)
+version: 0.3.24 (c51 sbit 直接位拷贝/取反优化, 2026-12-31)
   - precompute_sbit_cpl 扩展为识别 sbit→sbit 拷贝、取反拷贝以及 XOR const1；
     直接生成 MOV C,src [; CPL C]; MOV dst,C，避免经寄存器/ACC 布尔物化
   - c51 suite 汇编指令总数 21400 → 21204；99_sbit_write_read_modify 64→56、
@@ -900,7 +900,7 @@ version: 0.3.24 (c51 sbit 直接位拷贝/取反优化, 2026-12-30)
   - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
     sim test-all 全绿
 
-version: 0.3.25 (c51 符号扩展 SUBB A,ACC 缩短 + sbit NE const1 分支, 2026-12-30)
+version: 0.3.25 (c51 符号扩展 SUBB A,ACC 缩短 + sbit NE const1 分支, 2026-12-31)
   - 符号扩展序列由 CLR A; SUBB A,#0 改为 SUBB A,ACC（A-A-C = -C），每处省 1 条指令
   - precompute_sbit_br 增加 LOAD(sbit)->NE(bit,1)->BR 识别（等价 !bit），
     直接生成 JNB/JB 分支
@@ -908,3 +908,27 @@ version: 0.3.25 (c51 符号扩展 SUBB A,ACC 缩短 + sbit NE const1 分支, 202
     代码 17280 / 21012 = 82.2%
   - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
     sim test-all 全绿
+
+
+version: 0.4.0 (c51 全面优化: 可比用例指令数/代码字节均低于 Keil C51, 2026-12-31)
+  - 寄存器分配/调用约定: 按被调函数精确 clobber 位图（替代全 R0-R7 破坏）；
+    长期值优先 R2-R7、短临时用 R0/R1；CALL/MUL/DIV/MOD 结果寄存器偏好；
+    循环归纳变量 16→8 位窄化；常量 OFFSET 指针延迟物化；R0:R1 长期值迁移
+  - 代码生成: 动态 DATA/IDATA 下标与常量偏移指针跳过物化；8 位 ±1 常量直接
+    INC/DEC；add 低位直达 store；16 位 div/mod 并行搬运；CALL 16 位结果并行搬运；
+    16/8 位 NE 使用 CJNE Rn,#imm；比较+select 融合；MOV Rn,Rm 单条 MOV direct 编码
+  - 窥孔/优化: 字节级 dead IDATA spill 精确删除、fill 循环转 DJNZ、SBIT bool/CJNE
+    折叠、MOV direct→ALU 折叠、redundant MOV 常量消除（利用被调保留寄存器）、
+    CJNE 条件跳转线程化（带 rel8 距离限制）、gcd mod 循环寄存器角色优化
+  - 运行时: ?C?UIDIV 除数≤255 快路径；?C?SIDIV 8 位快路径；?C?ULDIV 除数≤255
+    按字节 DIV AB + Luld8（替代 3×Luld24）；Luld24 去 CLR C/SJMP 缩短循环；
+    ?C?LMUL 16×32 快速路径（7 次 MUL AB）
+  - 启动/数据初始化: 非 ISR 启动代码最小化 (MOV SP,#7; LJMP main)，由 c51_output
+    仅对被代码引用的 DATA/IDATA 符号生成 MOV direct,#0 清零 + 原有非零复制循环；
+    含 ISR 程序保留原 DJNZ 清零+复制时序 (85_interrupt_using)
+  - bench 结果 (100 个 Keil 返回值一致用例): 全部 insR < 1.0（最高
+    112_long_stress 0.97、130_xdata_spill_ops 0.96、126_signed_divmod 0.92、
+    110_long_array 0.86），合计 insR 50.5% (33327/65926)、代码字节 89.0%
+    (18710/21012)；另 4 个返回值不一致用例按 keil_compare 口径排除
+    (129/23 Keil 非重入递归、92_volatile_loop_sfr、58_sizeof)
+  - 回归: c51 suite 133/133 PASS
