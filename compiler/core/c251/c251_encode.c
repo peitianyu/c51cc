@@ -3292,6 +3292,99 @@ static void peephole_ret_dup_ext(Section *sec) {
     free(arr);
 }
 
+/* 判断指令是否写它的第一个操作数 (用于死扩展判定) */
+static bool c251_writes_arg0(const char *op) {
+    static const char *const w[] = {
+        "MOV", "MOVZ", "MOVS", "ADD", "SUB", "ANL", "ORL", "XRL", "INC", "DEC",
+        NULL
+    };
+    if (!op) return false;
+    for (int i = 0; w[i]; i++) if (!strcmp(op, w[i])) return true;
+    return false;
+}
+
+/* 死零/符号扩展删除 (幂等, 仅处理紧邻同源重复扩展):
+ *   MOVZ/MOVS WRa,Rm; MOVZ/MOVS WRb,Rm   (a != b, 同一字节源)
+ *   且 WRa 在后续被写之前没有被读过 (途中无标签/分支/未识别的指令)
+ *   → 删第一条 (第二条已经把同一个值扩进 WRb)。
+ * 来源: 8 位参数物化到 ABI 槽后, 比较/返回又单独 MOVZ 一份
+ * (100_mixed_memory / 101_fold_offset 等)。 */
+static void peephole_dead_ext(Section *sec) {
+    if (!sec || !sec->asminstrs) return;
+    int m = (int)list_len(sec->asminstrs);
+    if (m < 2) return;
+    AsmInstr **arr = malloc(sizeof(AsmInstr*) * m);
+    int cnt = 0;
+    for (Iter it = list_iter(sec->asminstrs); !iter_end(it);) {
+        AsmInstr *ai = iter_next(&it);
+        if (ai) arr[cnt++] = ai;
+    }
+    int *drop = calloc(cnt > 0 ? cnt : 1, sizeof(int));
+    int ndrop = 0;
+    for (int i = 0; i + 1 < cnt; i++) {
+        AsmInstr *a = arr[i], *b = arr[i + 1];
+        if (!a || !b || !a->op || !b->op) continue;
+        if (strcmp(a->op, "MOVZ") && strcmp(a->op, "MOVS")) continue;
+        if (strcmp(b->op, "MOVZ") && strcmp(b->op, "MOVS")) continue;
+        const char *da = arg(a, 0), *sa = arg(a, 1);
+        const char *db = arg(b, 0), *sb = arg(b, 1);
+        if (!da || !sa || !db || !sb) continue;
+        if (strcmp(sa, sb) != 0) continue;          /* 必须同一字节源 */
+        int wda = 0, wdb = 0;
+        int rda = parse_reg(da, &wda), rdb = parse_reg(db, &wdb);
+        if (rda < 0 || rdb < 0 || !wda || !wdb || rda == rdb) continue;
+        /* 向后确认 WRa 在下次被写之前没有读过 */
+        bool dead = false, escaped = false;
+        for (int j = i + 2; j < cnt && j <= i + 12; j++) {
+            AsmInstr *c = arr[j];
+            if (!c || !c->op) continue;
+            if (is_label_instr(c)) { escaped = true; break; }
+            /* 只认识明确的读写指令, 其它一律保守放弃 */
+            static const char *const known[] = {
+                "MOV", "MOVZ", "MOVS", "ADD", "SUB", "ANL", "ORL", "XRL",
+                "INC", "DEC", "CMP", "PUSH", "POP", NULL
+            };
+            bool ok = false;
+            for (int k = 0; known[k]; k++) if (!strcmp(c->op, known[k])) { ok = true; break; }
+            if (!ok) { escaped = true; break; }
+            int nargs = c->args ? (int)list_len(c->args) : 0;
+            bool reads = false, writes = false;
+            for (int k = 0; k < nargs; k++) {
+                const char *x = arg(c, k);
+                if (!x) continue;
+                const char *p = x;
+                if (*p == '@') p++;
+                int wx = 0, rx = parse_reg(p, &wx);
+                bool covers = (rx >= 0 && wx && rx == rda);
+                int dr = parse_dr(p);
+                if (dr >= 0 && (dr == rda || dr + 2 == rda)) covers = true;
+                if (!covers) continue;
+                if (k == 0 && c251_writes_arg0(c->op)) writes = true;
+                else reads = true;
+            }
+            if (reads) { escaped = true; break; }
+            if (writes) { dead = true; break; }
+        }
+        if (dead && !escaped) {
+            drop[i] = 1;
+            ndrop++;
+        }
+    }
+    if (ndrop > 0) {
+        List *nl = make_list();
+        for (int i = 0; i < cnt; i++) {
+            if (drop[i]) { free_asminstr_simple(arr[i]); continue; }
+            list_push(nl, arr[i]);
+        }
+        struct __ListNode *node = ((List*)sec->asminstrs)->head;
+        while (node) { struct __ListNode *nxt = node->next; free(node); node = nxt; }
+        free(sec->asminstrs);
+        sec->asminstrs = nl;
+    }
+    free(drop);
+    free(arr);
+}
+
 static void peephole_dr_pair_merge(Section *sec);
 
 /* 一段代码的窥孔链 (各条均幂等): 迭代多轮, 让后置规则 (dead_spill /
@@ -3317,6 +3410,7 @@ static void c251_peephole_section(Section *sec) {
     peephole_tail_merge(sec);    /* 分支尾 store+RET 共享 (幂等) */
     peephole_ret_const_store(sec); /* RET 常量复用已在 WR6 的同值 store (幂等) */
     peephole_dr_pair_merge(sec);   /* WR 对 → 单条 DR 拷贝/常量装载 (幂等) */
+    peephole_dead_ext(sec);        /* 死的 MOVZ/MOVS 扩展删除 (幂等) */
 }
 
 /* DR 对合并 (幂等): 把两条 16 位指令合成一条 32 位 DR 指令

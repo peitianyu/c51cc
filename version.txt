@@ -1099,7 +1099,12 @@ version: 0.5.0
         peephole_eliminate_temp_reg 检查源寄存器未被改写 (132);
         4 字节 LOAD 折叠路径避免覆盖活值寄存器
       * test: 92_volatile_loop_sfr 的 unsigned char 累加比较按 C 语义显式截断
+  - perf(c251): 新增 peephole_dead_ext —— 紧邻的同源重复扩展
+    MOVZ/MOVS WRa,Rm; MOVZ/MOVS WRb,Rm 且 WRa 在下次被写前未读 → 删前者
+    (c251 suite 15188 → 15180, Keil 占比 86.5% → 86.4%)
   - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106; c51 suite 135/135
     (-O1/-O2)、execute 105/105; -O0 c51 131/135 (余 101_fold_offset /
     118_struct_union_bitfield / 82_printf_chain / 86_sbit_expr 为既有 isel
-    寄存器分配问题, 待后续处理); run.py sim 5/5; quickstart 双后端 0x5C
+    寄存器分配问题: alloc_temp_reg 耗尽时返回 ACC_REG 把结果留在 A、
+    trunc 别名寄存器被后续 2 字节分配覆盖等, 待后续统一做"耗尽先溢出"兜底);
+    run.py sim 5/5; quickstart 双后端 0x5C
