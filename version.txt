@@ -1209,3 +1209,35 @@ version: 0.5.1 (后端窥孔 / 寄存器分配 / helper ABI 优化, -O0 全绿, 
         "Keil 不支持递归"造成的不可比项 (Keil 局部变量静态分配 → 返回错值 2/1),
         其余用例的差距仍是可优化空间 (c251: 32 位 ABI 参数/局部寄存器池过小;
         c51: 溢出槽往返与 helper 操作数搬运)
+
+version: 0.5.2 (后端尺寸优化第二轮: 32 位 STORE/参数家槽/除法结果/长比较, 2027-01-01)
+  - 起点: c251 15056 (85.8%) / c51 17409 (82.1%); 高于 Keil 的用例 c251 15 个、
+    c51 23 个 (绝对超出 c251 685B / c51 4381B)
+  - perf(c251): 折叠偏移地址的 32 位 STORE 用单条 MOV dir16,DRk —— store 走
+    @WR/折叠地址路径时, 值已在 DR 对且地址是绝对 (sym+off) → 直接
+    MOV (sym+off),DRk (4B), 省掉两条 16 位 MOV (8B) (Keil 同形 MOV out+8,DR4);
+    114_long_keil_abi 121.5% → 115.1%, 132_struct_value 114.6% → 109.3%
+  - perf: 未初始化的 volatile 局部变量不再生成清零 store (C 语义是不定值,
+    volatile 更是每次写都可见; Keil 同样不写) → c251 -24B, c51 -31B
+  - perf(c251): 32 位参数用高寄存器家槽 (DR24/DR28) 跨 helper 调用 ——
+      * 寄存器表扩到 16 槽 (WR0..WR30); 高寄存器只作 32 位参数家槽/pinned,
+        不进临时池 (251 字节寄存器字段只有 4 位 → 值被字节宽上下文使用时不搬)
+      * 有 helper/用户调用的函数把 32 位参数从 ABI 寄存器 (DR0/DR4, helper 会
+        破坏) 搬到 DR24/DR28 (helper 只碰 DR0/DR4/DR16/DR20) → 调用点免 PUSH/POP
+        与结果暂存 (Keil 同形 MOV DR24,DR0 / MOV DR28,DR4)
+      * helper 调用保存掩码 0xFF (低寄存器), 用户调用 0xFFFF; ISR/clobber 分析
+        同步到 16 槽 (32 字节寄存器)
+      → 114_long_keil_abi 113.8% → 109.6%; c251 -50B
+  - perf(c251): 32 位 div/mul 结果直接绑定在 ABI 结果 DR 上 (cov 为假且该对空闲
+    或占用者已死时), 省掉 MOV DRk,DRresdr (Keil 同形 LCALL ?C?SLDIV 后 CMP DR4,DR0)
+  - perf(c251): 相邻重复的自操作/拷贝指令删除 (peephole_dup_idem: XRL Rx,Rx /
+    SUB DRk,DRk / MOV dst,src 紧邻重复 → 删第二条)
+  - perf(c51): 有符号 long 比较的最高字节 XOR #128 偏置改用 B 寄存器 (省掉两次
+    scratch 往返 = 6 条指令/次比较) → c51 17378 → 17294
+  - 结论/现状 (keil_compare.py suite, 相对 Keil code=):
+      * c251: code 14773 / Keil 17538 = 84.2%; 指令数 25955 vs 391704 (6.6%)
+      * c51 : code 17294 / Keil 21207 = 81.5% (n=101); 指令数 33189 vs 66283 (50.1%)
+      * 高于 Keil code 的用例: c251 14 个 (绝对超出 685B → 483B),
+        c51 23 个 (绝对超出 4381B → 4297B)
+  - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106 (-O0/-O1/-O2);
+    c51 suite 135/135 (-O0/-O1/-O2)、execute 105/105 (-O0/-O1/-O2); sim 5/5
