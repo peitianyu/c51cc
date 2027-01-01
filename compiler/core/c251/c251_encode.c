@@ -3397,6 +3397,62 @@ static bool c251_writes_arg0(const char *op) {
     return false;
 }
 
+/* 从 from 起判断 WRa 是否"先被写或走到 RET 而未被读" (可跟一层分支目标,
+ * 深度上限 2 防止病态递归)。保守: 未知指令/找不到标签/超界 → false。 */
+static bool c251_reg_dead_from(AsmInstr **arr, int cnt, int from, int rda, int depth) {
+    for (int j = from; j < cnt && j <= from + 16; j++) {
+        AsmInstr *c = arr[j];
+        if (!c || !c->op) continue;
+        if (is_label_instr(c)) continue;
+        if (!strcmp(c->op, "RET") || !strcmp(c->op, "RETI")) return true;
+        static const char *const brs[] = {
+            "JE", "JNE", "SJMP", "LJMP", "JSG", "JSGE", "JSL", "JSLE",
+            "JC", "JNC", "JZ", "JNZ", "JB", "JNB", "JBC", NULL
+        };
+        bool isbr = false;
+        for (int k = 0; brs[k]; k++) if (!strcmp(c->op, brs[k])) { isbr = true; break; }
+        if (isbr) {
+            if (depth >= 2) return false;
+            const char *lbl = arg(c, 0);
+            if (!lbl) return false;
+            char lb[80]; snprintf(lb, sizeof(lb), "%s:", lbl);
+            int li = -1;
+            for (int q = j + 1; q < cnt; q++) {
+                AsmInstr *x = arr[q];
+                if (x && x->op && !strcmp(x->op, lb)) { li = q; break; }
+            }
+            if (li < 0) return false;
+            if (!c251_reg_dead_from(arr, cnt, li + 1, rda, depth + 1)) return false;
+            continue;   /* 继续检查 fallthrough 路径 */
+        }
+        static const char *const known[] = {
+            "MOV", "MOVZ", "MOVS", "ADD", "SUB", "ANL", "ORL", "XRL",
+            "INC", "DEC", "CMP", "PUSH", "POP", NULL
+        };
+        bool ok = false;
+        for (int k = 0; known[k]; k++) if (!strcmp(c->op, known[k])) { ok = true; break; }
+        if (!ok) return false;
+        int nargs = c->args ? (int)list_len(c->args) : 0;
+        bool reads = false, writes = false;
+        for (int k = 0; k < nargs; k++) {
+            const char *x = arg(c, k);
+            if (!x) continue;
+            const char *p = x;
+            if (*p == '@') p++;
+            int wx = 0, rx = parse_reg(p, &wx);
+            bool covers = (rx >= 0 && wx && rx == rda);
+            int dr = parse_dr(p);
+            if (dr >= 0 && (dr == rda || dr + 2 == rda)) covers = true;
+            if (!covers) continue;
+            if (k == 0 && c251_writes_arg0(c->op)) writes = true;
+            else reads = true;
+        }
+        if (reads) return false;
+        if (writes) return true;
+    }
+    return false;
+}
+
 /* 死零/符号扩展删除 (幂等, 仅处理紧邻同源重复扩展):
  *   MOVZ/MOVS WRa,Rm; MOVZ/MOVS WRb,Rm   (a != b, 同一字节源)
  *   且 WRa 在后续被写之前没有被读过 (途中无标签/分支/未识别的指令)
@@ -3427,39 +3483,9 @@ static void peephole_dead_ext(Section *sec) {
         int wda = 0, wdb = 0;
         int rda = parse_reg(da, &wda), rdb = parse_reg(db, &wdb);
         if (rda < 0 || rdb < 0 || !wda || !wdb || rda == rdb) continue;
-        /* 向后确认 WRa 在下次被写之前没有读过 */
-        bool dead = false, escaped = false;
-        for (int j = i + 2; j < cnt && j <= i + 12; j++) {
-            AsmInstr *c = arr[j];
-            if (!c || !c->op) continue;
-            if (is_label_instr(c)) { escaped = true; break; }
-            /* 只认识明确的读写指令, 其它一律保守放弃 */
-            static const char *const known[] = {
-                "MOV", "MOVZ", "MOVS", "ADD", "SUB", "ANL", "ORL", "XRL",
-                "INC", "DEC", "CMP", "PUSH", "POP", NULL
-            };
-            bool ok = false;
-            for (int k = 0; known[k]; k++) if (!strcmp(c->op, known[k])) { ok = true; break; }
-            if (!ok) { escaped = true; break; }
-            int nargs = c->args ? (int)list_len(c->args) : 0;
-            bool reads = false, writes = false;
-            for (int k = 0; k < nargs; k++) {
-                const char *x = arg(c, k);
-                if (!x) continue;
-                const char *p = x;
-                if (*p == '@') p++;
-                int wx = 0, rx = parse_reg(p, &wx);
-                bool covers = (rx >= 0 && wx && rx == rda);
-                int dr = parse_dr(p);
-                if (dr >= 0 && (dr == rda || dr + 2 == rda)) covers = true;
-                if (!covers) continue;
-                if (k == 0 && c251_writes_arg0(c->op)) writes = true;
-                else reads = true;
-            }
-            if (reads) { escaped = true; break; }
-            if (writes) { dead = true; break; }
-        }
-        if (dead && !escaped) {
+        /* 向后确认 WRa 在下次被写/返回之前没有被读过 (可跟一层分支目标) */
+        bool dead = c251_reg_dead_from(arr, cnt, i + 2, rda, 0);
+        if (dead) {
             drop[i] = 1;
             ndrop++;
         }
