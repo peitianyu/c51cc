@@ -1259,8 +1259,21 @@ version: 0.5.2 (后端尺寸优化第二轮: 32 位 STORE/参数家槽/除法结
   - 结论/现状 (keil_compare.py suite, 相对 Keil code=):
       * c251: code 14629 / Keil 17538 = 83.4%; 指令数 25838 vs 391704 (6.6%)
       * c51 : code 17230 / Keil 21207 = 81.2% (n=101); 指令数 33157 vs 66283 (50.0%)
-      * 高于 Keil code 的用例: c251 13 个 (绝对超出 685B → 367B),
-        c51 23 个 (绝对超出 4381B → 4233B)
+  - perf(c51): 字节→字符号扩展用 RLC A 取符号位 (1B) 代替 MOV C,ACC.7 (2B) ——
+    随后 SUBB A,ACC 得 0/0xFF 与 A 的值无关 (与 c51_isel_util.c 既有写法一致,
+    Keil 同款) → 41_union_basic 转为低于 Keil; c51 17230 → 17223
+  - perf(c51): __c51_lscr 只在程序可能出现 4 字节运算时预留 (c51_unit_needs_lscr),
+    递归软件栈指针单独按需预留 (HEX 尺寸不变 —— IDATA 的 DB 不在 HEX 里;
+    收益是空出 16B IRAM 给局部数组/溢出槽)
+  - 尝试并回退: c51 linscan 允许"上一值最后使用点 == 新值定义点"就地复用
+    (v_new = add v_old, x 用同一寄存器) —— -O1 省 ~97B, 但 -O0 的
+    44_complex_expr 生成 'undefined symbol #2' (内联立即数路径假定 dest 不与
+    操作数重叠), 需把 emit_add 的立即数/多操作数重叠路径补齐后再启用
+  - 结论/现状 (keil_compare.py suite, 相对 Keil code=):
+      * c251: code 14629 / Keil 17538 = 83.4%; 指令数 25838 vs 391704 (6.6%)
+      * c51 : code 17223 / Keil 21207 = 81.2% (n=101); 指令数 33157 vs 66283 (50.0%)
+      * 高于 Keil 的用例: c251 13 个 (绝对超出 685B → 367B),
+        c51 22 个 (绝对超出 4381B → 4227B)
       * 口径: c51 对比的是**生成的 HEX 字节数** (代码 + 写入 HEX 的常量/初值数据;
         IDATA/DATA 的 DB 初始化不在 HEX 里) 对 Keil 链接输出的 code= ——
         此前"c51 数字含 DB 数据"的说法已核实为误, 不再作为解释依据
