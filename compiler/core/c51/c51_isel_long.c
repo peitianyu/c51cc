@@ -1304,14 +1304,14 @@ static bool long_emit_cmp_fast(ISelContext* isel, Instr* ins, Instr* next,
             isel_emit(isel, "SUBB", "A", subb[i], NULL);
         }
         if (!is_unsigned) {
-            isel_emit(isel, "MOV", "A", minb[3], NULL);
-            isel_emit(isel, "XRL", "A", "#128", NULL);
-            isel_emit(isel, "MOV", s14, "A", NULL);
+            /* 最高字节就地 XOR #128 偏置到无符号域: 减数偏置 → B, 被减数偏置 → A,
+             * 再 SUBB A,B (省掉两次 scratch 往返 6 条指令) */
             isel_emit(isel, "MOV", "A", subb[3], NULL);
             isel_emit(isel, "XRL", "A", "#128", NULL);
-            isel_emit(isel, "MOV", s15, "A", NULL);
-            isel_emit(isel, "MOV", "A", s14, NULL);
-            isel_emit(isel, "SUBB", "A", s15, NULL);
+            isel_emit(isel, "MOV", "B", "A", NULL);
+            isel_emit(isel, "MOV", "A", minb[3], NULL);
+            isel_emit(isel, "XRL", "A", "#128", NULL);
+            isel_emit(isel, "SUBB", "A", "B", NULL);
         } else {
             isel_emit(isel, "MOV", "A", minb[3], NULL);
             isel_emit(isel, "SUBB", "A", subb[3], NULL);
@@ -1434,28 +1434,36 @@ void c51_long_emit_cmp(ISelContext* isel, Instr* ins, Instr* next,
             isel_emit(isel, "JNZ", l_true, NULL, NULL);
         }
     } else {
-        if (!is_unsigned) {
-            char r3[64], r7[64];
-            c51_long_scratch_ref(3, r3, sizeof(r3));
-            c51_long_scratch_ref(7, r7, sizeof(r7));
-            long_scratch_load_a(isel, 3, NULL);
-            isel_emit(isel, "XRL", "A", "#128", NULL);
-            long_scratch_store_a(isel, 3);
-            long_scratch_load_a(isel, 7, NULL);
-            isel_emit(isel, "XRL", "A", "#128", NULL);
-            long_scratch_store_a(isel, 7);
-            (void)r3;
-            (void)r7;
-        }
         bool swap = (kind == LCMP_GT || kind == LCMP_LE);
         int min_base = swap ? 4 : 0;
         int sub_base = swap ? 0 : 4;
         isel_emit(isel, "CLR", "C", NULL, NULL);
-        for (int i = 0; i < 4; i++) {
-            char sb[64];
-            c51_long_scratch_ref(sub_base + i, sb, sizeof(sb));
-            long_scratch_load_a(isel, min_base + i, NULL);
-            isel_emit(isel, "SUBB", "A", sb, NULL);
+        if (is_unsigned) {
+            for (int i = 0; i < 4; i++) {
+                char sb[64];
+                c51_long_scratch_ref(sub_base + i, sb, sizeof(sb));
+                long_scratch_load_a(isel, min_base + i, NULL);
+                isel_emit(isel, "SUBB", "A", sb, NULL);
+            }
+        } else {
+            /* 有符号: 低 3 字节照常相减; 最高字节就地 XOR #128 偏置到无符号域
+             * (用 B 暂存被减数, 免掉"写回 scratch 再读"的 6 条指令) */
+            for (int i = 0; i < 3; i++) {
+                char sb[64];
+                c51_long_scratch_ref(sub_base + i, sb, sizeof(sb));
+                long_scratch_load_a(isel, min_base + i, NULL);
+                isel_emit(isel, "SUBB", "A", sb, NULL);
+            }
+            {
+                char sb[64];
+                c51_long_scratch_ref(sub_base + 3, sb, sizeof(sb));
+                long_scratch_load_a(isel, sub_base + 3, NULL);
+                isel_emit(isel, "XRL", "A", "#128", NULL);
+                isel_emit(isel, "MOV", "B", "A", NULL);
+                long_scratch_load_a(isel, min_base + 3, NULL);
+                isel_emit(isel, "XRL", "A", "#128", NULL);
+                isel_emit(isel, "SUBB", "A", "B", NULL);
+            }
         }
         bool jump_on_carry = (kind == LCMP_LT || kind == LCMP_GT);
         isel_emit(isel, jump_on_carry ? "JC" : "JNC", l_true, NULL, NULL);
