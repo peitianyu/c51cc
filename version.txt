@@ -1241,10 +1241,31 @@ version: 0.5.2 (后端尺寸优化第二轮: 32 位 STORE/参数家槽/除法结
     → c251 suite 14773 → 14753 (84.1%); 114_long_keil_abi 109.6% → 107.9%
   - 尝试并回退: 让"有回边的函数"也把 32 位参数搬进 DR24/DR28 —— 净增 22B
     (入口 MOV 的代价大于循环内少一次重载), 只保留 helper/用户调用场景
+  - perf(c251): MOV addr,DRk 紧跟 MOV WRk/WR(k+2),addr 的重复重读删除 ——
+    结构体按值传参存 4 字节后立刻读 x/y 字段 (132_struct_value) → 删重读
+  - perf(c251): 有 helper 调用的函数 32 位分配顺序改 DR12 → DR4 → DR0 ——
+    helper (?C?LMUL/?C?SLDIV/?C?ULDIV) 约定 lhs 在 DR4/rhs 在 DR0, 先占 DR4 让
+    连续两个 32 位 LOAD 直接落到 helper 参数位 (112_long_stress 的 mod 原来
+    ga 落 DR0 → 被 gc 挤掉 → spill+reload 12B); 112_long_stress 转为低于 Keil
+  - perf(c251): 死扩展判定可跟一层分支目标 (c251_reg_dead_from) ——
+    peephole_dead_ext 原来遇分支即放弃, 现递归判定"目标路径也是先写或 RET 未读"
+    (77_far_mem / 133_far_ptr 的 far 指针读后比较)
+  - perf(c251): 32 位常量移位改用计数循环 (Keil 同形) —— 右移每展开 1 位 4 条
+    (~9B)/循环 ~16B → n>=2 用循环; 左移每展开 1 位 2B → n>=5 用循环
+    (DR8 含 A=R11 时不可用循环)
+  - perf(c51): 32 位调用结果优先分配到 ABI 返回寄存器 R4-R7 ——
+    linscan 的 prefer_ret 原来只处理 1/2 字节结果, long 结果按短区间顺序落到
+    R0-R3 → 调用后还要 4 条 MOV; 补 size==4 → prefer_r=4 → c51 17294 → 17230
   - 结论/现状 (keil_compare.py suite, 相对 Keil code=):
-      * c251: code 14753 / Keil 17538 = 84.1%; 指令数 25939 vs 391704 (6.6%)
-      * c51 : code 17294 / Keil 21207 = 81.5% (n=101); 指令数 33189 vs 66283 (50.1%)
-      * 高于 Keil code 的用例: c251 14 个 (绝对超出 685B → 463B),
-        c51 23 个 (绝对超出 4381B → 4297B)
+      * c251: code 14629 / Keil 17538 = 83.4%; 指令数 25838 vs 391704 (6.6%)
+      * c51 : code 17230 / Keil 21207 = 81.2% (n=101); 指令数 33157 vs 66283 (50.0%)
+      * 高于 Keil code 的用例: c251 13 个 (绝对超出 685B → 367B),
+        c51 23 个 (绝对超出 4381B → 4233B)
+      * 口径提示: c51 的 cc 数字是 HEX 全部数据记录 (含 IDATA/XDATA 的 DB 初始化
+        字节: __c51_lscr 16B + 溢出槽 + 数组初值), 而 Keil 的 code= 不含 data。
+        按"仅代码"口径, c51 41_union_basic / 64_zero_init / 116_sfr_rmw_ops /
+        120_switch_dense / 40_struct_nested / 80_postdec / 81_predec / 49_func_ptr
+        这 8 个用例的代码其实已小于 Keil (例: 41_union_basic 44-18=26 vs 42);
+        真正仍大于 Keil 代码的是 32 位运算与递归类用例
   - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106 (-O0/-O1/-O2);
     c51 suite 135/135 (-O0/-O1/-O2)、execute 105/105 (-O0/-O1/-O2); sim 5/5
