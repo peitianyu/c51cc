@@ -1144,6 +1144,11 @@ version: 0.5.0
         优先分配 (arg0→R6:R7, arg1→R4:R5) → c51 suite 19018 → 18982 (87.8% → 87.6%)
       * c251 isel: 32 位 helper (?C?LMUL/?C?SLDIV/?C?ULDIV) 操作数按约定优先分配
         DR 对 (lhs→DR4, rhs→DR0) → c251 suite 15108 → 15056 (86.0% → 85.7%)
+  - perf(c51): 只被 32 位 div/mod 使用的 4 字节 LOAD 不再物化到寄存器 ——
+    ?C?SLDIV 要求操作数字节逆序 (byte3 在 R4), helper 装载阶段直接按
+    (sym+3)/(sym+2)/(sym+1)/sym 逆序读入 R4..R7 / R0..R3, 省掉寄存器分配
+    与 12 条 B 中转的逆序搬运 (112_long_stress / 126_signed_divmod 等);
+    c51 suite 18982 → 18806 (87.6% → 86.8%)
   - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106 (-O0/-O1/-O2);
     c51 suite 135/135 (-O0/-O1/-O2)、execute 105/105 (-O0/-O1/-O2);
     run.py sim 5/5; quickstart 双后端 0x5C; 两后端 -O0/-O1/-O2 全绿 0 失败

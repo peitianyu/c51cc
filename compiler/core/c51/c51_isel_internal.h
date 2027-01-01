@@ -62,6 +62,8 @@ void emit_sub16_regs(ISelContext* isel,
 bool is_memory_operand_local(const char* op);
 SectionKind get_symbol_section_kind(ISelContext* isel, const char* var_name);
 const char* lookup_value_addr_symbol(ISelContext* isel, ValueName val);
+bool resolve_direct_mem_symbol(ISelContext* isel, Instr* ins, ValueName ptr, const char** out_sym, int* out_off);
+bool c51_value_used_only_by_long_divmod(ISelContext* isel, ValueName v);
 void emit_load_symbol_byte(ISelContext* isel, const char* sym, int offset, const char* dst, Instr* ins);
 void emit_store_symbol_byte(ISelContext* isel, const char* sym, int offset, const char* src, Instr* ins);
 void emit_store_symbol_imm_byte(ISelContext* isel, const char* sym, int offset, int value, Instr* ins);

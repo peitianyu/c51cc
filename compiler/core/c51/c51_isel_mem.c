@@ -2139,7 +2139,7 @@ offset_normal_path: ;
 
 }
 
-static bool resolve_direct_mem_symbol(ISelContext* isel, Instr* ins, ValueName ptr,
+bool resolve_direct_mem_symbol(ISelContext* isel, Instr* ins, ValueName ptr,
                                       const char** out_sym, int* out_off) {
     if (!isel || !out_sym || !out_off) return false;
     *out_sym = NULL;
@@ -2727,6 +2727,12 @@ void emit_load(ISelContext* isel, Instr* ins) {
             if (resolve_direct_mem_symbol(isel, ins, ptr, &sym, &off) && sym) {
                 SectionKind sec = get_symbol_section_kind(isel, sym);
                 if (sec == SEC_DATA || sec == SEC_IDATA || sec == SEC_XDATA) {
+                    /* 值只被 32 位 div/mod 当操作数用: 不物化到寄存器, 让 helper
+                     * 装载阶段按 ?C?SLDIV 的逆序直接从符号读 (省掉寄存器分配 +
+                     * 4 字节逆序搬运)。XDATA 符号不能直接 MOV 操作数, 仍走原路径。 */
+                    if (sec != SEC_XDATA && ins->dest > 0
+                        && c51_value_used_only_by_long_divmod(isel, ins->dest))
+                        return;
                     c51_long_load_symbol_to_dest(isel, ins, NULL, sym, off, 4);
                     return;
                 }

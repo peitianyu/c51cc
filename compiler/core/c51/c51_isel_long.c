@@ -640,6 +640,56 @@ enum {
 
 /* 尝试把值的一个字节解析为无需暂存的 8051 操作数:
  * 立即数/Rn/IDATA/DATA 直接符号。失败(如 XDATA 溢出/窄值扩展)返回 false。 */
+/* 4 字节值 v 若只被 32 位 div/mod 当作操作数使用 (没有其它消费者):
+ * 它的 LOAD 不必物化到寄存器 —— div/mod 的 helper 装载阶段直接从符号读
+ * (?C?SLDIV 要求操作数字节逆序, 直接按逆序装载可省掉 4 寄存器搬运)。 */
+bool c51_value_used_only_by_long_divmod(ISelContext* isel, ValueName v) {
+    if (!isel || !isel->ctx || !isel->ctx->current_func || v <= 0) return false;
+    Func* f = isel->ctx->current_func;
+    bool used = false;
+    for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+        Block* b = iter_next(&bit);
+        if (!b || !b->instrs) continue;
+        for (Iter iit = list_iter(b->instrs); !iter_end(iit);) {
+            Instr* ins = iter_next(&iit);
+            if (!ins || !ins->args) continue;
+            bool uses = false;
+            for (int k = 0; k < ins->args->len; k++)
+                if (*(ValueName*)list_get(ins->args, k) == v) { uses = true; break; }
+            if (!uses) continue;
+            used = true;
+            if (ins->op != IROP_DIV && ins->op != IROP_MOD) return false;
+            int sz = (ins->type && ins->type->size > 0) ? ins->type->size : 2;
+            if (sz < 4) return false;
+            if (!ins->args || ins->args->len < 2) return false;
+            ValueName a0 = *(ValueName*)list_get(ins->args, 0);
+            ValueName a1 = *(ValueName*)list_get(ins->args, 1);
+            if (a0 != v && a1 != v) return false;
+        }
+    }
+    return used;
+}
+
+/* v 若由 4 字节 LOAD(直接符号) 定义, 返回 (符号, 偏移); 供 helper 装载直接读内存 */
+static bool long_operand_load_sym(ISelContext* isel, ValueName v,
+                                  const char** out_sym, int* out_off) {
+    if (!isel || !isel->ctx || !isel->ctx->current_func || v <= 0) return false;
+    Func* f = isel->ctx->current_func;
+    Instr* def = find_def_instr_in_func(f, v);
+    if (!def || def->op != IROP_LOAD) return false;
+    if (!def->args || def->args->len < 1) return false;
+    ValueName p = *(ValueName*)list_get(def->args, 0);
+    if (p <= 0) return false;
+    const char* sym = NULL;
+    int off = 0;
+    if (!resolve_direct_mem_symbol(isel, def, p, &sym, &off) || !sym) return false;
+    SectionKind sec = get_symbol_section_kind(isel, sym);
+    if (sec != SEC_DATA && sec != SEC_IDATA) return false;
+    if (out_sym) *out_sym = sym;
+    if (out_off) *out_off = off;
+    return true;
+}
+
 static bool long_byte_operand_fast(ISelContext* isel, ValueName v, int idx, int width,
                                    char* out, size_t n) {
     if (!isel || !out || n == 0) return false;
@@ -653,6 +703,17 @@ static bool long_byte_operand_fast(ISelContext* isel, ValueName v, int idx, int 
     if (v <= 0) return false;
     int size = get_value_size(isel, v);
     if (size <= 0 || size > 4 || idx >= size) return false;
+    /* 只被 32 位 div/mod 使用的 4 字节 LOAD 不物化到寄存器 (emit_load 已跳过):
+     * 必须走符号直接读, 不能按 linscan 的寄存器绑定取 (那里是过期值)。 */
+    if (size == 4 && c51_value_used_only_by_long_divmod(isel, v)) {
+        const char* lsym = NULL; int loff = 0;
+        if (long_operand_load_sym(isel, v, &lsym, &loff)) {
+            if (idx == 0 && loff == 0) snprintf(out, n, "%s", lsym);
+            else snprintf(out, n, "(%s + %d)", lsym, loff + idx);
+            (void)width;
+            return true;
+        }
+    }
     int reg = isel_get_value_reg(isel, v);
     if (reg >= 0 && reg < 8) {
         int r;
@@ -671,7 +732,15 @@ static bool long_byte_operand_fast(ISelContext* isel, ValueName v, int idx, int 
         free(k);
     }
     if (!sym) sym = lookup_value_addr_symbol(isel, v);
-    if (!sym) return false;
+    if (!sym) {
+        /* 未物化的 4 字节 LOAD: 直接按符号读 (div/mod 操作数走这条路) */
+        const char* lsym = NULL; int loff = 0;
+        if (!long_operand_load_sym(isel, v, &lsym, &loff)) return false;
+        if (idx == 0 && loff == 0) snprintf(out, n, "%s", lsym);
+        else snprintf(out, n, "(%s + %d)", lsym, loff + idx);
+        (void)width;
+        return true;
+    }
     SectionKind sec = get_symbol_section_kind(isel, sym);
     if (sec != SEC_IDATA && sec != SEC_DATA) return false;
     if (idx == 0) snprintf(out, n, "%s", sym);
