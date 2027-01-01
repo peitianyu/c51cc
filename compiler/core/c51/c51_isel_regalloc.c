@@ -79,6 +79,29 @@ static int long_mul_pref_base(Func* func, ValueName val) {
     return pref;
 }
 
+/* 16 位 div/mod/mul 的操作数: ?C?SIDIV/?C?UIDIV/?C?IMUL 均约定
+ * arg0 在 R6:R7, arg1 在 R4:R5。直接把操作数分到对应寄存器组, 省掉调用前的
+ * 并行搬运。 */
+static int int_div_pref_base(Func* func, ValueName val) {
+    if (!func || val <= 0 || !func->blocks) return -1;
+    int pref = -1;
+    for (Iter bit = list_iter(func->blocks); !iter_end(bit);) {
+        Block* b = iter_next(&bit);
+        if (!b || !b->instrs) continue;
+        for (Iter iit = list_iter(b->instrs); !iter_end(iit);) {
+            Instr* ins = iter_next(&iit);
+            if (!ins || (ins->op != IROP_DIV && ins->op != IROP_MOD && ins->op != IROP_MUL)) continue;
+            if (!ins->type || ins->type->size != 2) continue;
+            if (!ins->args || ins->args->len < 2) continue;
+            ValueName a0 = *(ValueName*)list_get(ins->args, 0);
+            ValueName a1 = *(ValueName*)list_get(ins->args, 1);
+            if (a0 == val) { if (pref >= 0 && pref != 6) return -1; pref = 6; }
+            else if (a1 == val) { if (pref >= 0 && pref != 4) return -1; pref = 4; }
+        }
+    }
+    return pref;
+}
+
 static const int* alloc_order_for_interval(const LiveInterval* iv) {
     if (iv && (iv->end - iv->start) <= 3) return k_alloc_order_short;
     return k_alloc_order;
@@ -1250,6 +1273,16 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
                     !interval_reg_range_clobbered(clobber_mask, r, interval->size) &&
                     interval_fits_regs(lsc, r, interval->size, interval->start)) {
                     occupy_interval_regs(lsc, interval, r);
+                    allocated = true;
+                }
+            }
+            /* 16 位 div/mod 操作数优先分到 helper 约定的寄存器组 */
+            if (!allocated && interval->size == 2 && genctx && genctx->current_func) {
+                int pref = int_div_pref_base(genctx->current_func, interval->val);
+                if (pref >= 0 && pref + 1 <= max_r
+                    && !interval_reg_range_clobbered(clobber_mask, pref, 2)
+                    && interval_fits_regs(lsc, pref, 2, interval->start)) {
+                    occupy_interval_regs(lsc, interval, pref);
                     allocated = true;
                 }
             }

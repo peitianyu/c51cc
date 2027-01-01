@@ -1139,6 +1139,11 @@ version: 0.5.0
         (num→WR6, den→WR4), 省掉调用前 2 条 MOV
       * c51 suite 19040 → 19018 (87.9% → 87.8%); c251 suite 15180 → 15108
         (86.4% → 86.0%)
+  - perf: 继续把 helper 操作数落到 ABI 寄存器
+      * c51 linscan: 16 位 div/mod/mul 操作数按 ?C?SIDIV/?C?UIDIV/?C?IMUL 约定
+        优先分配 (arg0→R6:R7, arg1→R4:R5) → c51 suite 19018 → 18982 (87.8% → 87.6%)
+      * c251 isel: 32 位 helper (?C?LMUL/?C?SLDIV/?C?ULDIV) 操作数按约定优先分配
+        DR 对 (lhs→DR4, rhs→DR0) → c251 suite 15108 → 15056 (86.0% → 85.7%)
   - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106 (-O0/-O1/-O2);
     c51 suite 135/135 (-O0/-O1/-O2)、execute 105/105 (-O0/-O1/-O2);
     run.py sim 5/5; quickstart 双后端 0x5C; 两后端 -O0/-O1/-O2 全绿 0 失败

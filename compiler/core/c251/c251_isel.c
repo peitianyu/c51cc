@@ -447,6 +447,37 @@ static int c251_helper_pref_wr(ISelContext* isel, ValueName v) {
     return saw_use ? pref : -1;
 }
 
+/* 32 位 helper (?C?LMUL/?C?SLDIV/?C?ULDIV) 的操作数约定: lhs 在 DR4, rhs 在 DR0。
+ * 返回期望的 DR 基址 (4 或 0), 否则 -1。 */
+static int c251_helper_pref_dr(ISelContext* isel, ValueName v) {
+    if (!isel || !isel->ctx || !isel->ctx->current_func || v <= 0) return -1;
+    Func *f = isel->ctx->current_func;
+    int pref = -1;
+    for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+        Block *b = iter_next(&bit);
+        if (!b || !b->instrs) continue;
+        for (Iter iit = list_iter(b->instrs); !iter_end(iit);) {
+            Instr *ins = iter_next(&iit);
+            if (!ins || !ins->args) continue;
+            bool uses = false;
+            for (int k = 0; k < ins->args->len; k++)
+                if (*(ValueName*)list_get(ins->args, k) == v) { uses = true; break; }
+            if (!uses) continue;
+            if (ins->op != IROP_MUL && ins->op != IROP_DIV && ins->op != IROP_MOD) return -1;
+            int sz = (ins->type && ins->type->size > 0) ? ins->type->size : 2;
+            if (sz < 4) return -1;
+            if (ins->args->len < 2) return -1;
+            ValueName a0 = *(ValueName*)list_get(ins->args, 0);
+            ValueName a1 = *(ValueName*)list_get(ins->args, 1);
+            int want = (a0 == v) ? 4 : ((a1 == v) ? 0 : -1);
+            if (want < 0) return -1;
+            if (pref >= 0 && pref != want) return -1;
+            pref = want;
+        }
+    }
+    return pref;
+}
+
 int isel_alloc_wr(ISelContext* isel, ValueName val) {
     C251GenContext *ctx = isel->ctx;
     char *key = c251_key(val);
@@ -1067,6 +1098,18 @@ static int isel_alloc_dr(ISelContext* isel, ValueName val) {
         }
     }
     int pos = isel->block_instr_pos;
+    /* 32 位 helper 操作数优先分到约定 DR 对 (lhs→DR4, rhs→DR0) */
+    {
+        int pref = c251_helper_pref_dr(isel, val);
+        if (pref >= 0 && (isel->reg_val[pref / 2] < 0 && isel->reg_val[(pref + 2) / 2] < 0)
+            && !dr_pair_has_pinned(isel, pref)) {
+            isel->reg_val[pref / 2] = val;
+            isel->reg_val[(pref + 2) / 2] = val;
+            int *slot = malloc(sizeof(int)); *slot = pref;
+            dict_put(ctx->value_to_reg, key, slot);
+            return pref;
+        }
+    }
     /* 空闲对 (跳过固定区间内 pinned 值占用的 DR 对) */
     for (int di = 0; di < C251_N_DR; di++) {
         int k = c251_dr_bases[di];
