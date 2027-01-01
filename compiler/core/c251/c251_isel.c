@@ -4267,8 +4267,7 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
             /* 有 helper/用户调用的函数: 长活 32 位参数从 ABI 寄存器 (DR0/DR4, helper
              * 会破坏) 搬到 DR12/DR8 (helper 不碰) → 调用点免 PUSH/POP 与结果暂存
              * (Keil 同形: MOV DR28,DR4 / MOV DR24,DR0) */
-            if (!exist && isel->dr_alloc_n > 0
-                && (isel->dr_alloc_order[0] == 12 || isel->dr_alloc_order[0] == 8)
+            if (!exist && isel->param_home_ok
                 && !c251_value_has_byte_use(ctx, ins->dest)) {
                 int want = -1;
                 /* 优先 DR24/DR28: 既不在临时池也不被 32 位 helper (DR16/DR20) 破坏 */
@@ -8234,6 +8233,7 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
         }
         isel->dr_alloc_n = n;
     }
+    isel->param_home_ok = (has_call || has_wide_helper) ? 1 : 0;
     if (nb <= 1) return;   /* 单块函数: 无跨块 pinned 候选, 但 32 位分配顺序已就绪 */
     bool dr_pin2_ok = simple32;
     bool dr8_pin_ok = dr_pin2_ok && no_byte_ops;

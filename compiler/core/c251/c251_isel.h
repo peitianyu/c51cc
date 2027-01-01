@@ -64,6 +64,9 @@ typedef struct ISelContext {
      * 否则保持 {0, 4, 12}。n 为可用对数量。 */
     int dr_alloc_order[4];
     int dr_alloc_n;
+    /* 1 = 32 位参数该搬进高寄存器家槽 (DR24/DR28): 函数有 helper/用户调用
+     * (DR0/DR4 会被破坏) 或有回边 (循环内需要空闲 DR 做累加器) */
+    int param_home_ok;
 
     /* 块 id → Block* 映射（phi 拷贝查找目标块，isel_function 建立） */
     Dict* block_map;
