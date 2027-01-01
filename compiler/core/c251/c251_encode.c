@@ -2475,6 +2475,53 @@ static void peephole_zero_mov(Section *sec) {
     free(arr);
 }
 
+/* MOV addr,DRk 紧跟 MOV WRk/WR(k+2),addr → 第二条是重读刚存的高/低字, 删除。
+ * (结构体按值传参: 存 4 字节后立刻读 x/y 字段; Keil 直接从寄存器算) */
+static void peephole_dr_store_reload(Section *sec) {
+    if (!sec || !sec->asminstrs) return;
+    int m = (int)list_len(sec->asminstrs);
+    if (m < 2) return;
+    AsmInstr **arr = malloc(sizeof(AsmInstr*) * m);
+    int cnt = 0;
+    for (Iter it = list_iter(sec->asminstrs); !iter_end(it);) {
+        AsmInstr *ai = iter_next(&it);
+        if (ai) arr[cnt++] = ai;
+    }
+    int *drop = calloc(cnt > 0 ? cnt : 1, sizeof(int));
+    int ndrop = 0;
+    for (int i = 0; i + 1 < cnt; i++) {
+        if (drop[i]) continue;
+        AsmInstr *a = arr[i], *b = arr[i + 1];
+        if (!a || !b || !a->op || !b->op) continue;
+        if (strcmp(a->op, "MOV") || strcmp(b->op, "MOV")) continue;
+        const char *a1 = arg(a, 0), *a2 = arg(a, 1);
+        const char *b1 = arg(b, 0), *b2 = arg(b, 1);
+        if (!a1 || !a2 || !b1 || !b2) continue;
+        int w2 = 0;
+        int dr = parse_dr(a2);
+        if (dr < 0) continue;
+        int rb = parse_reg(b1, &w2);
+        if (rb < 0 || !w2) continue;
+        if (strcmp(a1, b2) != 0) continue;      /* 同一地址 */
+        if (rb != dr && rb != dr + 2) continue; /* 读的是刚存的高/低字 */
+        drop[i + 1] = 1;
+        ndrop++;
+    }
+    if (ndrop > 0) {
+        List *nl = make_list();
+        for (int i = 0; i < cnt; i++) {
+            if (drop[i]) continue;
+            list_push(nl, arr[i]);
+        }
+        ListNode *nd = sec->asminstrs->head;
+        while (nd) { ListNode *nx = nd->next; free(nd); nd = nx; }
+        free(sec->asminstrs);
+        sec->asminstrs = nl;
+    }
+    free(drop);
+    free(arr);
+}
+
 /* 相邻的幂等自操作重复: XRL Rx,Rx / SUB DRk,DRk / MOV dst,src 完全相同 →
  * 删第二条 (重复清零/重复拷贝; 每条 2B, 例: 133_far_ptr 的双 XRL WR12,WR12) */
 static void peephole_dup_idem(Section *sec) {
@@ -3459,6 +3506,7 @@ static void c251_peephole_section(Section *sec) {
     peephole_dr_pair_merge(sec);   /* WR 对 → 单条 DR 拷贝/常量装载 (幂等) */
     peephole_dead_ext(sec);        /* 死的 MOVZ/MOVS 扩展删除 (幂等) */
     peephole_dup_idem(sec);        /* 相邻重复的自操作/拷贝删除 (幂等) */
+    peephole_dr_store_reload(sec); /* MOV addr,DRk; MOV WRk,addr → 删第二条 (幂等) */
 }
 
 /* DR 对合并 (幂等): 把两条 16 位指令合成一条 32 位 DR 指令
