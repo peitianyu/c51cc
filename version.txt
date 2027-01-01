@@ -771,7 +771,7 @@ version: 0.3.10 (c51 helper 参数并行装载 + 并行寄存器搬运循环修�
 version: 0.3.11 (c51 long 指针读取直通 + 源码 NUL 清理, 2026-12-30)
   - emit_long_ptr_load: ptr<=2 时直接使用指针寄存器/DPTR 读取 long 到目标寄存器或
     溢出槽，避免指针先搬入 __c51_lscr 再搬回；DATA/IDATA/PDATA/XDATA/CODE 均覆盖
-  - 修复 c51_isel_mem.c 中字符字面量被写成真实 NUL 字节的问题（改为 ' '）
+  - 修复 c51_isel_mem.c 中字符字面量被写成真实 NUL 字节的问题（改为 ' '）
   - c51 suite 汇编指令数 22062 → 22045；110_long_array 769→758、
     131_large_data_layout 322→284、133_far_ptr 280→258
   - 回归: c51 suite 133/133、execute 差分 104/104、inline ALL PASS、s51 128/133；
@@ -1067,6 +1067,11 @@ version: 0.5.0
     与 201_multi_static_fptr (static 函数指针 + 跨 TU 同名 static + libc);
     scripts/sim/irsim.py + diff_ir.py + diff_8051.py 同步支持 EXTRA (多 TU 汇聚后
     的 IR 也由独立 IR 仿真器验证)
+  - 回归: c251 suite 135/135、execute 106/106; c51 suite 135/135、execute 105/105;
+    run.py sim 5/5 (functional/diff8051/ir/riscv/periph);
+    examples/quickstart (多文件) 双后端均返回 0x5C;
+
+version: 0.5.1 (后端窥孔 / 寄存器分配 / helper ABI 优化, -O0 全绿, 2027-01-01)
   - perf(c51): 连续 XDATA 访问的 DPTR 重载折叠 —— MOV DPTR,#(sym+k+1) 紧跟同符号
     基址的 DPTR 装载 (中间只有 MOVX/MOV A, 无标签/跳转) 时改写为 INC DPTR
     (3B → 1B, 不改标志); 回溯时把途中已有的 INC DPTR 计入偏移, 长链可全部折叠
@@ -1077,9 +1082,6 @@ version: 0.5.0
       * WR 对合并: MOV WRd,WRs + MOV WRd+2,WRs+2 → MOV DRd,DRs (4B→2B);
         MOV WRd,#0 + MOV WRd+2,#imm16 → MOV DRd,#imm16 (8B→4B)
     (c251 suite 代码尺寸 15113 → 15039, Keil 占比 86.0% → 85.6%)
-  - 回归: c251 suite 135/135、execute 106/106; c51 suite 135/135、execute 105/105;
-    run.py sim 5/5 (functional/diff8051/ir/riscv/periph);
-    examples/quickstart (多文件) 双后端均返回 0x5C;
   - fix: -O0 正确性修复 (c251 13→0, c51 11→4)
       * c251: 32 位 pinned DR 池顺序/上限改为 {DR12,DR8} 至多 2 个 (临时池
         至少留 2 对), 避免 isel_temp_dr 强制 unpin 活值后已发射块仍按旧绑定读寄存器
@@ -1152,7 +1154,34 @@ version: 0.5.0
   - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106 (-O0/-O1/-O2);
     c51 suite 135/135 (-O0/-O1/-O2)、execute 105/105 (-O0/-O1/-O2);
     run.py sim 5/5; quickstart 双后端 0x5C; 两后端 -O0/-O1/-O2 全绿 0 失败
-    返回 ACC_REG / alloc_reg_for_value 兜底直接抢 R0 覆盖活值; 试过在分配器里加
-    "先溢出占用者"兜底, 会打挂 -O1 的 130/133/63/0057-duff, 说明部分调用点对
-    寄存器状态有更强约束, 需要专门的溢出入口才能安全启用);
-    run.py sim 5/5; quickstart 双后端 0x5C
+  - perf(c251): 32 位 pinned 候选优先级 + 就地覆盖扩展
+      * 候选排序改按 prio: 循环携带 phi(3) > 块内计算值(2) > LOAD / 内存参数区
+        形参(1) —— LOAD 不 pin 也能在用点重读 (同价 4B), 计算值溢出却要
+        store+load(8B); 内存参数区形参 (?fn?BYTE, c251_abi_param_reg 返回 -3)
+        视同 LOAD (114_long_keil_abi f4: 原来 c 占 DR8 把 t 挤到溢出槽)
+      * isel_alloc_dr_inplace 放宽: pinned 非 phi 源在该值全函数内再无其它使用
+        (c251_value_dead_after) 时允许 dest 接管其 DR 对 (计算就地覆盖),
+        解除绑定延后到本指令发射完毕 (inplace_dead_src), 循环携带 phi 保持原约束
+        → 114_long_keil_abi 1472 → 1454; c251 suite 15056 → 15027 (85.7%)
+  - fix(c51): asm 级 clobber 掩码 c51_asm_clobber_mask 补上运行时 helper 口径 ——
+    LCALL ?C?IMUL/?C?UIDIV/?C?SIDIV 记 0xF3 (R2/R3 存活), 此前一律 0xFF,
+    使被调函数里只要调用过 helper 就整函数标成全破坏, 调用方无法跨调用保留寄存器
+  - 尝试并回退 (记录以免重走): c251 callee-saved WR12/WR14/DR12 (Keil 约定,
+    函数入口 PUSH / 每个 RET 前 POP, 调用点掩码降到 0x3F) —— 实测净增 300 字节:
+    32 位 pinned DR12 与叶函数都被迫加 prologue, 且多 RET 函数每个 RET 都要 POP;
+    需要先把多返回路径合并成单一 epilogue 才可能转为收益
+  - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106 (-O0/-O1/-O2);
+    c51 suite 135/135 (-O0/-O1/-O2)、execute 105/105 (-O0/-O1/-O2);
+    run.py sim 5/5 (functional/diff8051/ir/riscv/periph)
+  - 现状 (keil_compare.py suite, 相对 Keil code=):
+      * c251: code 15027 / Keil 17538 = 85.7%; 指令数 26086 vs 391704 (6.7%)
+      * c51 : code 17409 / Keil 21207 = 82.1% (n=101); 指令数 33274 vs 66283 (50.2%)
+      * 仍高于 Keil code 的用例: c251 15 个 (130_xdata_spill_ops 128.9%,
+        129_mutual_recursion 125.8%, 133_far_ptr 124.1%, 114_long_keil_abi 121.5%,
+        23_func_recursive 122.3%, ...); c51 23 个 (23_func_recursive 350.5%,
+        129_mutual_recursion 319.4%, 130_xdata_spill_ops 231.1%,
+        124_xdata_dyn_index 177.9%, 17_do_while 170.8%, 113_long_abi 168.5%, ...)
+      * 说明: c51 23_func_recursive / 129_mutual_recursion 与 c251 同名用例是
+        "Keil 不支持递归"造成的不可比项 (Keil 局部变量静态分配 → 返回错值 2/1),
+        其余用例的差距仍是可优化空间 (c251: 32 位 ABI 参数/局部寄存器池过小;
+        c51: 溢出槽往返与 helper 操作数搬运)
