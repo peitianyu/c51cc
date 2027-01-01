@@ -36,31 +36,82 @@ int c51_iram_used(C51GenContext* ctx) {
     return total;
 }
 
-void c51_long_reserve_scratch(C51GenContext* ctx, bool need_swsp) {
-    if (!ctx || !ctx->obj) return;
-    ObjFile* obj = ctx->obj;
-    bool has_lscr = false, has_swsp = false;
-    for (Iter it = list_iter(obj->symbols); !iter_end(it);) {
-        Symbol* s = iter_next(&it);
-        if (s && s->name) {
-            if (strcmp(s->name, LONG_SCRATCH_SYM) == 0) has_lscr = true;
-            if (strcmp(s->name, "__c51_swsp") == 0) has_swsp = true;
+/* 递归软件栈指针 (1 字节 IDATA)。与 long scratch 分开按需预留:
+ * 不需要 long 运算的程序不再白占 16 字节 IDATA (HEX 里的 DB 数据也算尺寸)。 */
+/* 该程序是否可能出现 4 字节 (long) 运算 → 需要 16 字节 __c51_lscr。
+ * 保守扫描: 任一指令/全局的类型或内存类型宽度 >= 4 即认为需要。 */
+bool c51_unit_needs_lscr(SSAUnit* unit) {
+    if (!unit) return true;
+    if (unit->globals) {
+        for (Iter git = list_iter(unit->globals); !iter_end(git);) {
+            GlobalVar* g = iter_next(&git);
+            if (g && g->type && g->type->size >= 4) return true;
         }
     }
-    if (has_lscr && (!need_swsp || has_swsp)) return;
+    if (unit->funcs) {
+        for (Iter fit = list_iter(unit->funcs); !iter_end(fit);) {
+            Func* f = iter_next(&fit);
+            if (!f) continue;
+            if (f->ret_type && f->ret_type->size >= 4) return true;
+            if (f->param_types) {
+                for (Iter pit = list_iter(f->param_types); !iter_end(pit);) {
+                    Ctype* pt = iter_next(&pit);
+                    if (pt && pt->size >= 4) return true;
+                }
+            }
+            if (!f->blocks) continue;
+            for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+                Block* b = iter_next(&bit);
+                if (!b) continue;
+                for (int pass = 0; pass < 2; pass++) {
+                    List* L = (pass == 0) ? b->phis : b->instrs;
+                    if (!L) continue;
+                    for (Iter iit = list_iter(L); !iter_end(iit);) {
+                        Instr* ii = iter_next(&iit);
+                        if (!ii) continue;
+                        if (ii->type && ii->type->size >= 4) return true;
+                        if (ii->mem_type && ii->mem_type->size >= 4) return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void c51_long_reserve_swsp(C51GenContext* ctx) {
+    if (!ctx || !ctx->obj) return;
+    ObjFile* obj = ctx->obj;
+    for (Iter it = list_iter(obj->symbols); !iter_end(it);) {
+        Symbol* s = iter_next(&it);
+        if (s && s->name && strcmp(s->name, "__c51_swsp") == 0) return;
+    }
     int sec_idx = obj_find_or_add_section(obj, "?ID?", SEC_IDATA, 1);
     Section* sec = obj_get_section(obj, sec_idx);
     if (!sec) return;
+    int off = sec->size;
+    section_append_zeros(sec, 1);
+    obj_add_symbol(obj, "__c51_swsp", SYM_DATA, sec_idx, off, 1, SYM_FLAG_LOCAL);
+}
+
+void c51_long_reserve_scratch(C51GenContext* ctx, bool need_swsp) {
+    if (!ctx || !ctx->obj) return;
+    ObjFile* obj = ctx->obj;
+    bool has_lscr = false;
+    for (Iter it = list_iter(obj->symbols); !iter_end(it);) {
+        Symbol* s = iter_next(&it);
+        if (s && s->name && strcmp(s->name, LONG_SCRATCH_SYM) == 0) { has_lscr = true; break; }
+    }
     if (!has_lscr) {
-        int off = sec->size;
-        section_append_zeros(sec, 16);
-        obj_add_symbol(obj, LONG_SCRATCH_SYM, SYM_DATA, sec_idx, off, 16, SYM_FLAG_LOCAL);
+        int sec_idx = obj_find_or_add_section(obj, "?ID?", SEC_IDATA, 1);
+        Section* sec = obj_get_section(obj, sec_idx);
+        if (sec) {
+            int off = sec->size;
+            section_append_zeros(sec, 16);
+            obj_add_symbol(obj, LONG_SCRATCH_SYM, SYM_DATA, sec_idx, off, 16, SYM_FLAG_LOCAL);
+        }
     }
-    if (need_swsp && !has_swsp) {
-        int off = sec->size;
-        section_append_zeros(sec, 1);
-        obj_add_symbol(obj, "__c51_swsp", SYM_DATA, sec_idx, off, 1, SYM_FLAG_LOCAL);
-    }
+    if (need_swsp) c51_long_reserve_swsp(ctx);
 }
 
 void c51_long_ensure_scratch(ISelContext* isel) {

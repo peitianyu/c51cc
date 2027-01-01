@@ -1261,11 +1261,8 @@ version: 0.5.2 (后端尺寸优化第二轮: 32 位 STORE/参数家槽/除法结
       * c51 : code 17230 / Keil 21207 = 81.2% (n=101); 指令数 33157 vs 66283 (50.0%)
       * 高于 Keil code 的用例: c251 13 个 (绝对超出 685B → 367B),
         c51 23 个 (绝对超出 4381B → 4233B)
-      * 口径提示: c51 的 cc 数字是 HEX 全部数据记录 (含 IDATA/XDATA 的 DB 初始化
-        字节: __c51_lscr 16B + 溢出槽 + 数组初值), 而 Keil 的 code= 不含 data。
-        按"仅代码"口径, c51 41_union_basic / 64_zero_init / 116_sfr_rmw_ops /
-        120_switch_dense / 40_struct_nested / 80_postdec / 81_predec / 49_func_ptr
-        这 8 个用例的代码其实已小于 Keil (例: 41_union_basic 44-18=26 vs 42);
-        真正仍大于 Keil 代码的是 32 位运算与递归类用例
+      * 口径: c51 对比的是**生成的 HEX 字节数** (代码 + 写入 HEX 的常量/初值数据;
+        IDATA/DATA 的 DB 初始化不在 HEX 里) 对 Keil 链接输出的 code= ——
+        此前"c51 数字含 DB 数据"的说法已核实为误, 不再作为解释依据
   - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106 (-O0/-O1/-O2);
     c51 suite 135/135 (-O0/-O1/-O2)、execute 105/105 (-O0/-O1/-O2); sim 5/5

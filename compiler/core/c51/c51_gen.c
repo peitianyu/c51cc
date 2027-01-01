@@ -511,8 +511,14 @@ ObjFile *c51_gen(SSAUnit *unit) {
 
     {
         extern void c51_long_reserve_scratch(C51GenContext* ctx, bool need_swsp);
+        extern void c51_long_reserve_swsp(C51GenContext* ctx);
         extern bool c51_unit_has_recursion(SSAUnit* unit);
-        c51_long_reserve_scratch(ctx, c51_unit_has_recursion(unit));
+        extern bool c51_unit_needs_lscr(SSAUnit* unit);
+        /* __c51_lscr 只在程序可能出现 4 字节 (long) 运算时预留 (省 16B HEX 数据);
+         * 递归软件栈指针按需预留 */
+        if (c51_unit_needs_lscr(unit))
+            c51_long_reserve_scratch(ctx, false);
+        if (c51_unit_has_recursion(unit)) c51_long_reserve_swsp(ctx);
     }
 
     for (Iter git = list_iter(unit->globals); !iter_end(git);) {
