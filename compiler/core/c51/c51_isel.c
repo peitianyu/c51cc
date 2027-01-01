@@ -1118,7 +1118,12 @@ static unsigned int c51_asm_clobber_mask(C51GenContext* ctx, List* instrs, int s
         const char* a1 = (ins->args && ins->args->len > 1) ? (const char*)list_get(ins->args, 1) : NULL;
         if (strcmp(op, "LCALL") == 0 || strcmp(op, "ACALL") == 0 || strcmp(op, "CALL") == 0) {
             unsigned int cm = 0xFF;
-            if (a0 && a0[0] != '?' && a0[0] != '_') {
+            /* 运行时 helper 的破坏集 (与 c51_call_instr_clobber 的 IR 级口径一致):
+             * ?C?IMUL/?C?UIDIV/?C?SIDIV 只用 R0/R1/R4/R5/R6/R7 → R2/R3 存活 */
+            if (a0 && a0[0] == '?') {
+                if (strstr(a0, "IMUL") || strstr(a0, "UIDIV") || strstr(a0, "SIDIV"))
+                    cm = 0xF3u;
+            } else if (a0 && a0[0] != '_') {
                 int* p = ctx && ctx->func_clobber ? (int*)dict_get(ctx->func_clobber, a0) : NULL;
                 if (p) cm = (unsigned int)(*p);
             } else if (a0 && a0[0] == '_') {
