@@ -1213,12 +1213,13 @@ version: 0.5.1 (后端窥孔 / 寄存器分配 / helper ABI 优化, -O0 全绿, 
 version: 0.5.2 (后端尺寸优化第二轮: 32 位 STORE/参数家槽/除法结果/长比较, 2027-01-01)
   - 起点: c251 15056 (85.8%) / c51 17409 (82.1%); 高于 Keil 的用例 c251 15 个、
     c51 23 个 (绝对超出 c251 685B / c51 4381B)
+  - 口径: 比较的是**生成的 HEX 字节数** (代码 + 写入 HEX 的常量/初值数据;
+    IDATA/DATA 的 DB 初始化不在 HEX 里) 对 Keil 链接输出的 code=
   - perf(c251): 折叠偏移地址的 32 位 STORE 用单条 MOV dir16,DRk —— store 走
     @WR/折叠地址路径时, 值已在 DR 对且地址是绝对 (sym+off) → 直接
-    MOV (sym+off),DRk (4B), 省掉两条 16 位 MOV (8B) (Keil 同形 MOV out+8,DR4);
-    114_long_keil_abi 121.5% → 115.1%, 132_struct_value 114.6% → 109.3%
+    MOV (sym+off),DRk (4B), 省掉两条 16 位 MOV (8B) (Keil 同形 MOV out+8,DR4)
   - perf: 未初始化的 volatile 局部变量不再生成清零 store (C 语义是不定值,
-    volatile 更是每次写都可见; Keil 同样不写) → c251 -24B, c51 -31B
+    volatile 更是每次写都可见; Keil 同样不写)
   - perf(c251): 32 位参数用高寄存器家槽 (DR24/DR28) 跨 helper 调用 ——
       * 寄存器表扩到 16 槽 (WR0..WR30); 高寄存器只作 32 位参数家槽/pinned,
         不进临时池 (251 字节寄存器字段只有 4 位 → 值被字节宽上下文使用时不搬)
@@ -1226,62 +1227,44 @@ version: 0.5.2 (后端尺寸优化第二轮: 32 位 STORE/参数家槽/除法结
         破坏) 搬到 DR24/DR28 (helper 只碰 DR0/DR4/DR16/DR20) → 调用点免 PUSH/POP
         与结果暂存 (Keil 同形 MOV DR24,DR0 / MOV DR28,DR4)
       * helper 调用保存掩码 0xFF (低寄存器), 用户调用 0xFFFF; ISR/clobber 分析
-        同步到 16 槽 (32 字节寄存器)
-      → 114_long_keil_abi 113.8% → 109.6%; c251 -50B
+        同步到 16 槽 (32 字节寄存器); 单块函数也建立分配顺序 (早退挪到候选构建前)
   - perf(c251): 32 位 div/mul 结果直接绑定在 ABI 结果 DR 上 (cov 为假且该对空闲
-    或占用者已死时), 省掉 MOV DRk,DRresdr (Keil 同形 LCALL ?C?SLDIV 后 CMP DR4,DR0)
-  - perf(c251): 相邻重复的自操作/拷贝指令删除 (peephole_dup_idem: XRL Rx,Rx /
-    SUB DRk,DRk / MOV dst,src 紧邻重复 → 删第二条)
-  - perf(c51): 有符号 long 比较的最高字节 XOR #128 偏置改用 B 寄存器 (省掉两次
-    scratch 往返 = 6 条指令/次比较) → c51 17378 → 17294
-  - perf(c251): 单块函数也建立 32 位分配顺序 (32 位参数家槽生效) ——
-    build_pinned_regs 原来在 nb<=1 时直接返回, straight-line 函数 (114 的 uops)
-    的 dr_alloc_order 没建立 → 32 位参数仍留在 DR0/DR4 被 helper 反复 PUSH/POP;
-    现把早退挪到候选构建之前 (分配顺序 + param_home_ok 先算)
-    → c251 suite 14773 → 14753 (84.1%); 114_long_keil_abi 109.6% → 107.9%
-  - 尝试并回退: 让"有回边的函数"也把 32 位参数搬进 DR24/DR28 —— 净增 22B
-    (入口 MOV 的代价大于循环内少一次重载), 只保留 helper/用户调用场景
-  - perf(c251): MOV addr,DRk 紧跟 MOV WRk/WR(k+2),addr 的重复重读删除 ——
-    结构体按值传参存 4 字节后立刻读 x/y 字段 (132_struct_value) → 删重读
+    或占用者已死时), 省掉 MOV DRk,DRresdr; cov4/cov0 只看"活值/固定值"占用者
+    (Keil 同形 LCALL ?C?SLDIV 后 CMP DR4,DR0)
   - perf(c251): 有 helper 调用的函数 32 位分配顺序改 DR12 → DR4 → DR0 ——
-    helper (?C?LMUL/?C?SLDIV/?C?ULDIV) 约定 lhs 在 DR4/rhs 在 DR0, 先占 DR4 让
-    连续两个 32 位 LOAD 直接落到 helper 参数位 (112_long_stress 的 mod 原来
-    ga 落 DR0 → 被 gc 挤掉 → spill+reload 12B); 112_long_stress 转为低于 Keil
-  - perf(c251): 死扩展判定可跟一层分支目标 (c251_reg_dead_from) ——
-    peephole_dead_ext 原来遇分支即放弃, 现递归判定"目标路径也是先写或 RET 未读"
-    (77_far_mem / 133_far_ptr 的 far 指针读后比较)
+    helper 约定 lhs 在 DR4/rhs 在 DR0, 先占 DR4 让连续两个 32 位 LOAD 直接落到
+    helper 参数位 (112_long_stress 的 mod 原来 ga 落 DR0 → 被 gc 挤掉 → spill)
+  - perf(c251): 相邻重复的自操作/拷贝删除 (peephole_dup_idem); MOV addr,DRk 紧跟
+    MOV WRk/WR(k+2),addr 的重复重读删除 (结构体按值传参后立刻读字段);
+    死扩展判定可跟一层分支目标 (c251_reg_dead_from)
   - perf(c251): 32 位常量移位改用计数循环 (Keil 同形) —— 右移每展开 1 位 4 条
     (~9B)/循环 ~16B → n>=2 用循环; 左移每展开 1 位 2B → n>=5 用循环
     (DR8 含 A=R11 时不可用循环)
-  - perf(c51): 32 位调用结果优先分配到 ABI 返回寄存器 R4-R7 ——
-    linscan 的 prefer_ret 原来只处理 1/2 字节结果, long 结果按短区间顺序落到
-    R0-R3 → 调用后还要 4 条 MOV; 补 size==4 → prefer_r=4 → c51 17294 → 17230
-  - 结论/现状 (keil_compare.py suite, 相对 Keil code=):
-      * c251: code 14629 / Keil 17538 = 83.4%; 指令数 25838 vs 391704 (6.6%)
-      * c51 : code 17230 / Keil 21207 = 81.2% (n=101); 指令数 33157 vs 66283 (50.0%)
-  - perf(c51): 字节→字符号扩展用 RLC A 取符号位 (1B) 代替 MOV C,ACC.7 (2B) ——
-    随后 SUBB A,ACC 得 0/0xFF 与 A 的值无关 (与 c51_isel_util.c 既有写法一致,
-    Keil 同款) → 41_union_basic 转为低于 Keil; c51 17230 → 17223
+  - perf(c51): 有符号 long 比较的最高字节 XOR #128 偏置改用 B 寄存器 (省掉两次
+    scratch 往返 = 6 条指令/次比较)
+  - perf(c51): 32 位调用结果优先分配到 ABI 返回寄存器 R4-R7 (linscan prefer_ret
+    原来只处理 1/2 字节结果, long 结果按短区间顺序落到 R0-R3 → 调用后 4 条 MOV)
+  - perf(c51): 字节→字符号扩展用 RLC A 取符号位 (1B) 代替 MOV C,ACC.7 (2B)
+    (Keil 同款) → 41_union_basic 转为低于 Keil
   - perf(c51): __c51_lscr 只在程序可能出现 4 字节运算时预留 (c51_unit_needs_lscr),
-    递归软件栈指针单独按需预留 (HEX 尺寸不变 —— IDATA 的 DB 不在 HEX 里;
-    收益是空出 16B IRAM 给局部数组/溢出槽)
-  - 尝试并回退: c51 linscan 允许"上一值最后使用点 == 新值定义点"就地复用
-    (v_new = add v_old, x 用同一寄存器) —— -O1 省 ~97B, 但 -O0 的
-    44_complex_expr 生成 'undefined symbol #2' (内联立即数路径假定 dest 不与
-    操作数重叠), 需把 emit_add 的立即数/多操作数重叠路径补齐后再启用
-  - perf(c251): emit_mul32/emit_divmod32 的 cov4/cov0 只看"活值/固定值"占用者 ——
-    原来把"已死但仍登记在 reg_val"的占用者也当冲突 → 走 cov 路径多一次
-    MOV DRk,DRresdr; 改为 value_still_used 判定 → c251 14629 → 14621 (83.4%)
-  - 尝试并回退: 给"在循环体内被使用的 32 位参数"也分配高寄存器家槽 (DR24/DR28) ——
-    净增 8B (入口 MOV 的代价 > 循环内省下的重载), 说明 DR0/DR4 在循环里
-    反而够用; 只在 helper/用户调用场景启用家槽
+    递归软件栈指针单独按需预留 (空出 16B IRAM 给局部数组/溢出槽)
+  - 尝试并回退 (记录以免重走):
+      * c51 linscan "上一值最后使用点 == 新值定义点" 就地复用 (v_new = add v_old,x
+        用同一寄存器): -O1 省 ~97B, 但 -O0 44_complex_expr 生成
+        'undefined symbol #2' (内联立即数路径假定 dest 不与操作数重叠)
+      * c251 给"循环体内被使用的 32 位参数"也分配家槽 DR24/DR28: 净增 8B
+        (入口 MOV 代价 > 循环内省下的重载)
   - 结论/现状 (keil_compare.py suite, 相对 Keil code=):
       * c251: code 14621 / Keil 17538 = 83.4%; 指令数 25753 vs 391704 (6.6%)
       * c51 : code 17223 / Keil 21207 = 81.2% (n=101); 指令数 33157 vs 66283 (50.0%)
-      * 高于 Keil 的用例: c251 13 个 (绝对超出 685B → 361B),
-        c51 22 个 (绝对超出 4381B → 4227B)
-      * 口径: c51 对比的是**生成的 HEX 字节数** (代码 + 写入 HEX 的常量/初值数据;
-        IDATA/DATA 的 DB 初始化不在 HEX 里) 对 Keil 链接输出的 code= ——
-        此前"c51 数字含 DB 数据"的说法已核实为误, 不再作为解释依据
+      * 高于 Keil 的用例: c251 13 个 (绝对超出 685B → 361B: 126 +65, 130 +53,
+        114 +47, 129 +46, 124 +31, 132 +30, 133 +29, 82 +18, 23 +15, 90 +12,
+        113 +8, 77 +6, 125 +1);
+        c51 22 个 (绝对超出 4381B → 4227B: 130 +535, 112 +522, 129 +509, 126 +480,
+        23 +461, 113 +299, 124 +257, 110 +240, 125 +232, 115 +231, 119 +83,
+        27 +80, 67 +75, 61 +71, 17 +46, 80 +28, 81 +26, 49 +19, 40 +18, 64 +10,
+        116 +3, 120 +2)
+      * 不可比项: c51 23_func_recursive / 129_mutual_recursion (Keil C51 局部变量
+        静态分配 → 不支持递归, 返回错值 2/1)
   - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106 (-O0/-O1/-O2);
     c51 suite 135/135 (-O0/-O1/-O2)、execute 105/105 (-O0/-O1/-O2); sim 5/5
