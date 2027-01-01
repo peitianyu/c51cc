@@ -1234,10 +1234,17 @@ version: 0.5.2 (后端尺寸优化第二轮: 32 位 STORE/参数家槽/除法结
     SUB DRk,DRk / MOV dst,src 紧邻重复 → 删第二条)
   - perf(c51): 有符号 long 比较的最高字节 XOR #128 偏置改用 B 寄存器 (省掉两次
     scratch 往返 = 6 条指令/次比较) → c51 17378 → 17294
+  - perf(c251): 单块函数也建立 32 位分配顺序 (32 位参数家槽生效) ——
+    build_pinned_regs 原来在 nb<=1 时直接返回, straight-line 函数 (114 的 uops)
+    的 dr_alloc_order 没建立 → 32 位参数仍留在 DR0/DR4 被 helper 反复 PUSH/POP;
+    现把早退挪到候选构建之前 (分配顺序 + param_home_ok 先算)
+    → c251 suite 14773 → 14753 (84.1%); 114_long_keil_abi 109.6% → 107.9%
+  - 尝试并回退: 让"有回边的函数"也把 32 位参数搬进 DR24/DR28 —— 净增 22B
+    (入口 MOV 的代价大于循环内少一次重载), 只保留 helper/用户调用场景
   - 结论/现状 (keil_compare.py suite, 相对 Keil code=):
-      * c251: code 14773 / Keil 17538 = 84.2%; 指令数 25955 vs 391704 (6.6%)
+      * c251: code 14753 / Keil 17538 = 84.1%; 指令数 25939 vs 391704 (6.6%)
       * c51 : code 17294 / Keil 21207 = 81.5% (n=101); 指令数 33189 vs 66283 (50.1%)
-      * 高于 Keil code 的用例: c251 14 个 (绝对超出 685B → 483B),
+      * 高于 Keil code 的用例: c251 14 个 (绝对超出 685B → 463B),
         c51 23 个 (绝对超出 4381B → 4297B)
   - 回归: c251 suite 135/135 (-O0/-O1/-O2)、execute 106/106 (-O0/-O1/-O2);
     c51 suite 135/135 (-O0/-O1/-O2)、execute 105/105 (-O0/-O1/-O2); sim 5/5
