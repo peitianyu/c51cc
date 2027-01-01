@@ -1828,7 +1828,7 @@ static bool emit_long_cast_direct4(ISelContext* isel, Instr* ins, ValueName src,
                 snprintf(top, sizeof(top), "%s", ops[src_size - 1]);
             }
             emit_mov(isel, "A", top, NULL);
-            isel_emit(isel, "MOV", "C", "ACC.7", NULL);
+            isel_emit(isel, "RLC", "A", NULL, NULL);   /* C = A.7 (1B); SUBB A,ACC 得 0/0xFF */
             isel_emit(isel, "SUBB", "A", "ACC", NULL);
             for (int i = src_size; i < 4; i++) {
                 if (dreg == SPILL_REG)
@@ -2018,7 +2018,7 @@ void emit_simple_cast(ISelContext* isel, Instr* ins, bool sign_extend) {
             } else if (sign_extend) {
                 emit_mov(isel, "A", src_lo, ins);
                 emit_store_symbol_byte(isel, spill_sym, 0, "A", NULL);
-                isel_emit(isel, "MOV", "C", "ACC.7", NULL);
+                isel_emit(isel, "RLC", "A", NULL, NULL);   /* C = A.7 (1B); SUBB A,ACC 得 0/0xFF */
                 isel_emit(isel, "SUBB", "A", "ACC", NULL);
                 emit_store_symbol_byte(isel, spill_sym, 1, "A", NULL);
             } else {
@@ -2042,7 +2042,7 @@ void emit_simple_cast(ISelContext* isel, Instr* ins, bool sign_extend) {
                 emit_mov(isel, dst_hi, isel_get_hi_reg(isel, src), NULL);
             } else if (sign_extend) {
                 emit_mov(isel, "A", dst_lo, NULL);
-                isel_emit(isel, "MOV", "C", "ACC.7", NULL);
+                isel_emit(isel, "RLC", "A", NULL, NULL);   /* C = A.7 (1B); SUBB A,ACC 得 0/0xFF */
                 isel_emit(isel, "SUBB", "A", "ACC", NULL);
                 emit_mov(isel, dst_hi, "A", NULL);
             } else {
@@ -2091,7 +2091,7 @@ void emit_simple_cast(ISelContext* isel, Instr* ins, bool sign_extend) {
             /* Use dst_lo (already a copy of src_lo) so sign check is safe
              * even when dst_hi == src_lo (original src value not clobbered). */
             emit_mov(isel, "A", dst_lo, NULL);
-            isel_emit(isel, "MOV", "C", "ACC.7", NULL);
+            isel_emit(isel, "RLC", "A", NULL, NULL);   /* C = A.7 (1B); SUBB A,ACC 得 0/0xFF */
             isel_emit(isel, "SUBB", "A", "ACC", NULL);
             emit_mov(isel, dst_hi, "A", NULL);
         } else {
