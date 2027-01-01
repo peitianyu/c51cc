@@ -8224,8 +8224,8 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
         if (has_call || has_wide_helper) {
             isel->dr_alloc_order[n++] = 12;
             if (no_byte_ops) isel->dr_alloc_order[n++] = 8;
+            isel->dr_alloc_order[n++] = 4;   /* helper 的 lhs 位: 先占 DR4 */
             isel->dr_alloc_order[n++] = 0;
-            isel->dr_alloc_order[n++] = 4;
         } else {
             isel->dr_alloc_order[n++] = 0;
             isel->dr_alloc_order[n++] = 4;
