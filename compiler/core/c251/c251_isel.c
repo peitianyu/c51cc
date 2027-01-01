@@ -8275,12 +8275,16 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
     /* helper (?C?SIDIV16/?C?LMUL) 主要破坏 WR4/WR6；长期循环值优先放到
      * WR12/WR14/WR0/WR2，调用点只需把实参搬入 WR4/WR6，避免 PUSH/POP。 */
     static const int wrpool_16[7] = { 12, 14, 0, 2, 8, 4, 6 };
+    /* 无字节操作时 WR10 (R10:R11, R11==A) 也能当 pinned 槽 (Keil 同样用 WR10
+     * 存局部): A 只被字节/位操作隐式写, 无字节操作时安全 */
+    static const int wrpool_16_noA[8] = { 12, 14, 0, 2, 8, 10, 4, 6 };
     static const int wrpool_wide[1] = { 8 };
-    const int *wrpool = has_wide_or_call ? wrpool_wide : wrpool_16;
-    int npool = has_wide_or_call ? 1 : 7;
+    const int *wrpool = has_wide_or_call ? wrpool_wide
+                      : (no_byte_ops ? wrpool_16_noA : wrpool_16);
+    int npool = has_wide_or_call ? 1 : (no_byte_ops ? 8 : 7);
     if (dr8_pin_ok) npool = 0;   /* WR8 让给 DR8 的 32 位 pinned 槽 */
-    int wr_end[7];
-    for (int k = 0; k < 7; k++) wr_end[k] = -1;
+    int wr_end[8];
+    for (int k = 0; k < 8; k++) wr_end[k] = -1;
     int pin_end_global = -1;
     (void)has_backedge;
     const char *plim = cc_getenv("PIN_MAX");
