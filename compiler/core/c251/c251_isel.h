@@ -3,6 +3,9 @@
 
 #include "c251_gen.h"
 
+/* 可追踪的 WR 槽数: WR0..WR30 (16 个 WR 对) */
+#define C251_N_WR 16
+
 /* 指令选择上下文（M2：块指令视图 + 寄存器占用表，支持死值释放/溢出） */
 typedef struct ISelContext {
     C251GenContext* ctx;
@@ -10,8 +13,9 @@ typedef struct ISelContext {
     int label_counter;
     int next_wr;            /* 下一个可分配 WR 索引: 0/2/4/6 */
 
-    /* 寄存器占用表：reg_val[w/2] = 占用 WRw 的值名，-1 空闲（w = 0..14 偶） */
-    int reg_val[8];
+    /* 寄存器占用表：reg_val[w/2] = 占用 WRw 的值名，-1 空闲（w = 0..30 偶）。
+     * WR0..WR14 是通用/临时池; WR16..WR30 只由 32 位参数"家寄存器"或 pinned 使用。 */
+    int reg_val[C251_N_WR];
 
     /* 当前块的指令数组视图（isel_block 构建，isel_instr 内只读） */
     Instr** block_instrs;
@@ -53,6 +57,13 @@ typedef struct ISelContext {
     /* 1 = 本函数使用 DR8 (WR8:WR10, 含 A=R11) 作为 32 位 pinned 槽
      * (仅无字节操作/调用/乘除的 simple32 函数): WR8/WR10 禁止普通分配/临时。 */
     int dr8_pinned;
+
+    /* 32 位值的一般分配顺序 (build_pinned_regs 按函数定):
+     * 含 helper 调用 (?C?LMUL/?C?SLDIV/?C?ULDIV) 或用户调用时, 跨调用活值优先放
+     * DR12/DR8 (helper 只破坏 DR0/DR4/DR16/DR20) → 调用点免 PUSH/POP。
+     * 否则保持 {0, 4, 12}。n 为可用对数量。 */
+    int dr_alloc_order[4];
+    int dr_alloc_n;
 
     /* 块 id → Block* 映射（phi 拷贝查找目标块，isel_function 建立） */
     Dict* block_map;

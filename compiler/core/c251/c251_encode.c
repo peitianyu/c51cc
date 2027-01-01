@@ -2545,22 +2545,22 @@ static unsigned cs_reg_bits_from_str(const char *a) {
     if (!a) return 0;
     if (a[0] == '@' && a[1] == 'W' && a[2] == 'R') { /* @WRj+... 地址寄存器也算出现 */
         char *e; long v = strtol(a + 3, &e, 10);
-        if (e != a + 3 && v >= 0 && v <= 14 && (v % 2) == 0) mask |= 1u << (v / 2);
+        if (e != a + 3 && v >= 0 && v <= 30 && (v % 2) == 0) mask |= 1u << (v / 2);
     }
     for (const char *p = a; *p; p++) {
         if ((p == a || !(isalnum((unsigned char)p[-1]) || p[-1] == '_'))) {
             if (p[0] == 'W' && p[1] == 'R' && isdigit((unsigned char)p[2])) {
                 char *e; long v = strtol(p + 2, &e, 10);
-                if (v >= 0 && v <= 14 && (v % 2) == 0) mask |= 1u << (v / 2);
+                if (v >= 0 && v <= 30 && (v % 2) == 0) mask |= 1u << (v / 2);
             } else if (p[0] == 'D' && p[1] == 'R' && isdigit((unsigned char)p[2])) {
                 char *e; long v = strtol(p + 2, &e, 10);
-                if (v >= 0 && v <= 12 && (v % 4) == 0) {
+                if (v >= 0 && v <= 60 && (v % 4) == 0) {
                     mask |= 1u << (v / 2);
                     mask |= 1u << ((v + 2) / 2);
                 }
             } else if (p[0] == 'R' && isdigit((unsigned char)p[1])) {
                 char *e; long v = strtol(p + 1, &e, 10);
-                if (v >= 0 && v <= 15) mask |= 1u << ((v & ~1) / 2);
+                if (v >= 0 && v <= 31) mask |= 1u << ((v & ~1) / 2);
             } else if (p[0] == 'A' && !(isalnum((unsigned char)p[1]) || p[1] == '_')) {
                 mask |= 1u << 5;   /* A = R11 in WR10 */
             }
@@ -2595,8 +2595,7 @@ static unsigned cs_instr_mask(AsmInstr *ai) {
 
 static unsigned cs_all_mask(void) {
     unsigned m = 0;
-    static const int wr[8] = { 0, 2, 4, 6, 8, 10, 12, 14 };
-    for (int i = 0; i < 8; i++) m |= 1u << (wr[i] / 2);
+    for (int i = 0; i < 16; i++) m |= 1u << i;   /* WR0..WR30 */
     return m;
 }
 
@@ -2604,7 +2603,7 @@ static unsigned cs_all_mask(void) {
 static int cs_push_wr(const char *a) {
     if (!a || a[0] != 'W' || a[1] != 'R' || !isdigit((unsigned char)a[2])) return -1;
     char *e; long v = strtol(a + 2, &e, 10);
-    if (*e != '\0' || v < 0 || v > 14 || (v % 2) != 0) return -1;
+    if (*e != '\0' || v < 0 || v > 30 || (v % 2) != 0) return -1;
     return (int)v;
 }
 
