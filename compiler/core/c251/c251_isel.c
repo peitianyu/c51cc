@@ -2399,6 +2399,12 @@ static List* save_spill_slots_stack(ISelContext* isel) {
         ValueName v = (ValueName)(long)list_get(isel->spill_vals, i);
         if (v < 0) continue;
         if (!value_still_used(isel, v, isel->block_instr_pos + 1)) continue;
+        /* 值已在被压栈的寄存器里且只在本块内使用 → 槽不必再压
+         * (调用后寄存器由 POP 恢复, 槽内容没人读; 省 6B PUSH + 6B POP) */
+        int rv = isel_value_reg(ctx, v);
+        if (rv >= 0 && rv < 32 && (isel->live_save_mask & (1u << (rv / 2)))
+            && !is_global_live(isel->global_live, v)
+            && !value_used_by_outgoing_phi(isel, v)) continue;
         char *sp = c251_value_spill(ctx, v);
         if (!sp || !sp[0]) continue;
         isel_emit(isel, "MOV", "WR6", sp);
