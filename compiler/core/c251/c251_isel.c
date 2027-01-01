@@ -1785,9 +1785,27 @@ static void emit_mul32(ISelContext* isel, Instr* ins, ValueName s1, ValueName s2
             Pinned *dpn = isel->pinned_wr ? (Pinned*)dict_get(isel->pinned_wr, dkey) : NULL;
             int *dex = (int*)dict_get(ctx->value_to_reg, dkey);
             free(dkey);
-            if (!dpn && !dex && isel->reg_val[2] < 0 && isel->reg_val[3] < 0) {
-                isel->reg_val[2] = ins->dest;
-                isel->reg_val[3] = ins->dest;
+            /* DR4 空闲, 或占用者已死 (非 pinned/不再使用) → 直接绑定 dest=DR4
+             * (Keil 同形: LCALL ?C?LMUL 后直接 MOV out,DR4) */
+            bool dr4_ok = !dpn && !dex && !dr_pair_has_pinned(isel, 4);
+            for (int c = 0; c < 2 && dr4_ok; c++) {
+                int ii = (c == 0) ? 2 : 3;
+                ValueName rv = isel->reg_val[ii];
+                if (rv < 0) continue;
+                if (value_is_pinned(isel, rv)) { dr4_ok = false; break; }
+                if (value_still_used(isel, rv, isel->block_instr_pos + 1)) dr4_ok = false;
+            }
+            if (dr4_ok) {
+                for (int c = 0; c < 2; c++) {
+                    int ii = (c == 0) ? 2 : 3;
+                    ValueName rv = isel->reg_val[ii];
+                    if (rv >= 0 && rv != ins->dest) {
+                        char *rk = c251_key(rv);
+                        dict_remove(ctx->value_to_reg, rk);
+                        free(rk);
+                    }
+                    isel->reg_val[ii] = ins->dest;
+                }
                 int *slot = malloc(sizeof(int)); *slot = 4;
                 dict_put(ctx->value_to_reg, c251_key(ins->dest), slot);
                 return;
@@ -1848,6 +1866,34 @@ static void emit_divmod32(ISelContext* isel, Instr* ins, ValueName s1, ValueName
     if (!cov) {
         /* 结果 DR 不被 restore 覆盖: 直接复用 (免 ret_sp 8B + 结果复制) */
         restore_live_regs_stack(isel);
+        /* 结果已在 resdr: 该对空闲或占用者已死 → 直接绑定 (免 MOV DRk,DRresdr;
+         * Keil 同形: LCALL ?C?SLDIV 后直接 CMP DR4,DR0) */
+        {
+            int i1 = resdr / 2, i2 = (resdr + 2) / 2;
+            bool ok = !dr_pair_has_pinned(isel, resdr);
+            for (int c = 0; c < 2 && ok; c++) {
+                int ii = (c == 0) ? i1 : i2;
+                ValueName rv = isel->reg_val[ii];
+                if (rv < 0 || rv == ins->dest) continue;
+                if (value_is_pinned(isel, rv)) { ok = false; break; }
+                if (value_still_used(isel, rv, isel->block_instr_pos + 1)) ok = false;
+            }
+            if (ok) {
+                for (int c = 0; c < 2; c++) {
+                    int ii = (c == 0) ? i1 : i2;
+                    ValueName rv = isel->reg_val[ii];
+                    if (rv >= 0 && rv != ins->dest) {
+                        char *rk = c251_key(rv);
+                        dict_remove(ctx->value_to_reg, rk);
+                        free(rk);
+                    }
+                    isel->reg_val[ii] = ins->dest;
+                }
+                int *slot = malloc(sizeof(int)); *slot = resdr;
+                dict_put(ctx->value_to_reg, c251_key(ins->dest), slot);
+                return;
+            }
+        }
         int kd = isel_alloc_dr(isel, ins->dest);
         if (kd == resdr) return;
         if (kd >= 0) {
