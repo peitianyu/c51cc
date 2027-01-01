@@ -2475,6 +2475,54 @@ static void peephole_zero_mov(Section *sec) {
     free(arr);
 }
 
+/* 相邻的幂等自操作重复: XRL Rx,Rx / SUB DRk,DRk / MOV dst,src 完全相同 →
+ * 删第二条 (重复清零/重复拷贝; 每条 2B, 例: 133_far_ptr 的双 XRL WR12,WR12) */
+static void peephole_dup_idem(Section *sec) {
+    if (!sec || !sec->asminstrs) return;
+    int m = (int)list_len(sec->asminstrs);
+    if (m < 2) return;
+    AsmInstr **arr = malloc(sizeof(AsmInstr*) * m);
+    int cnt = 0;
+    for (Iter it = list_iter(sec->asminstrs); !iter_end(it);) {
+        AsmInstr *ai = iter_next(&it);
+        if (ai) arr[cnt++] = ai;
+    }
+    int *drop = calloc(cnt > 0 ? cnt : 1, sizeof(int));
+    int ndrop = 0;
+    for (int i = 0; i + 1 < cnt; i++) {
+        if (drop[i]) continue;
+        AsmInstr *a = arr[i], *b = arr[i + 1];
+        if (!a || !b || !a->op || !b->op) continue;
+        if (strcmp(a->op, b->op) != 0) continue;
+        const char *op = a->op;
+        bool idem = !strcmp(op, "XRL") || !strcmp(op, "SUB") || !strcmp(op, "ANL")
+                 || !strcmp(op, "ORL") || !strcmp(op, "MOV");
+        if (!idem) continue;
+        const char *a0 = arg(a, 0), *a1 = arg(a, 1);
+        const char *b0 = arg(b, 0), *b1 = arg(b, 1);
+        if (!a0 || !a1 || !b0 || !b1) continue;
+        if (strcmp(a0, b0) != 0 || strcmp(a1, b1) != 0) continue;
+        /* 只对"自操作/纯拷贝"幂等: XRL/SUB/ANL/ORL 要求 dst==src; MOV 任意 */
+        if (strcmp(op, "MOV") != 0 && strcmp(a0, a1) != 0) continue;
+        drop[i + 1] = 1;
+        ndrop++;
+    }
+    if (ndrop > 0) {
+        List *nl = make_list();
+        for (int i = 0; i < cnt; i++) {
+            if (drop[i]) continue;
+            list_push(nl, arr[i]);
+        }
+        /* 用新链替换 (节点转移) */
+        ListNode *nd = sec->asminstrs->head;
+        while (nd) { ListNode *nx = nd->next; free(nd); nd = nx; }
+        free(sec->asminstrs);
+        sec->asminstrs = nl;
+    }
+    free(drop);
+    free(arr);
+}
+
 /* 冗余往返: MOV Rn,A; MOV A,Rn → 仅留 MOV Rn,A (A 未被修改, 第二句恒等) */
 static void peephole_mov_roundtrip(Section *sec) {
     if (!sec || !sec->asminstrs) return;
@@ -3410,6 +3458,7 @@ static void c251_peephole_section(Section *sec) {
     peephole_ret_const_store(sec); /* RET 常量复用已在 WR6 的同值 store (幂等) */
     peephole_dr_pair_merge(sec);   /* WR 对 → 单条 DR 拷贝/常量装载 (幂等) */
     peephole_dead_ext(sec);        /* 死的 MOVZ/MOVS 扩展删除 (幂等) */
+    peephole_dup_idem(sec);        /* 相邻重复的自操作/拷贝删除 (幂等) */
 }
 
 /* DR 对合并 (幂等): 把两条 16 位指令合成一条 32 位 DR 指令
