@@ -2101,13 +2101,10 @@ static void gen_stmt(SSABuild *b, Ast *ast) {
                         ssa_build_write(b, var->varname, val);
                     }
                 } else {
-                    if (var->ctype && get_attr(var->ctype->attr).ctype_volatile) {
-                        ValueName vaddr = ssa_build_local_addr(b, var->varname, var->ctype);
-                        ValueName zero = ssa_build_const(b, 0);
-                        ssa_build_store(b, vaddr, zero, var->ctype);
-                    } else {
+                    /* 无初始化器的局部变量: C 语义是不定值, 不必写内存 (volatile 更是
+                     * 多出一次可见写 + 每个变量 2 条指令; Keil 同样不写) */
+                    if (!(var->ctype && get_attr(var->ctype->attr).ctype_volatile))
                         ssa_build_write(b, var->varname, 0);
-                    }
                 }
             }
         }
