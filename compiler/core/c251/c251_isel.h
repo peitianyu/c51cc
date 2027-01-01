@@ -106,6 +106,10 @@ typedef struct ISelContext {
     /* 当前块 phis 数组视图 (use 扫描需含 phi — sbit 抑制误判根因) */
     Instr **block_phis;
     int block_phi_count;
+
+    /* 就地覆盖 pinned 非 phi 源后待解除绑定的值 (本指令发射完毕后清理;
+     * 指令内部仍需要 src 的寄存器绑定才能免拷贝地读它) */
+    int inplace_dead_src;
 } ISelContext;
 
 /* 指令选择主入口 */

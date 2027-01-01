@@ -1187,6 +1187,28 @@ static int value_dr_base(C251GenContext* ctx, ValueName v);
 /* 32 位源就地分配: src 在 DR 对 r 且本指令后死亡 (非跨块/无后续使用) →
  * dest 复用 r (计算完成覆盖 src; 固定/phi 值下一轮由块入口绑定/边拷贝复用同物理值)。
  * 返回 DR 基址或 -1 (调用方走 isel_alloc_dr)。 */
+/* 值 v 除 cur 这条指令外是否再无任何使用 (含其它块与 phi 臂) */
+static bool c251_value_dead_after(ISelContext* isel, ValueName v, Instr* cur) {
+    if (!isel || !isel->ctx || !isel->ctx->current_func || v < 0) return false;
+    Func *fn = isel->ctx->current_func;
+    if (!fn->blocks) return false;
+    for (Iter bit = list_iter(fn->blocks); !iter_end(bit);) {
+        Block *b = iter_next(&bit);
+        if (!b) continue;
+        for (int pass = 0; pass < 2; pass++) {
+            List *L = (pass == 0) ? b->phis : b->instrs;
+            if (!L) continue;
+            for (Iter it = list_iter(L); !iter_end(it);) {
+                Instr *ii = iter_next(&it);
+                if (!ii || ii == cur || !ii->args) continue;
+                for (int k = 0; k < ii->args->len; k++)
+                    if (*(ValueName*)list_get(ii->args, k) == v) return false;
+            }
+        }
+    }
+    return true;
+}
+
 static int isel_alloc_dr_inplace(ISelContext* isel, ValueName dest, ValueName src) {
     if (!isel || dest <= 0 || src <= 0) return -1;
     C251GenContext *ctx = isel->ctx;
@@ -1197,15 +1219,33 @@ static int isel_alloc_dr_inplace(ISelContext* isel, ValueName dest, ValueName sr
     free(dk);
     int r = value_dr_base(ctx, src);
     if (r < 0) return -1;
-    if (is_global_live(isel->global_live, src)) return -1;
-    if (value_still_used(isel, src, isel->block_instr_pos + 1)) return -1;
-    /* pinned 源: 仅允许覆盖循环携带 phi (早写下一轮值; 边拷贝同目标即 no-op);
-     * pinned 非 phi (参数/不变量/load) 跨迭代需保持原值, 不能被 dest 覆盖 */
+    /* pinned 源: 循环携带 phi 允许覆盖 (早写下一轮值; 边拷贝同目标即 no-op);
+     * pinned 非 phi (参数/不变量/load/计算值) 仅当 src 在本指令之后再无任何使用
+     * 时可被 dest 接管 (否则后续块会按 pinned 重新绑定已被覆盖的寄存器) */
     if (value_is_pinned(isel, src)) {
         char *sk = c251_key(src);
         Pinned *spn = isel->pinned_wr ? (Pinned*)dict_get(isel->pinned_wr, sk) : NULL;
+        bool pinned_phi = spn && spn->is_phi;
         free(sk);
-        if (!spn || !spn->is_phi) return -1;
+        if (pinned_phi) {
+            /* 循环携带 phi: 保持原有约束 (本指令后不再使用才可就地覆盖) */
+            if (is_global_live(isel->global_live, src)) return -1;
+            if (value_still_used(isel, src, isel->block_instr_pos + 1)) return -1;
+        } else {
+            /* pinned 非 phi: 仅当 src 在全函数内再无其它使用时才可被 dest 接管
+             * (否则后续块会按 pinned 重新绑定已被覆盖的寄存器) */
+            Instr *cur = (isel->block_instrs && isel->block_instr_pos >= 0
+                          && isel->block_instr_pos < isel->block_instr_count)
+                         ? isel->block_instrs[isel->block_instr_pos] : NULL;
+            bool dead = cur && c251_value_dead_after(isel, src, cur);
+            if (!dead) return -1;
+            /* src 的寄存器/pinned 绑定在本指令发射完毕后再解除
+             * (指令内部还要靠它免拷贝地读 src) */
+            isel->inplace_dead_src = (int)src;
+        }
+    } else {
+        if (is_global_live(isel->global_live, src)) return -1;
+        if (value_still_used(isel, src, isel->block_instr_pos + 1)) return -1;
     }
     isel->reg_val[r/2] = dest;
     isel->reg_val[(r+2)/2] = dest;
@@ -7785,6 +7825,15 @@ void isel_block(ISelContext* isel, Block* block) {
             && sbit_is_suppressed(isel, dins->dest))
             continue;
         isel_instr(isel, arr[i], NULL);
+        /* 就地覆盖的 pinned 源: 本指令发射完毕, 解除其寄存器/pinned 绑定 */
+        if (isel->inplace_dead_src > 0 && isel->ctx) {
+            ValueName dv = (ValueName)isel->inplace_dead_src;
+            char *dk = c251_key(dv);
+            dict_remove(isel->ctx->value_to_reg, dk);
+            if (isel->pinned_wr) dict_remove(isel->pinned_wr, dk);
+            free(dk);
+            isel->inplace_dead_src = -1;
+        }
         /* 本指令借用保护过的 WR 恢复 (逆序 POP) */
         for (int pi = isel->temp_protect_cnt - 1; pi >= 0; pi--) {
             char wb[8]; snprintf(wb, sizeof(wb), "WR%d", isel->temp_protect[pi]);
@@ -8113,7 +8162,10 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
         for (int k = be_tgt[ei]; k < be_src[ei] && k < nb; k++)
             if (k >= 0) in_backedge[k] = true;
     }
-    typedef struct Cand { int v, s, e, is_phi, is32; } Cand;
+    /* prio: 32 位 pinned 优先级 (高→低): phi/跨回边计算值 > 块内计算值 > LOAD。
+     * LOAD 值不 pin 也能在用点直接重读内存 (同价 4B), 而计算值溢出要 store+load
+     * (8B) → 寄存器紧张时优先保住计算值 (114_long_keil_abi f4: t 溢出而 c 占 DR)。 */
+    typedef struct Cand { int v, s, e, is_phi, is32, prio; } Cand;
     Cand cands[256];
     int nc = 0;
     for (int i = 0; i < nb && nc < 256; i++) {
@@ -8146,7 +8198,9 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
                 }
                 if (in_backedge[i] || !value_is_self_phi_arm(func, b, d->dest)) {
                     cands[nc].v = d->dest; cands[nc].s = s; cands[nc].e = e;
-                    cands[nc].is_phi = 0; cands[nc].is32 = 1; nc++;
+                    cands[nc].is_phi = 0; cands[nc].is32 = 1;
+                    cands[nc].prio = (d->op == IROP_LOAD) ? 1 : 2;
+                    nc++;
                 }
                 continue;
             }
@@ -8163,7 +8217,8 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
                 }
             }
             if (in_backedge[i] || !value_is_self_phi_arm(func, b, d->dest)) {
-                cands[nc].v = d->dest; cands[nc].s = s; cands[nc].e = e; cands[nc].is_phi = 0; cands[nc].is32 = 0; nc++;
+                cands[nc].v = d->dest; cands[nc].s = s; cands[nc].e = e; cands[nc].is_phi = 0; cands[nc].is32 = 0;
+                cands[nc].prio = 0; nc++;
             }
         }
     }
@@ -8191,7 +8246,7 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
                     if (!inloop) continue;
                 }
                 cands[nc].v = ph->dest; cands[nc].s = s; cands[nc].e = e;
-                cands[nc].is_phi = 1; cands[nc].is32 = 1; nc++;
+                cands[nc].is_phi = 1; cands[nc].is32 = 1; cands[nc].prio = 3; nc++;
                 continue;
             }
             if (sz != 2 && sz != 1) continue;
@@ -8211,21 +8266,9 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
                     && (selfloop[s] || has_backedge);
                 if (!inloop) continue;
             }
-            cands[nc].v = ph->dest; cands[nc].s = s; cands[nc].e = e; cands[nc].is_phi = 1; cands[nc].is32 = 0; nc++;
+            cands[nc].v = ph->dest; cands[nc].s = s; cands[nc].e = e; cands[nc].is_phi = 1; cands[nc].is32 = 0;
+            cands[nc].prio = 0; nc++;
         }
-    }
-    for (int i = 1; i < nc; i++) {
-        Cand t = cands[i]; int j = i - 1;
-        while (j >= 0) {
-            bool before = false;
-            if (cands[j].is32 && t.is32 && cands[j].is_phi != t.is_phi)
-                before = !cands[j].is_phi;   /* 32 位候选优先 phi (循环携带值) */
-            else
-                before = cands[j].s > t.s;   /* 16 位保持原稳定序 (non-phi 先) */
-            if (!before) break;
-            cands[j + 1] = cands[j]; j--;
-        }
-        cands[j + 1] = t;
     }
     /* WR 池: 含 32 位值的函数只用 WR8 (不属于任何可分配 DR 对 {0,4,12} 的成员,
      * 不会导致 DR 对耗尽/force spill pinned); 纯 16 位函数用 7 个 WR (排除 WR10 含 A) */
@@ -8274,9 +8317,43 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
                 int reg = c251_abi_param_reg(pus, psz, &pu8, &pu16, &pu32);
                 if (reg >= 0 && reg <= 14 && (reg % 2) == 0 && reg != 10)
                     pref_wr[pi->dest] = reg;
+                else if (reg == -3)
+                    pref_wr[pi->dest] = -3;   /* 内存参数区 (?fn?BYTE): 可随时重读 */
                 pidx++;
             }
         }
+    }
+    /* 内存参数区形参等价于一次 LOAD (用点直接重读同价 4B) → 让位给计算值 */
+    for (int i = 0; i < nc; i++) {
+        if (!cands[i].is32 || cands[i].is_phi) continue;
+        if (cands[i].v >= 0 && cands[i].v <= maxv && pref_wr[cands[i].v] == -3)
+            cands[i].prio = 1;
+    }
+    /* 候选排序放在 pref_wr/prio 定稿之后 (32 位按 prio 降序, 16 位保持稳定序) */
+    for (int i = 1; i < nc; i++) {
+        Cand t = cands[i]; int j = i - 1;
+        while (j >= 0) {
+            bool before = false;
+            if (cands[j].is32 && t.is32) {
+                if (cands[j].prio != t.prio) before = cands[j].prio < t.prio;
+                else before = cands[j].s > t.s;
+            } else {
+                before = cands[j].s > t.s;   /* 16 位保持原稳定序 (non-phi 先) */
+            }
+            if (!before) break;
+            cands[j + 1] = cands[j]; j--;
+        }
+        cands[j + 1] = t;
+    }
+    if (getenv("C251_DBG_PIN")) {
+        fprintf(stderr, "[pin] func=%s nc=%d dr_pin_ok=%d ndrpool=%d dr8=%d pin2=%d\n",
+                func->name ? func->name : "?", nc, dr_pin_ok,
+                dr8_pin_ok ? 2 : (dr_pin2_ok ? 2 : 1), dr8_pin_ok, dr_pin2_ok);
+        for (int i = 0; i < nc; i++)
+            fprintf(stderr, "  cand v%d s=%d e=%d phi=%d is32=%d prio=%d pref=%d\n",
+                    cands[i].v, cands[i].s, cands[i].e, cands[i].is_phi,
+                    cands[i].is32, cands[i].prio,
+                    (cands[i].v >= 0 && cands[i].v <= maxv) ? pref_wr[cands[i].v] : -9);
     }
     int pin_count = 0, pin_count32 = 0;
     /* 32 位 pinned 池顺序: 先占 DR8 (不在临时池 {0,4,12} 内, 不挤占临时寄存器),
@@ -8545,6 +8622,7 @@ void isel_function(C251GenContext* ctx, Func* func) {
     isel.pinned_wr = NULL;
     isel.cur_block_index = 0;
     isel.partner_free = 0;
+    isel.inplace_dead_src = -1;
     /* 构建块支配矩阵 (pinned 激活按支配性过滤; 块布局不再限于原顺序) */
     {
         int nb = (int)list_len(func->blocks);
