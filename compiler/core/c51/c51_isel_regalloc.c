@@ -1259,6 +1259,7 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
                 if (d && d->op == IROP_CALL) {
                     if (interval->size == 2) { prefer_ret = true; prefer_r = 6; }
                     else if (interval->size == 1) { prefer_ret = true; prefer_r = 7; }
+                    else if (interval->size == 4) { prefer_ret = true; prefer_r = 4; }
                 } else if (d && (d->op == IROP_MUL || d->op == IROP_DIV || d->op == IROP_MOD) &&
                            interval->size == 2) {
                     /* ABI 结果寄存器: MUL/DIV -> R6:R7, MOD -> R4:R5 */
