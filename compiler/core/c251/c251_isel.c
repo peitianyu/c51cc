@@ -410,6 +410,43 @@ static bool value_is_ret(ISelContext* isel, ValueName val) {
 }
 
 /* 值 → 寄存器分配：已分配复用 → 空闲 → 块内死值释放 → -1（调用方走溢出） */
+/* 值 v 若只被 16 位 helper 调用当作固定寄存器操作数 (SIDIV16: num=WR6,
+ * den=WR4; IMUL: a=WR6, b=WR4), 返回期望的 WR 基址, 否则 -1。
+ * 让 def 直接落到 helper 的 ABI 寄存器, 省掉调用前的 MOV 拷贝
+ * (126_signed_divmod: MOV WR0 a; MOV WR2 b; MOV WR6 WR0; MOV WR4 WR2 → 2 条)。 */
+static int c251_helper_pref_wr(ISelContext* isel, ValueName v) {
+    if (!isel || !isel->ctx || !isel->ctx->current_func || v <= 0) return -1;
+    Func *f = isel->ctx->current_func;
+    int pref = -1;
+    bool saw_use = false;
+    for (Iter bit = list_iter(f->blocks); !iter_end(bit);) {
+        Block *b = iter_next(&bit);
+        if (!b || !b->instrs) continue;
+        for (Iter iit = list_iter(b->instrs); !iter_end(iit);) {
+            Instr *ins = iter_next(&iit);
+            if (!ins || !ins->args) continue;
+            bool uses = false;
+            for (int k = 0; k < ins->args->len; k++)
+                if (*(ValueName*)list_get(ins->args, k) == v) { uses = true; break; }
+            if (!uses) continue;
+            saw_use = true;
+            /* 只有 16 位 div/mod 走 ?C?SIDIV16 (WR6=num, WR4=den); 16 位 MUL 是
+             * 内联 MUL WRj,WRk, 没有 ABI 寄存器约定, 不参与偏好。 */
+            if (ins->op != IROP_DIV && ins->op != IROP_MOD) return -1;
+            int sz = (ins->type && ins->type->size > 0) ? ins->type->size : 2;
+            if (sz != 2) return -1;
+            if (!ins->args || ins->args->len < 2) return -1;
+            ValueName a0 = *(ValueName*)list_get(ins->args, 0);
+            ValueName a1 = *(ValueName*)list_get(ins->args, 1);
+            int want = (a0 == v) ? 6 : ((a1 == v) ? 4 : -1);
+            if (want < 0) return -1;
+            if (pref >= 0 && pref != want) return -1;
+            pref = want;
+        }
+    }
+    return saw_use ? pref : -1;
+}
+
 int isel_alloc_wr(ISelContext* isel, ValueName val) {
     C251GenContext *ctx = isel->ctx;
     char *key = c251_key(val);
@@ -455,6 +492,14 @@ int isel_alloc_wr(ISelContext* isel, ValueName val) {
     if (value_is_ret(isel, val) && isel->reg_val[3] < 0) {
         w = 6;
         goto got_wr;
+    }
+    /* 16 位 helper 操作数优先落到其 ABI 寄存器 (WR6=num / WR4=den) */
+    {
+        int pref = c251_helper_pref_wr(isel, val);
+        if (pref >= 0 && pref != 10 && isel->reg_val[pref / 2] < 0) {
+            w = pref;
+            goto got_wr;
+        }
     }
     /* 跳过 WR10 (R10:R11): R11 == A, 任何隐式写 A 的指令 (u8 读/位操作/setcc/除法标志)
      * 都会静默破坏 WR10 持有的值 → 不分配给 16 位值。 */

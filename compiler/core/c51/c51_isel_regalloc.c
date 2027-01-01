@@ -57,6 +57,28 @@ static const int k_temp_reg_max = C51_ALLOCATABLE_REG_MAX;
 static const int k_alloc_order[8] = {2, 3, 4, 5, 6, 7, 0, 1};
 /* 短生命周期临时值优先用 R0/R1, 把 R2-R7 留给跨循环/跨块长期值 */
 static const int k_alloc_order_short[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+/* 4 字节 MUL 的操作数: ?C?LMUL 约定 lhs 在 R4..R7 (LSB=R4), rhs 在 R0..R3。
+ * 若直接把操作数分到对应寄存器组, 调用前就不必再做并行搬运/交换。 */
+static int long_mul_pref_base(Func* func, ValueName val) {
+    if (!func || val <= 0 || !func->blocks) return -1;
+    int pref = -1;
+    for (Iter bit = list_iter(func->blocks); !iter_end(bit);) {
+        Block* b = iter_next(&bit);
+        if (!b || !b->instrs) continue;
+        for (Iter iit = list_iter(b->instrs); !iter_end(iit);) {
+            Instr* ins = iter_next(&iit);
+            if (!ins || ins->op != IROP_MUL) continue;
+            if (!ins->type || ins->type->size < 4) continue;
+            if (!ins->args || ins->args->len < 2) continue;
+            ValueName a0 = *(ValueName*)list_get(ins->args, 0);
+            ValueName a1 = *(ValueName*)list_get(ins->args, 1);
+            if (a0 == val) { if (pref >= 0 && pref != 4) return -1; pref = 4; }
+            else if (a1 == val) { if (pref >= 0 && pref != 0) return -1; pref = 0; }
+        }
+    }
+    return pref;
+}
+
 static const int* alloc_order_for_interval(const LiveInterval* iv) {
     if (iv && (iv->end - iv->start) <= 3) return k_alloc_order_short;
     return k_alloc_order;
@@ -1228,6 +1250,16 @@ void linscan_allocate(LinearScanContext* lsc, C51GenContext* genctx) {
                     !interval_reg_range_clobbered(clobber_mask, r, interval->size) &&
                     interval_fits_regs(lsc, r, interval->size, interval->start)) {
                     occupy_interval_regs(lsc, interval, r);
+                    allocated = true;
+                }
+            }
+            /* 4 字节 MUL 操作数优先分到 helper 约定的寄存器组 */
+            if (!allocated && interval->size == 4 && genctx && genctx->current_func) {
+                int pref = long_mul_pref_base(genctx->current_func, interval->val);
+                if (pref >= 0 && pref + 3 <= max_r
+                    && !interval_reg_range_clobbered(clobber_mask, pref, 4)
+                    && interval_fits_regs(lsc, pref, 4, interval->start)) {
+                    occupy_interval_regs(lsc, interval, pref);
                     allocated = true;
                 }
             }
