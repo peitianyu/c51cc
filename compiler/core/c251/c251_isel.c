@@ -4701,8 +4701,32 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                         n = 0;
                     }
                 }
+                /* 移位量较大时改用计数循环 (Keil 同形): 右移每展开 1 位要 4 条
+                 * (~9B), 循环固定 ~16B; 左移每展开 1 位 2B, 循环 ~9B。
+                 * A (=R11) 作计数器: DR8 (WR8:WR10) 含 A → 该对不可用循环。 */
+                bool loop_ok = (k != 8);
+                bool use_loop = loop_ok && (is_shr ? (n >= 2) : (n >= 5));
                 if (n > 0) {
-                    if (!is_shr) {
+                    if (use_loop) {
+                        char im[8]; snprintf(im, sizeof(im), "#%d", (int)n);
+                        char *l_loop = isel_new_label(isel, "?SL");
+                        char *l_bit = isel_new_label(isel, "?SL");
+                        isel_emit(isel, "MOV", "A", im);
+                        isel_emit_label(isel, l_loop);
+                        if (!is_shr) {
+                            isel_emit(isel, "ADD", dk, dk);
+                        } else {
+                            const char *hop = is_signed_shr ? "SRA" : "SRL";
+                            isel_emit(isel, "SRL", zlo, NULL);
+                            isel_emit(isel, hop, zhi, NULL);
+                            isel_emit(isel, "JNC", l_bit, NULL);
+                            isel_emit(isel, "ORL", rlow, "#0x80");
+                            isel_emit_label(isel, l_bit);
+                        }
+                        isel_emit(isel, "DEC", "A", NULL);
+                        isel_emit(isel, "JNE", l_loop, NULL);
+                        free(l_loop); free(l_bit);
+                    } else if (!is_shr) {
                         for (long long bi = 0; bi < n; bi++)
                             isel_emit(isel, "ADD", dk, dk);
                     } else {
