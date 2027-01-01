@@ -1261,6 +1261,24 @@ static int isel_alloc_dr_inplace(ISelContext* isel, ValueName dest, ValueName sr
     return r;
 }
 
+/* helper 调用前把操作数搬进 DR4/DR0 会在 reg_val 里留下"重复绑定":
+ * 值本身可能还住在 DR24/DR28 (家槽) 或槽里。调用返回后 DR4/DR0 已被结果覆盖,
+ * 这些陈旧槽必须清掉, 否则后面会把旧值当成"仍在 DR4/DR0"而跳过装载。 */
+static void dr_pair_clear_stale(ISelContext* isel, int k) {
+    if (!isel || !isel->ctx) return;
+    for (int c = 0; c < 2; c++) {
+        int ii = (c == 0) ? k / 2 : (k + 2) / 2;
+        if (ii < 0 || ii >= C251_N_WR) continue;
+        ValueName rv = isel->reg_val[ii];
+        if (rv < 0) continue;
+        char *key = c251_key(rv);
+        int *cur = (int*)dict_get(isel->ctx->value_to_reg, key);
+        int curreg = cur ? *cur : -99;
+        free(key);
+        if (curreg != k) { isel->reg_val[ii] = -1; continue; }
+    }
+}
+
 /* 32 位值的 DR 基址绑定 (不变量: 32 位值绑定必须是 4 的倍数 DR 基址)。
  * 非 32 位 / 未绑定 / 非法绑定 (WR 索引被误当 DR 基址 "DR2" 类) 返回 -1 */
 /* 合法 DR 对基址: DR0/DR4/DR8/DR12 为通用池, DR24/DR28 (R24..R31) 作 32 位
@@ -1767,7 +1785,13 @@ static void emit_mul32(ISelContext* isel, Instr* ins, ValueName s1, ValueName s2
     bool s1_ready = false, s2_ready = false, swap_args = false;
     helper_args_ready(isel, s1, s2, &s1_ready, &s2_ready, &swap_args);
     /* restore 是否覆盖返回区 DR4 (WR4/WR6 槽上有活值) */
-    bool cov4 = (isel->reg_val[2] >= 0 || isel->reg_val[3] >= 0);
+    /* restore 是否覆盖返回区 DR4 (只看活值/固定值的占用者) */
+    bool cov4 = false;
+    for (int c = 0; c < 2; c++) {
+        ValueName rv4 = isel->reg_val[(c == 0) ? 2 : 3];
+        if (rv4 >= 0 && (value_is_pinned(isel, rv4)
+                         || value_still_used(isel, rv4, isel->block_instr_pos + 1))) cov4 = true;
+    }
     save_live_regs_stack(isel);
     if (swap_args) {
         isel_emit(isel, "MOV", "DR12", "DR0");
@@ -1783,6 +1807,7 @@ static void emit_mul32(ISelContext* isel, Instr* ins, ValueName s1, ValueName s2
         else load_value_to_dr(isel, s2, 0);
     }
     isel_emit(isel, "LCALL", "?C?LMUL", NULL);
+    dr_pair_clear_stale(isel, 4);
     if (!cov4) {
         /* DR4 不被 restore 覆盖: 直接绑定 dest=DR4 (免 MOV DR0,DR4 + spill 8B) */
         restore_live_regs_stack(isel);
@@ -1849,8 +1874,17 @@ static void emit_divmod32(ISelContext* isel, Instr* ins, ValueName s1, ValueName
     else    { ctx->need_sldiv = 1; helper = "?C?SLDIV"; }
     bool s1_ready = false, s2_ready = false, swap_args = false;
     helper_args_ready(isel, s1, s2, &s1_ready, &s2_ready, &swap_args);
-    bool cov4 = (isel->reg_val[2] >= 0 || isel->reg_val[3] >= 0);
-    bool cov0 = (isel->reg_val[0] >= 0 || isel->reg_val[1] >= 0);
+    /* cov4/cov0: 结果 DR 在 restore 后是否仍被活值/固定值占用 (死的占用者
+     * 不阻止直接绑定结果, 否则白多一条 MOV DRk,DRresdr) */
+    bool cov4 = false, cov0 = false;
+    for (int c = 0; c < 2; c++) {
+        ValueName rv4 = isel->reg_val[(c == 0) ? 2 : 3];
+        if (rv4 >= 0 && (value_is_pinned(isel, rv4)
+                         || value_still_used(isel, rv4, isel->block_instr_pos + 1))) cov4 = true;
+        ValueName rv0 = isel->reg_val[(c == 0) ? 0 : 1];
+        if (rv0 >= 0 && (value_is_pinned(isel, rv0)
+                         || value_still_used(isel, rv0, isel->block_instr_pos + 1))) cov0 = true;
+    }
     bool cov = want_mod ? cov0 : cov4;
     save_live_regs_stack(isel);
     if (swap_args) {
@@ -1867,6 +1901,8 @@ static void emit_divmod32(ISelContext* isel, Instr* ins, ValueName s1, ValueName
         else load_value_to_dr(isel, s2, 0);
     }
     isel_emit(isel, "LCALL", helper, NULL);
+    dr_pair_clear_stale(isel, 4);
+    dr_pair_clear_stale(isel, 0);
     int resdr = want_mod ? 0 : 4;
     char resname[8]; snprintf(resname, sizeof(resname), "DR%d", resdr);
     if (!cov) {
