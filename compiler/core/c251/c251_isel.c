@@ -6241,6 +6241,13 @@ void isel_instr(ISelContext* isel, Instr* ins, Instr* next) {
                 snprintf(ind, sizeof(ind), "@%s", abuf);
             }
             if (dsz >= 4) {
+                /* 值已在 DR 且地址是绝对折叠 (sym+off): 单条 MOV dir16,DRk (4B) —
+                 * 省掉两条 16 位 MOV (8B) (Keil 同形: MOV out+8,DR4) */
+                if (vdr >= 0 && folded && fold_off >= 0) {
+                    char dsrc[16]; snprintf(dsrc, sizeof(dsrc), "DR%d", vdr);
+                    isel_emit(isel, "MOV", ind, dsrc);
+                    break;
+                }
                 /* long 元素: 高字 → (ind), 低字 → (ind+2) */
                 char ind2[80];
                 if (folded && fold_off < 0) {
