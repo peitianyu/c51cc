@@ -1409,9 +1409,15 @@ static bool c251_value_has_byte_use(C251GenContext *ctx, ValueName v) {
                 for (int k = 0; k < ii->args->len; k++)
                     if (*(ValueName*)list_get(ii->args, k) == v) { uses = true; break; }
                 if (!uses) continue;
-                if (ii->type && ii->type->size <= 1) return true;
-                if (ii->mem_type && ii->mem_type->size <= 1) return true;
-                if (ii->op == IROP_TRUNC) return true;
+                if (ii->type && ii->type->size <= 1) {
+                    return true;
+                }
+                if (ii->mem_type && ii->mem_type->size <= 1) {
+                    return true;
+                }
+                if (ii->op == IROP_TRUNC) {
+                    return true;
+                }
                 if (ii->op == IROP_PHI) {
                     /* phi 结果类型未知 → 保守 */
                     if (ii->type && ii->type->size <= 2) return true;
@@ -8147,7 +8153,7 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
     isel->dr8_pinned = 0;
     if (!isel || !func || !func->blocks) return;
     int nb = (int)list_len(func->blocks);
-    if (nb <= 1) return;
+    if (nb <= 0) return;
     int maxbid = 0, maxv = 0;
     bool has_wide_or_call = false;
     bool has_call = false;
@@ -8228,6 +8234,7 @@ static void build_pinned_regs(ISelContext *isel, Func *func) {
         }
         isel->dr_alloc_n = n;
     }
+    if (nb <= 1) return;   /* 单块函数: 无跨块 pinned 候选, 但 32 位分配顺序已就绪 */
     bool dr_pin2_ok = simple32;
     bool dr8_pin_ok = dr_pin2_ok && no_byte_ops;
     if (maxv <= 0) return;
